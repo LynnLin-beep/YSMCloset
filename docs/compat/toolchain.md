@@ -64,30 +64,37 @@ GOOS=linux   GOARCH=arm64 go build ./internal/platform/   # 通过
 
 结论：纯 Go 代码可交叉编译；但**编译通过不等于运行验收通过**，Windows 运行验收仍为未验证。
 
-## 实测 3：沙箱能力探测（fail-closed）
+## 实测 3：沙箱能力探测（实测 fork，fail-closed）
 
-本机 `platform.Probe()` 输出：
+第一次实现只读 `/proc/sys` 判断，得到**错误结论**（userns=true）。实测 fork 一次后真相是：
 
 ```
-goos=linux userns=true identityDrop=false netIsolation=true rlimits=true treeKill=true jobObject=false canSandbox=true
-reason: cannot drop privileges to an unprivileged identity (not running as root)
+$ /proc/sys/user/max_user_namespaces        → 15000（内核声称支持）
+$ fork CLONE_NEWUSER|CLONE_NEWNET           → operation not permitted（容器安全策略拒绝）
+
+$ .toolchain/go/bin/ymm doctor
+sandbox: goos=linux userns=false identityDrop=false netIsolation=false rlimits=true treeKill=true jobObject=false canSandbox=false
+decodeAllowed: false
+decodeReason: UNTRUSTED_DECODE_DISABLED: sandboxed launcher not implemented in this milestone (index-only)
 ```
 
-注意两点：
+结论与影响：
 
-1. 内核报告 userns 可用，但**我们尚未实现受限启动器**（userns+netns+rlimit 的实际应用与越权测试）。
-2. 因此 `platform.DecodeAllowed()` 恒返回 `false, "UNTRUSTED_DECODE_DISABLED: …"`，
-   不可信解码路径默认关闭，服务只做探测与索引（设计稿 §5.3、§9 M0 验收口径）。
+1. 本机**无法**创建用户/网络命名空间，因此不可信解码仍然是关闭的（fail-closed）。
+2. `platform.VerifyIsolation()` 现在是唯一判据：fork 自身带 `CLONE_NEWUSER|CLONE_NEWNET`，
+   子进程验证新 netns 无外网后以退出码回传；`Probe()` 把「能力层」与「实测层」分开，
+   任一失败即 `userns=false`。诊断保留具体失败原因（`operation not permitted`）。
+3. 有测试锁定该行为：内核说支持但实测被拒 → 全 false；实测成功时 `DecodeAllowed` 仍为 false
+   （受限启动器未实现）。
 
-放行条件（M2）：实现启动器 → 补真实越权测试（读文件系统、建 socket、fork 逃逸）→
-把 `sandboxLauncherImplemented` 改为 `true` 并在此记录证据。
+放行不可信解码的条件（仍未达成）：实现受限启动器 → 补真实越权测试（读宿主文件、建 socket、fork 逃逸）
+→ 把 `sandboxLauncherImplemented` 改为 `true` 并在此记录取证。
 
-## 已知风险
+### 替代路径：可信根（已实现，见 release notes §3）
 
-- FTS5 词前缀 + `LIKE` 组合在 50k 模型规模下的 p95 尚未压测（M1 性能基线目标 300 ms）；
-  若不达标，按设计稿引入 trigram/字词索引，但不得放宽 ACL。
-- 镜像 sha256 未经官方源交叉核对。
-
+沙箱不可用时，管理员可显式把某个根标记为可信（`PATCH /admin/roots/{id}` `{"trusted":true}`）。
+该根的模型允许解码，但结果强制带 `TRUSTED_DECODE_WITHOUT_SANDBOX` 诊断并写审计
+（`root.trust`）。这是「操作员担保」，不是隔离；未标记的根保持 index-only。
 ## 实测 4：`-race` 在本机不可用
 
 ```
@@ -102,3 +109,11 @@ cgo: C compiler "gcc" not found
 并在 stderr 明确提示；`-race` 由 CI 主机（ubuntu-latest，有 gcc）强制执行。
 风险：并发问题（尤其 SQLite 单连接池与 SSE 订阅）在本机只能靠代码审查与串行测试覆盖，
 首次接入 CI 前不得声称并发安全已验证。
+
+## 已知风险
+
+- FTS5 词前缀 + `LIKE` 组合在 50k 模型规模下的 p95 尚未压测（M1 性能基线目标 300 ms）；
+  若不达标，按设计稿引入 trigram/字词索引，但不得放宽 ACL。
+- 镜像 sha256 未经官方源交叉核对。
+
+

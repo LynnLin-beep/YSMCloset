@@ -65,3 +65,30 @@ bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm
 | 登录 429 | 限速触发 | 等待窗口或按运维流程放行；不要关闭限速 |
 | 预览 404 | 能力为 `indexed` 或版本未发布 | 属预期（仅索引路径），不是故障 |
 | 作业卡 running | 租约过期 | 队列会自动 `RequeueExpired`；确认 worker 未挂死 |
+
+## 6. 可信根（trusted root）：解码的唯一可用路径
+
+本版**没有**可用的受限沙箱（实测 `CLONE_NEWUSER` 被容器策略拒绝），因此未标记可信的根
+只做索引、不产出预览。要让某批模型可预览，管理员必须显式担保：
+
+```bash
+# 1) 建根时声明可信
+curl -b cookie -X POST /api/v1/admin/roots \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
+  -d '{"path":"/srv/models/own","label":"自建","trusted":true}'
+
+# 2) 或对既有根改标记（写审计 root.trust）
+curl -b cookie -X PATCH /api/v1/admin/roots/<rootId> \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
+  -d '{"trusted":true}'
+```
+
+安全含义（务必周知）：
+
+- 可信根里的模型会被**直接解码**（等价于操作员自己执行该文件）。只对自建、已审核、
+  或来源可追责的目录开启。
+- 每次解码都会在能力诊断里带 `TRUSTED_DECODE_WITHOUT_SANDBOX`，审核页可见；
+  `root.trust` 变更记录在 `GET /admin/audit`。
+- 撤销可信（`trusted:false`）后，**新**扫描/ingest 立即回到 index-only；
+  已发布的预览记录不会被自动删除——如需收回，请下架模型或删除对应版本。
+- 不要把公共下载目录、未审核的社区合集直接标记为可信。
