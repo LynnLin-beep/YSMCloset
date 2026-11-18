@@ -213,7 +213,7 @@ func (p *Publisher) publish(ctx context.Context, revisions RevisionStore, artifa
 	})
 	for i, item := range plan.resources {
 		records = append(records, domain.PreviewArtifact{
-			ID:         domain.ArtifactID(p.ids.NewID("art")),
+			ID:         resourceArtifactID(rev, item.id, p.ids),
 			RevisionID: rev,
 			Kind:       "texture",
 			MediaType:  item.mediaType,
@@ -242,6 +242,9 @@ func (p *Publisher) publish(ctx context.Context, revisions RevisionStore, artifa
 
 // plannedArtifact 是一条待写资源。
 type plannedArtifact struct {
+	// id 是 IR 里的逻辑资源 ID（如 tex_body）。用它构造与 IR 一致且全局唯一的
+	// 衍生物 ID（<revisionID>:<id>），客户端只凭 IR 就能拼出资源 URL。
+	id        string
 	relPath   string
 	mediaType string
 	size      int64
@@ -314,6 +317,7 @@ func planArtifacts(ir IR, bundle Bundle) (artifactPlan, error) {
 			})
 		}
 		planned := plannedArtifact{
+			id:        res.ID,
 			relPath:   filepath.ToSlash(filepath.Join("res", res.ID)),
 			mediaType: res.MediaType,
 			size:      res.SizeBytes,
@@ -535,4 +539,18 @@ func BundleFromDecode(dec formats.DecodeResult, irJSON []byte) (Bundle, error) {
 	}
 	bundle.Resources = resources
 	return bundle, nil
+}
+
+// resourceArtifactID 生成资源类衍生物的 ID。
+//
+// 必须是「版本 + IR 逻辑 ID」的确定性组合：
+//   - 全局唯一：artifacts.id 是主键，同一逻辑 ID 会在不同版本反复出现；
+//   - 客户端可推导：客户端只拿到 IR，必须能直接拼出资源 URL，因此不能是随机值。
+//
+// IR 产物本身仍用随机 ID（客户端从不在 URL 里引用它）。
+func resourceArtifactID(rev domain.RevisionID, logicalID string, ids app.IDGen) domain.ArtifactID {
+	if logicalID == "" {
+		return domain.ArtifactID(ids.NewID("art"))
+	}
+	return domain.ArtifactID(string(rev) + ":" + logicalID)
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -59,7 +60,17 @@ func (a *App) PreviewResource(ctx context.Context, p domain.Principal, id domain
 			return domain.ErrNotFound
 		}
 		// 交叉校验：资源必须属于该 revision，防止跨模型引用（设计稿 §4.2）。
+		//
+		// 客户端从 IR 拿到的资源 ID 是逻辑 ID（如 tex_body），而衍生物记录的主键是
+		// 「版本 + 逻辑 ID」（见 preview.resourceArtifactID）。因此先按主键直查，
+		// 未命中再按逻辑 ID 拼出确定性 ID 复查。
 		art, err := tx.Artifacts().Get(ctx, domain.ArtifactID(artifactID))
+		if err != nil {
+			if !errors.Is(err, domain.ErrNotFound) {
+				return err
+			}
+			art, err = tx.Artifacts().Get(ctx, domain.ArtifactID(string(rev)+":"+artifactID))
+		}
 		if err != nil || art.RevisionID != rev {
 			return domain.ErrNotFound
 		}

@@ -20,38 +20,39 @@ var errNotImplemented = errors.New("fake: method not implemented")
 // fakeService 实现完整的 app.Service，每个方法由一个可替换的函数字段承载。
 // 未设置的函数返回 errNotImplemented，避免测试因默认放行而虚假通过。
 type fakeService struct {
-	principalFn   func(ctx context.Context, token string) (*domain.Principal, error)
-	loginFn       func(ctx context.Context, username, password string) (*app.LoginResult, error)
-	logoutFn      func(ctx context.Context, token string) error
-	accountFn     func(ctx context.Context, p domain.Principal) (*app.Account, error)
-	searchFn      func(ctx context.Context, p domain.Principal, req app.SearchRequest) (*app.SearchResult, error)
-	suggestFn     func(ctx context.Context, p domain.Principal, prefix string, types []domain.TagType) ([]domain.TagSuggestion, error)
-	detailFn      func(ctx context.Context, p domain.Principal, id domain.ModelID) (*domain.ModelDetail, error)
-	patchModelFn  func(ctx context.Context, p domain.Principal, id domain.ModelID, expected int64, patch app.PatchRequest) (*domain.ModelDetail, error)
-	bulkTagFn     func(ctx context.Context, p domain.Principal, req app.BulkTagRequest) (*app.BulkTagResult, error)
-	previewFn     func(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, adminRoute bool) (*app.PreviewBundle, error)
-	resourceFn    func(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, artifactID string, adminRoute bool) (*app.PreviewResource, error)
-	reviewsFn     func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, error)
-	decideFn      func(ctx context.Context, p domain.Principal, rev domain.RevisionID, expected int64, dec app.ReviewDecision) (*domain.ReviewItem, error)
-	createRootFn  func(ctx context.Context, p domain.Principal, path, label string) (*domain.Root, error)
-	rootsFn       func(ctx context.Context, p domain.Principal) ([]domain.Root, error)
-	requestScanFn func(ctx context.Context, p domain.Principal, rootID domain.RootID) (*app.ScanAccepted, error)
-	jobFn         func(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error)
-	jobEventsFn   func(ctx context.Context, p domain.Principal, id domain.JobID) (<-chan app.JobEvent, error)
-	usersFn       func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error)
-	createUserFn  func(ctx context.Context, p domain.Principal, req app.CreateUserRequest) (*domain.User, error)
-	updateUserFn  func(ctx context.Context, p domain.Principal, id domain.UserID, req app.UpdateUserRequest) (*domain.User, error)
-	groupsFn      func(ctx context.Context, p domain.Principal) ([]domain.Group, error)
-	createGroupFn func(ctx context.Context, p domain.Principal, name string) (*domain.Group, error)
-	setMembersFn  func(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error
-	tagsFn        func(ctx context.Context, p domain.Principal, typ *domain.TagType, after string, limit int) ([]domain.Tag, error)
-	createTagFn   func(ctx context.Context, p domain.Principal, typ domain.TagType, name string) (*domain.Tag, error)
-	renameTagFn   func(ctx context.Context, p domain.Principal, id domain.TagID, name string) error
-	mergeTagsFn   func(ctx context.Context, p domain.Principal, from, into domain.TagID) error
-	policiesFn    func(ctx context.Context, p domain.Principal) ([]domain.TagPolicy, error)
-	impactFn      func(ctx context.Context, p domain.Principal, tagID domain.TagID) (*app.PolicyImpact, error)
-	setPolicyFn   func(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expected int64) error
-	auditFn       func(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error)
+	principalFn      func(ctx context.Context, token string) (*domain.Principal, error)
+	loginFn          func(ctx context.Context, username, password string) (*app.LoginResult, error)
+	logoutFn         func(ctx context.Context, token string) error
+	accountFn        func(ctx context.Context, p domain.Principal) (*app.Account, error)
+	searchFn         func(ctx context.Context, p domain.Principal, req app.SearchRequest) (*app.SearchResult, error)
+	suggestFn        func(ctx context.Context, p domain.Principal, prefix string, types []domain.TagType) ([]domain.TagSuggestion, error)
+	detailFn         func(ctx context.Context, p domain.Principal, id domain.ModelID) (*domain.ModelDetail, error)
+	patchModelFn     func(ctx context.Context, p domain.Principal, id domain.ModelID, expected int64, patch app.PatchRequest) (*domain.ModelDetail, error)
+	bulkTagFn        func(ctx context.Context, p domain.Principal, req app.BulkTagRequest) (*app.BulkTagResult, error)
+	previewFn        func(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, adminRoute bool) (*app.PreviewBundle, error)
+	resourceFn       func(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, artifactID string, adminRoute bool) (*app.PreviewResource, error)
+	reviewsFn        func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, error)
+	decideFn         func(ctx context.Context, p domain.Principal, rev domain.RevisionID, expected int64, dec app.ReviewDecision) (*domain.ReviewItem, error)
+	createRootFn     func(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
+	setRootTrustedFn func(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
+	rootsFn          func(ctx context.Context, p domain.Principal) ([]domain.Root, error)
+	requestScanFn    func(ctx context.Context, p domain.Principal, rootID domain.RootID) (*app.ScanAccepted, error)
+	jobFn            func(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error)
+	jobEventsFn      func(ctx context.Context, p domain.Principal, id domain.JobID) (<-chan app.JobEvent, error)
+	usersFn          func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error)
+	createUserFn     func(ctx context.Context, p domain.Principal, req app.CreateUserRequest) (*domain.User, error)
+	updateUserFn     func(ctx context.Context, p domain.Principal, id domain.UserID, req app.UpdateUserRequest) (*domain.User, error)
+	groupsFn         func(ctx context.Context, p domain.Principal) ([]domain.Group, error)
+	createGroupFn    func(ctx context.Context, p domain.Principal, name string) (*domain.Group, error)
+	setMembersFn     func(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error
+	tagsFn           func(ctx context.Context, p domain.Principal, typ *domain.TagType, after string, limit int) ([]domain.Tag, error)
+	createTagFn      func(ctx context.Context, p domain.Principal, typ domain.TagType, name string) (*domain.Tag, error)
+	renameTagFn      func(ctx context.Context, p domain.Principal, id domain.TagID, name string) error
+	mergeTagsFn      func(ctx context.Context, p domain.Principal, from, into domain.TagID) error
+	policiesFn       func(ctx context.Context, p domain.Principal) ([]domain.TagPolicy, error)
+	impactFn         func(ctx context.Context, p domain.Principal, tagID domain.TagID) (*app.PolicyImpact, error)
+	setPolicyFn      func(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expected int64) error
+	auditFn          func(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error)
 
 	// calls 记录最后一次被调用的名义键，用于断言「未授权时不应触达用例」。
 	calls []string
@@ -172,12 +173,12 @@ func (f *fakeService) DecideReview(ctx context.Context, p domain.Principal, rev 
 	return f.decideFn(ctx, p, rev, expected, dec)
 }
 
-func (f *fakeService) CreateRoot(ctx context.Context, p domain.Principal, path, label string) (*domain.Root, error) {
+func (f *fakeService) CreateRoot(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error) {
 	f.note("CreateRoot")
 	if f.createRootFn == nil {
 		return nil, errNotImplemented
 	}
-	return f.createRootFn(ctx, p, path, label)
+	return f.createRootFn(ctx, p, path, label, trusted)
 }
 
 func (f *fakeService) Roots(ctx context.Context, p domain.Principal) ([]domain.Root, error) {
@@ -432,4 +433,13 @@ func decodeJSON[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 		t.Fatalf("body is not JSON: %v; raw=%q", err, rec.Body.String())
 	}
 	return v
+}
+
+// SetRootTrusted 记录调用；默认未实现。
+func (f *fakeService) SetRootTrusted(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error {
+	f.note("SetRootTrusted")
+	if f.setRootTrustedFn == nil {
+		return errNotImplemented
+	}
+	return f.setRootTrustedFn(ctx, p, rootID, trusted)
 }

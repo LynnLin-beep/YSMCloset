@@ -38,7 +38,9 @@ type Service interface {
 	DecideReview(ctx context.Context, p domain.Principal, rev domain.RevisionID, expectedVersion int64, decision ReviewDecision) (*domain.ReviewItem, error)
 
 	// ---- 根目录与作业 ----
-	CreateRoot(ctx context.Context, p domain.Principal, path, label string) (*domain.Root, error)
+	CreateRoot(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
+	// SetRootTrusted 变更根目录可信标记（管理员，写审计）。
+	SetRootTrusted(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
 	Roots(ctx context.Context, p domain.Principal) ([]domain.Root, error)
 	RequestScan(ctx context.Context, p domain.Principal, rootID domain.RootID) (*ScanAccepted, error)
 	Job(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error)

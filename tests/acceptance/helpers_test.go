@@ -3,8 +3,11 @@ package acceptance
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -91,4 +94,26 @@ func countRows(t *testing.T, e *env, query string) int {
 		t.Fatalf("query %q: %v", query, err)
 	}
 	return n
+}
+
+// TestMain 预构建 ymm-worker 并注入 YMM_WORKER_PATH：
+// 解码链路需要真实子进程，测试不能在进程内伪造。
+func TestMain(m *testing.M) {
+	if os.Getenv("YMM_WORKER_PATH") == "" {
+		dir, err := os.MkdirTemp("", "ymm-testbin")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "TestMain: mktemp: %v\n", err)
+			os.Exit(1)
+		}
+		defer os.RemoveAll(dir)
+		bin := filepath.Join(dir, "ymm-worker")
+		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/ymm-worker")
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "TestMain: build ymm-worker: %v\n", err)
+			os.Exit(1)
+		}
+		os.Setenv("YMM_WORKER_PATH", bin)
+	}
+	os.Exit(m.Run())
 }

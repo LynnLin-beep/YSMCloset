@@ -1,0 +1,11 @@
+-- 0003_roots_trusted.sql — 根目录的可信标记
+--
+-- 背景（设计稿 §5.3）：不可信输入必须在受限沙箱里解码；达不到目标隔离时停用该路径。
+-- 本机实测无法创建 user namespace（容器安全策略拒绝），因此引入「可信根」：
+-- 管理员显式声明某个根目录的内容可信（自建/已审核资产），该根允许在无沙箱环境下解码。
+--
+-- 约束：
+--   * 默认 0（不可信）：未显式声明时仍走 index-only，保持 fail-closed。
+--   * 变更必须经管理员接口并写审计（app.SetRootTrusted）。
+--   * 解码时始终写入诊断 TRUSTED_DECODE_WITHOUT_SANDBOX，使风险在 UI/审计中可见。
+ALTER TABLE roots ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0;

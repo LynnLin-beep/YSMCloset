@@ -10,31 +10,35 @@ import (
 // rootRepo 是管理员配置的可信根目录。
 type rootRepo struct{ q querier }
 
-const rootColumns = `id, path, label, enabled, created_at`
+const rootColumns = `id, path, label, enabled, trusted, created_at`
 
 func scanRoot(s scanner) (*domain.Root, error) {
 	var (
-		r       domain.Root
-		enabled int
-		created int64
+		r                domain.Root
+		enabled, trusted int
+		created          int64
 	)
-	if err := s.Scan(&r.ID, &r.Path, &r.Label, &enabled, &created); err != nil {
+	if err := s.Scan(&r.ID, &r.Path, &r.Label, &enabled, &trusted, &created); err != nil {
 		return nil, err
 	}
 	r.Enabled = enabled != 0
+	r.Trusted = trusted != 0
 	r.CreatedAt = fromMicro(created)
 	return &r, nil
 }
 
 // Create 登记根目录；路径唯一。
 func (r *rootRepo) Create(ctx context.Context, root domain.Root) error {
-	enabled := 0
+	enabled, trusted := 0, 0
 	if root.Enabled {
 		enabled = 1
 	}
+	if root.Trusted {
+		trusted = 1
+	}
 	_, err := r.q.ExecContext(ctx,
-		`INSERT INTO roots (`+rootColumns+`) VALUES (?, ?, ?, ?, ?)`,
-		root.ID, root.Path, root.Label, enabled, micro(root.CreatedAt))
+		`INSERT INTO roots (`+rootColumns+`) VALUES (?, ?, ?, ?, ?, ?)`,
+		root.ID, root.Path, root.Label, enabled, trusted, micro(root.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("sqlite: create root %q: %w", root.Path, err)
 	}
@@ -83,6 +87,25 @@ func (r *rootRepo) SetEnabled(ctx context.Context, id domain.RootID, enabled boo
 	res, err := r.q.ExecContext(ctx, `UPDATE roots SET enabled = ? WHERE id = ?`, v, id)
 	if err != nil {
 		return fmt.Errorf("sqlite: set root enabled: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// SetTrusted 设置根目录的可信标记。
+//
+// 这是一次安全相关的状态变更：置 true 表示允许在无沙箱时解码该根的内容，
+// 变更必须由应用层写审计（app.SetRootTrusted），仓储只负责持久化。
+func (r *rootRepo) SetTrusted(ctx context.Context, id domain.RootID, trusted bool) error {
+	v := 0
+	if trusted {
+		v = 1
+	}
+	res, err := r.q.ExecContext(ctx, `UPDATE roots SET trusted = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: set root trusted: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound

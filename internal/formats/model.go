@@ -589,7 +589,7 @@ func loadAnimations(ctx context.Context, c Container, entries []Entry, lim Limit
 func convertAnimation(name string, entry animationEntry, boneSet map[string]bool) (RawAnimation, error) {
 	clip := RawAnimation{ID: name, LengthSec: entry.AnimationLength, Loop: LoopOnce}
 	switch {
-	case entry.HoldOnLastFrame:
+	case entry.HoldOnLastFrame || loopHoldsLastFrame(entry.Loop):
 		clip.Loop = LoopHold
 	case loopEnabled(entry.Loop):
 		clip.Loop = LoopLoop
@@ -930,4 +930,19 @@ func sanitizeID(s string) string {
 		out = out[:128]
 	}
 	return out
+}
+
+// loopHoldsLastFrame 识别 Bedrock 的 "loop": "hold_on_last_frame" 写法。
+//
+// 官方动画格式用这个字符串表达「播一次并停在末帧」，等价于 IR 的 loop=hold；
+// 旧实现只认 hold_on_last_frame 布尔字段，会把这类动画错误降级成 once。
+func loopHoldsLastFrame(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return strings.EqualFold(s, "hold_on_last_frame")
 }

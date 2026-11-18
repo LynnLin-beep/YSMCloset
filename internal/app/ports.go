@@ -141,6 +141,8 @@ type RootRepo interface {
 	Get(ctx context.Context, id domain.RootID) (*domain.Root, error)
 	List(ctx context.Context) ([]domain.Root, error)
 	SetEnabled(ctx context.Context, id domain.RootID, enabled bool) error
+	// SetTrusted 设置根目录的可信标记；置 true 即允许无沙箱解码该根内容（需写审计）。
+	SetTrusted(ctx context.Context, id domain.RootID, trusted bool) error
 }
 
 // SourceRepo 是来源登记与对账状态。

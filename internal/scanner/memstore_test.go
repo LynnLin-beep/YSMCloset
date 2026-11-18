@@ -279,3 +279,14 @@ func (g *seqIDs) NewID(prefix string) string {
 	g.n++
 	return fmt.Sprintf("%s-%d", prefix, g.n)
 }
+
+// SetTrusted 更新内存中的可信标记（测试 stub）。
+func (r *stubRoots) SetTrusted(ctx context.Context, id domain.RootID, trusted bool) error {
+	root, ok := r.store.roots[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	root.Trusted = trusted
+	r.store.roots[id] = root
+	return nil
+}

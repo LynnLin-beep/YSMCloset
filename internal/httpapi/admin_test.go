@@ -27,7 +27,7 @@ func TestAdminRootsAndScan(t *testing.T) {
 		return []domain.Root{*created}, nil
 	}
 	var gotPath, gotLabel string
-	svc.createRootFn = func(_ context.Context, _ domain.Principal, path, label string) (*domain.Root, error) {
+	svc.createRootFn = func(_ context.Context, _ domain.Principal, path, label string, trusted bool) (*domain.Root, error) {
 		gotPath, gotLabel = path, label
 		return created, nil
 	}

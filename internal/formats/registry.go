@@ -147,7 +147,14 @@ func (r *Registry) Decode(ctx context.Context, snap SourceSnapshot, lim Limits) 
 		}
 		return result, &CodeError{Class: ClassDenied, Code: CodeUntrustedDecodeDisabled, Message: reason}
 	}
+	return r.decode(ctx, snap, lim, nil)
+}
 
+// decode 是 Decode / DecodeTrusted 共同执行的解码主体。
+//
+// extraDiags 会在成功时并入结果诊断（例如可信根解码的「无沙箱」风险提示），
+// 保证风险不会因为走担保路径而消失。
+func (r *Registry) decode(ctx context.Context, snap SourceSnapshot, lim Limits, extraDiags []domain.Diagnostic) (DecodeResult, error) {
 	if err := ctx.Err(); err != nil {
 		return DecodeResult{}, err
 	}
@@ -226,12 +233,16 @@ func (r *Registry) Decode(ctx context.Context, snap SourceSnapshot, lim Limits) 
 		caps = sanitizeCapabilities(*resp.Capabilities)
 	}
 	cleanup = false
+	diags := resp.Diagnostics
+	if len(extraDiags) > 0 {
+		diags = append(append([]domain.Diagnostic{}, diags...), extraDiags...)
+	}
 	return DecodeResult{
 		Match:        resp.Format.Match(),
 		Capabilities: caps,
 		Model:        model,
 		Resources:    resources,
-		Diagnostics:  resp.Diagnostics,
+		Diagnostics:  diags,
 		StageDir:     stageDir,
 	}, nil
 }

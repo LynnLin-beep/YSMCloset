@@ -11,7 +11,8 @@ import (
 // ---- 根目录与作业 ----
 
 // CreateRoot 配置可信根目录（管理员）。不提供任意路径浏览器。
-func (a *App) CreateRoot(ctx context.Context, p domain.Principal, path, label string) (*domain.Root, error) {
+// CreateRoot 配置可信根目录（管理员）。trusted=true 表示管理员显式声明该根内容可信。
+func (a *App) CreateRoot(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error) {
 	if !p.IsAdmin() {
 		return nil, domain.ErrForbidden
 	}
@@ -23,13 +24,18 @@ func (a *App) CreateRoot(ctx context.Context, p domain.Principal, path, label st
 		Path:      path,
 		Label:     label,
 		Enabled:   true,
+		Trusted:   trusted,
 		CreatedAt: domain.Time(a.clock.Now()),
 	}
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		if err := tx.Roots().Create(ctx, root); err != nil {
 			return err
 		}
-		return a.audit(ctx, tx, p, "root.create", "root", string(root.ID), "")
+		detail := "trusted=false"
+		if trusted {
+			detail = "trusted=true"
+		}
+		return a.audit(ctx, tx, p, "root.create", "root", string(root.ID), detail)
 	})
 	if err != nil {
 		return nil, err
@@ -401,5 +407,32 @@ func (a *App) SetGroupMembers(ctx context.Context, p domain.Principal, id domain
 			return err
 		}
 		return a.audit(ctx, tx, p, "group.members", "group", string(id), strconv.Itoa(len(userIDs)))
+	})
+}
+
+// SetRootTrusted 变更根目录的可信标记（管理员）。
+//
+// 置 true 意味着允许在沙箱不可用时解码该根内容，属安全相关的显式授权，必须写审计；
+// 置 false 让后续 ingest 立即回到 index-only（已发布预览不受影响）。
+func (a *App) SetRootTrusted(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error {
+	if !p.IsAdmin() {
+		return domain.ErrForbidden
+	}
+	return a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		root, err := tx.Roots().Get(ctx, rootID)
+		if err != nil {
+			return domain.ErrNotFound
+		}
+		if root.Trusted == trusted {
+			return nil
+		}
+		if err := tx.Roots().SetTrusted(ctx, rootID, trusted); err != nil {
+			return err
+		}
+		detail := "trusted=false"
+		if trusted {
+			detail = "trusted=true"
+		}
+		return a.audit(ctx, tx, p, "root.trust", "root", string(rootID), detail)
 	})
 }

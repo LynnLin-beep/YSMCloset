@@ -1,0 +1,5 @@
+{
+  "extra_animations": [
+    { "name": "缺失片段", "animation": "animation.ymm_synthetic_broken.does_not_exist" }
+  ]
+}

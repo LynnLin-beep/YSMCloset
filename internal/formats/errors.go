@@ -23,6 +23,11 @@ const (
 const (
 	// CodeUntrustedDecodeDisabled：沙箱门控关闭，只做 probe + 索引（设计稿 §5.3、§9 M0）。
 	CodeUntrustedDecodeDisabled = "UNTRUSTED_DECODE_DISABLED"
+	// CodeTrustedDecodeNoSandbox：管理员显式声明可信根，在无沙箱环境解码。
+	//
+	// 这是**风险可见化**的诊断：它不表示失败，但必须出现在能力/诊断列表里，
+	// 让审核者知道该预览来自「操作员担保」而非「隔离执行」。
+	CodeTrustedDecodeNoSandbox = "TRUSTED_DECODE_WITHOUT_SANDBOX"
 	// 容器与条目访问。
 	CodeUnrecognizedContainer = "UNRECOGNIZED_CONTAINER"
 	CodeUnreadableSnapshot    = "UNREADABLE_SNAPSHOT"

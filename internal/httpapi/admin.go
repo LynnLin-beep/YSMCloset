@@ -47,6 +47,8 @@ func (s *server) roots(w http.ResponseWriter, r *http.Request) {
 type createRootBody struct {
 	Path  string `json:"path"`
 	Label string `json:"label,omitempty"`
+	// Trusted 由管理员显式声明：允许在沙箱不可用时解码该根内容。
+	Trusted bool `json:"trusted,omitempty"`
 }
 
 // createRoot 处理 POST /admin/roots：只登记配置，不提供任意路径浏览。
@@ -71,7 +73,7 @@ func (s *server) createRoot(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, invalidFields(fields...))
 		return
 	}
-	root, err := s.svc.CreateRoot(r.Context(), *p, body.Path, body.Label)
+	root, err := s.svc.CreateRoot(r.Context(), *p, body.Path, body.Label, body.Trusted)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -544,6 +546,41 @@ func (s *server) mergeTags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.svc.MergeTags(r.Context(), *p, body.From, body.Into); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// rootTrustBody 是 PATCH /admin/roots/{id} 的请求体。
+type rootTrustBody struct {
+	Trusted *bool `json:"trusted"`
+}
+
+// patchRoot 处理 PATCH /admin/roots/{id}：变更根目录可信标记（管理员）。
+//
+// 置 trusted=true 意味着允许在沙箱不可用时解码该根内容，属安全相关授权：
+// 用例层会写审计，前端与会话无法绕过。
+func (s *server) patchRoot(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.principal(w, r)
+	if !ok {
+		return
+	}
+	id := domain.RootID(r.PathValue("id"))
+	if id == "" {
+		s.fail(w, r, domain.ErrNotFound)
+		return
+	}
+	var body rootTrustBody
+	if err := s.decodeBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if body.Trusted == nil {
+		s.fail(w, r, invalid("trusted", "REQUIRED"))
+		return
+	}
+	if err := s.svc.SetRootTrusted(r.Context(), *p, id, *body.Trusted); err != nil {
 		s.fail(w, r, err)
 		return
 	}

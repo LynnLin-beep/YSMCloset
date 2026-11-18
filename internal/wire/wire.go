@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/catalog"
@@ -20,6 +22,7 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/ingest"
 	"github.com/ysm-model-manager/ymm/internal/jobs"
 	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
+	"github.com/ysm-model-manager/ymm/internal/platform"
 	"github.com/ysm-model-manager/ymm/internal/policy"
 	"github.com/ysm-model-manager/ymm/internal/preview"
 	"github.com/ysm-model-manager/ymm/internal/scanner"
@@ -66,6 +69,13 @@ func Build(opts Options) (*Runtime, error) {
 	if opts.DataDir == "" {
 		return nil, errors.New("wire: DataDir is required")
 	}
+	// 统一转绝对路径：SQLite DSN 与 worker 的 outputDir 都要求绝对路径，
+	// 否则解码会在 WORKER_PATH_ESCAPE 处失败（实测过）。
+	absDataDir, err := filepath.Abs(opts.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("wire: resolve data dir: %w", err)
+	}
+	opts.DataDir = absDataDir
 	log := opts.Logger
 	if log == nil {
 		log = slog.Default()
@@ -97,7 +107,21 @@ func Build(opts Options) (*Runtime, error) {
 	authenticator := identity.NewAuthenticator(store, hasher, issuer, clock)
 
 	evaluator := policy.New(clock)
-	registry := formats.NewRegistry()
+
+	// 解码门控：进程级沙箱能力（不含「可信根」担保，那是每个根自己的事）。
+	// 沙箱不可用时 Decode 一律拒绝；可信根走 Registry.DecodeTrusted。
+	sandbox := platform.Probe()
+	decodeGate := func() (bool, string) { return platform.DecodeAllowed(sandbox) }
+	registryOpts := []formats.Option{
+		formats.WithStageRoot(filepath.Join(cacheRoot, ".staging")),
+		formats.WithDecodeAllowed(decodeGate),
+		formats.WithStderrSink(nil),
+	}
+	if wp := workerPath(); wp != "" {
+		registryOpts = append(registryOpts, formats.WithWorkerPath(wp))
+	}
+	registry := formats.NewRegistry(registryOpts...)
+
 	validator := preview.NewValidator()
 	publisher := preview.NewPublisher(preview.PublisherConfig{
 		Root:      cacheRoot,
@@ -159,11 +183,12 @@ func Build(opts Options) (*Runtime, error) {
 // Handler 返回作业处理器（scan_root / ingest_source）。
 func (r *Runtime) Handler() *ingest.Ingester {
 	return &ingest.Ingester{
-		Store:    app.Store(r.DB),
-		Clock:    r.clock,
-		IDs:      app.RandomIDGen{},
-		Registry: r.Formats,
-		Scanner:  r.Scanner,
+		Store:     app.Store(r.DB),
+		Clock:     r.clock,
+		IDs:       app.RandomIDGen{},
+		Registry:  r.Formats,
+		Scanner:   r.Scanner,
+		Publisher: r.Preview,
 	}
 }
 
@@ -378,4 +403,23 @@ func itoa64(v int64) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// workerPath 解析 ymm-worker 可执行文件：显式环境变量优先，其次同目录，最后 PATH。
+//
+// 找不到时返回空串：Registry 会在真正解码时报出可操作的错误（不会静默降级）。
+func workerPath() string {
+	if v := strings.TrimSpace(os.Getenv("YMM_WORKER_PATH")); v != "" {
+		return v
+	}
+	if exe, err := os.Executable(); err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "ymm-worker")
+		if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
+			return candidate
+		}
+	}
+	if p, err := exec.LookPath("ymm-worker"); err == nil {
+		return p
+	}
+	return ""
 }

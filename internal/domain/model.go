@@ -90,10 +90,15 @@ type ModelRevision struct {
 
 // Root 是管理员配置的可信根目录。
 type Root struct {
-	ID        RootID    `json:"id"`
-	Path      string    `json:"path"`
-	Label     string    `json:"label"`
-	Enabled   bool      `json:"enabled"`
+	ID      RootID `json:"id"`
+	Path    string `json:"path"`
+	Label   string `json:"label"`
+	Enabled bool   `json:"enabled"`
+	// Trusted 表示管理员显式声明该根目录内容可信。
+	//
+	// 只有 trusted 根允许在沙箱不可用时解码；false 时保持 index-only（fail-closed）。
+	// 变更必须经管理员接口并写审计。
+	Trusted   bool      `json:"trusted"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 

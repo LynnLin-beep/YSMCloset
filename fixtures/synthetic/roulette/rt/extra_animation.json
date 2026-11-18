@@ -1,0 +1,9 @@
+{
+  "extra_animations": [
+    { "name": "挥手", "animation": "animation.ymm_synthetic_roulette.wave" },
+    { "name": "坐下", "animation": "animation.ymm_synthetic_roulette.sit" }
+  ],
+  "extra_animation_classify": [
+    { "name": "动作", "animations": ["挥手"] }
+  ]
+}
