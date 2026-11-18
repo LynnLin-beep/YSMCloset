@@ -175,6 +175,10 @@ func TestBulkTagValidatesRequest(t *testing.T) {
 			AddTags: []domain.TagID{tagExtra},
 		},
 		"unknown_tag": {Items: []app.BulkTagItem{{ModelID: modelID, ExpectedRowVersion: 3}}, AddTags: []domain.TagID{"tag-missing"}},
+		"missing_model_id": {
+			Items:   []app.BulkTagItem{{ModelID: "", ExpectedRowVersion: 3}},
+			AddTags: []domain.TagID{tagExtra},
+		},
 	}
 	for name, req := range cases {
 		t.Run(name, func(t *testing.T) {

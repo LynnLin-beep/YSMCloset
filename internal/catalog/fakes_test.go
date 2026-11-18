@@ -267,6 +267,7 @@ type settingsRepo struct {
 	catalogEpoch int64
 	policyBumps  int
 	catalogBumps int
+	bumpErr      error
 }
 
 func (r *settingsRepo) Epochs(context.Context) (int64, int64, error) {
@@ -282,7 +283,7 @@ func (r *settingsRepo) BumpPolicy(context.Context, time.Time) error {
 func (r *settingsRepo) BumpCatalog(context.Context, time.Time) error {
 	r.catalogBumps++
 	r.catalogEpoch++
-	return nil
+	return r.bumpErr
 }
 
 // fakeTx 实现 app.Tx；外部仓储不实现（未注入即 panic）。

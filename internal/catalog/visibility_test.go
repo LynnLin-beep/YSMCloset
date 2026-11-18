@@ -103,6 +103,20 @@ func TestDefaultVisibilityMatchesFrozenSemantics(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "no_tags_at_all",
+			mutate: func(f *fixture) {
+				delete(f.tx.models.tags, modelID)
+			},
+			want: true,
+		},
+		{
+			name: "tags_repo_reports_missing",
+			mutate: func(f *fixture) {
+				f.tx.models.tagsErr = domain.ErrNotFound
+			},
+			want: false,
+		},
+		{
 			name: "unrestricted_tag_no_policy",
 			mutate: func(f *fixture) {
 				f.tx.models.tags[modelID] = []domain.Tag{{ID: tagAuthor, Type: domain.TagAuthor}}

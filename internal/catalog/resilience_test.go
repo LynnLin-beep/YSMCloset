@@ -210,3 +210,15 @@ func TestBulkTagPropagatesMidBatchWriteFailure(t *testing.T) {
 		t.Fatal("写入失败后不应递增目录代次")
 	}
 }
+
+// TestBumpCatalogErrorPropagates 代次写失败必须上抛，否则游标会在旧代次上继续使用。
+func TestBumpCatalogErrorPropagates(t *testing.T) {
+	f := newFixture(t, true)
+	f.settings.bumpErr = boom
+	_, err := f.svc.Patch(context.Background(), f.tx, f.editor, modelID, 3, domain.MetadataPatch{
+		DisplayName: strPtr("改名"),
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want boom", err)
+	}
+}
