@@ -41,9 +41,9 @@ func (s *server) reviews(w http.ResponseWriter, r *http.Request) {
 
 // reviewDecisionBody 是 PATCH /admin/reviews/{rev} 的请求体。
 type reviewDecisionBody struct {
-	Approve     bool            `json:"approve"`
-	Reason      string          `json:"reason,omitempty"`
-	RatingTagID *domain.TagID   `json:"ratingTagId,omitempty"`
+	Approve     bool          `json:"approve"`
+	Reason      string        `json:"reason,omitempty"`
+	RatingTagID *domain.TagID `json:"ratingTagId,omitempty"`
 }
 
 // decideReview 处理管理员审核结论：If-Match 绑定版本 row_version。

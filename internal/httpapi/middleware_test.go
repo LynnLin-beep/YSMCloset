@@ -11,6 +11,9 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
+// testConfig 返回填好默认值的配置，供中间件单测使用。
+func testConfig() Config { return Config{}.withDefaults() }
+
 func TestSecurityHeaders(t *testing.T) {
 	h := securityHeaders(testConfig())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -65,9 +68,9 @@ func TestCSPDoesNotAllowRemoteSources(t *testing.T) {
 }
 
 func TestRecoverDoesNotLeakStack(t *testing.T) {
-	h := recoverMiddleware(testConfig())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := requestID(recoverMiddleware(testConfig())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic(errors.New("boom at /data/private/path.go:42"))
-	}))
+	})))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/models", nil))
 
@@ -92,10 +95,10 @@ func TestRecoverDoesNotLeakStack(t *testing.T) {
 
 func TestPanicAfterPartialWriteKeepsStatus(t *testing.T) {
 	// 已经写过响应头时不能再改状态码；关键是连接不崩、不泄漏栈。
-	h := recoverMiddleware(testConfig())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := requestID(recoverMiddleware(testConfig())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		panic("late panic")
-	}))
+	})))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/models", nil))
 	if rec.Code != http.StatusOK {
@@ -179,7 +182,7 @@ func TestFormatETag(t *testing.T) {
 }
 
 func TestRateLimiterPerKey(t *testing.T) {
-	lim := newRateLimiter(1, 1, testConfig().now)
+	lim := newRateLimiter(1, 1, testConfig().Now)
 	if !lim.allow("a") {
 		t.Fatal("首个请求应放行")
 	}

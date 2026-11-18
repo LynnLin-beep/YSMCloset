@@ -127,11 +127,11 @@ func TestModelDetailEmitsETag(t *testing.T) {
 		t.Fatalf("ETag = %q, want %q", etag, `"m-m1-7"`)
 	}
 	var detail struct {
-		ID           string   `json:"id"`
-		DisplayName  string   `json:"displayName"`
-		SourceID     string   `json:"sourceId"`
-		SourceStatus string   `json:"sourceStatus"`
-		Tags         []any    `json:"tags"`
+		ID           string `json:"id"`
+		DisplayName  string `json:"displayName"`
+		SourceID     string `json:"sourceId"`
+		SourceStatus string `json:"sourceStatus"`
+		Tags         []any  `json:"tags"`
 		Capability   struct {
 			Indexed string `json:"indexed"`
 			Static  string `json:"static"`

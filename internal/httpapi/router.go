@@ -2,32 +2,7 @@ package httpapi
 
 import (
 	"net/http"
-
-	"github.com/ysm-model-manager/ymm/internal/app"
 )
-
-// server 持有依赖与配置；所有处理器都是它的方法。
-type server struct {
-	svc          app.Service
-	cfg          Config
-	loginLimiter *rateLimiter
-}
-
-// New 构造 HTTP 处理器。中间件顺序：
-//
-//	requestID → recover（不泄漏栈）→ 安全头（private/no-store、nosniff、HTML 的 CSP）
-//	→ 认证（Cookie → app.Service.Principal）→ 路由（写请求再经 CSRF，登录再经限速）
-//
-// 顺序即安全边界：认证先于 CSRF（未认证请求先得到 401），CSRF 先于用例层。
-func New(svc app.Service, cfg Config) http.Handler {
-	cfg = cfg.withDefaults()
-	s := &server{
-		svc:          svc,
-		cfg:          cfg,
-		loginLimiter: newRateLimiter(cfg.LoginRatePerSecond, cfg.LoginBurst, cfg.Now),
-	}
-	return requestID(recoverMiddleware(cfg)(securityHeaders(cfg)(s.authMiddleware(s.mux()))))
-}
 
 // Route 是路由表的一条记录（路径相对 API 前缀，与 OpenAPI paths 同形）。
 type Route struct {
@@ -48,6 +23,12 @@ type routeSpec struct {
 
 // routeSpecs 是与 api/openapi.yaml 逐条对齐的唯一路由清单。
 // 顺序与 OpenAPI 文档顺序一致；routes_test.go 会用 yaml 解析契约后比对集合。
+//
+// 契约缺口（不在此处补路由，避免漂移；需 lead 走 "contract:" 变更）：
+//   - app.Service.RenameTag / MergeTags 没有任何 OpenAPI 路由可挂载；
+//   - app.Service.Suggest 没有 limit 参数，GET /tags/suggest 的 limit 只做区间校验；
+//   - domain.ReviewItem 没有版本字段，PATCH /admin/reviews/{rev} 的 If-Match 只能由
+//     客户端按 "r-<revisionId>-<version>" 构造（服务端无法在 GET 时回写该 ETag）。
 var routeSpecs = []routeSpec{
 	{method: http.MethodPost, path: "/sessions", public: true, csrfExempt: true, bind: func(s *server) http.HandlerFunc { return s.login }},
 	{method: http.MethodDelete, path: "/sessions/current", bind: func(s *server) http.HandlerFunc { return s.logout }},
@@ -98,15 +79,23 @@ func Routes() []Route {
 	return out
 }
 
+// fallbackMethods 是需要显式兜底 405 的方法集合。
+// 逐方法注册（而不是注册一条「无方法」的路径模式）是必须的：
+// 路径模式 "…/models/{id}" 会与同层的字面路径 "…/models/bulk-tag" 冲突，
+// ServeMux 会因此 panic，而方法+路径模式之间只有更具体的字面路径胜出，不冲突。
+var fallbackMethods = []string{
+	http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+}
+
 // mux 注册全部路由。使用 Go 1.22+ ServeMux 的方法 + 路径通配语法，不引第三方 router。
 //
 // 额外注册两类兜底，保证错误体仍是统一的 JSON（而不是 mux 的纯文本）：
-//   - 每个已知路径的「无方法」模式 → 405 METHOD_NOT_ALLOWED
+//   - 已知路径上未声明的方法 → 405 METHOD_NOT_ALLOWED
 //   - 根模式 "/" → 404 NOT_FOUND
 func (s *server) mux() *http.ServeMux {
 	mux := http.NewServeMux()
 
-	pathOnly := make(map[string]bool, len(routeSpecs))
+	declared := make(map[string]map[string]bool, len(routeSpecs))
 	registered := make(map[string]bool, len(routeSpecs))
 	for _, spec := range routeSpecs {
 		pattern := spec.method + " " + s.cfg.BasePath + spec.path
@@ -116,18 +105,29 @@ func (s *server) mux() *http.ServeMux {
 		registered[pattern] = true
 
 		h := spec.bind(s)
-		if !spec.public {
-			h = s.requireSession(h)
-		}
+		// 写请求先过 CSRF，但「需要会话」包在最外层：未认证一律先得到 401，
+		// 已认证但 CSRF 不合法才得到 403（与计划里的中间件顺序一致）。
 		if isWriteMethod(spec.method) && !spec.csrfExempt {
 			h = s.csrfGuard(h)
 		}
+		if !spec.public {
+			h = s.requireSession(h)
+		}
 		mux.Handle(pattern, h)
-		pathOnly[spec.path] = true
+
+		if declared[spec.path] == nil {
+			declared[spec.path] = make(map[string]bool, 2)
+		}
+		declared[spec.path][spec.method] = true
 	}
 
-	for path := range pathOnly {
-		mux.Handle(s.cfg.BasePath+path, http.HandlerFunc(s.methodNotAllowed))
+	for path, methods := range declared {
+		for _, method := range fallbackMethods {
+			if methods[method] {
+				continue
+			}
+			mux.Handle(method+" "+s.cfg.BasePath+path, http.HandlerFunc(s.methodNotAllowed))
+		}
 	}
 	mux.Handle("/", http.HandlerFunc(s.notFound))
 	return mux

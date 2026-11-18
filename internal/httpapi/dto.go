@@ -14,9 +14,9 @@ import (
 
 // accountDTO 是 GET /me 与登录成功后的 Account（字段类型未导出，须投影）。
 type accountDTO struct {
-	User        accountUserDTO  `json:"user"`
+	User        accountUserDTO    `json:"user"`
 	Groups      []accountGroupDTO `json:"groups"`
-	PolicyEpoch int64           `json:"policyEpoch"`
+	PolicyEpoch int64             `json:"policyEpoch"`
 }
 
 type accountUserDTO struct {

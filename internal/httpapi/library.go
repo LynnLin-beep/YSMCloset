@@ -13,12 +13,12 @@ import (
 
 // 分页与检索参数上限（与 api/openapi.yaml 一致）。
 const (
-	defaultSearchLimit = 24
-	maxSearchLimit     = 100
-	maxQueryLength     = 200
-	maxSuggestLimit    = 50
+	defaultSearchLimit  = 24
+	maxSearchLimit      = 100
+	maxQueryLength      = 200
+	maxSuggestLimit     = 50
 	defaultSuggestLimit = 10
-	maxSuggestPrefix   = 64
+	maxSuggestPrefix    = 64
 )
 
 // previewIRMediaType 是 ModelIR v1 的固定媒体类型。
@@ -44,7 +44,6 @@ func (s *server) searchModels(w http.ResponseWriter, r *http.Request) {
 		res = &app.SearchResult{}
 	}
 	page := res.SearchResult
-	page.PolicyEpoch = res.PolicyEpoch
 	writeJSON(w, http.StatusOK, normalizeSearchPage(&page))
 }
 
@@ -92,6 +91,9 @@ func (s *server) suggestTags(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	// 契约缺口：app.Service.Suggest 没有 limit 参数（冻结契约），
+	// 这里仍校验区间以保持与 OpenAPI 一致的 422 行为，条数上限由用例层决定。
+	_ = limit
 	types, err := tagTypes(q, "types")
 	if err != nil {
 		s.fail(w, r, err)

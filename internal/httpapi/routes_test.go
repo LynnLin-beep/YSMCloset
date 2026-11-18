@@ -100,7 +100,7 @@ func TestRoutesAreReachable(t *testing.T) {
 
 	for _, r := range httpapi.Routes() {
 		path := "/api/v1" + strings.NewReplacer("{id}", "m1", "{rev}", "r1", "{rid}", "a1", "{tagId}", "t1").Replace(r.Path)
-		var rec = serve(h, r.Method, path, "{}")
+		rec := serve(h, r.Method, path, "{}")
 		switch {
 		case r.Method == http.MethodPost && r.Path == "/sessions":
 			if rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed {
@@ -118,7 +118,7 @@ func TestRoutesAreReachable(t *testing.T) {
 func TestUnsupportedMethodIs405(t *testing.T) {
 	svc := &fakeService{}
 	h := httpapi.New(svc, httpapi.Config{})
-	rec := serve(h, http.MethodDelete, "/api/v1/models")
+	rec := serve(h, http.MethodDelete, "/api/v1/models", "")
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405; body=%s", rec.Code, rec.Body.String())
 	}
@@ -135,7 +135,7 @@ func TestUnsupportedMethodIs405(t *testing.T) {
 func TestUnknownPathIs404(t *testing.T) {
 	svc := &fakeService{}
 	h := httpapi.New(svc, httpapi.Config{})
-	rec := serve(h, http.MethodGet, "/api/v1/does-not-exist")
+	rec := serve(h, http.MethodGet, "/api/v1/does-not-exist", "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}

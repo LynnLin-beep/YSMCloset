@@ -23,7 +23,6 @@ const (
 	codeRateLimited        = "RATE_LIMITED"
 	codePayloadTooLarge    = "PAYLOAD_TOO_LARGE"
 	codeMethodNotAllowed   = "METHOD_NOT_ALLOWED"
-	codeUnsupportedMedia   = "UNSUPPORTED_MEDIA_TYPE"
 	codeInternal           = "INTERNAL"
 )
 
@@ -38,15 +37,14 @@ const (
 	msgRateLimited        = "too many requests"
 	msgPayloadTooLarge    = "request body too large"
 	msgMethodNotAllowed   = "method not allowed"
-	msgUnsupportedMedia   = "unsupported media type"
 	msgInternal           = "internal error"
 )
 
 // errorBody 是统一错误体（OpenAPI schema Error）。
 type errorBody struct {
-	Code      string            `json:"code"`
-	Message   string            `json:"message"`
-	RequestID string            `json:"requestId"`
+	Code      string              `json:"code"`
+	Message   string              `json:"message"`
+	RequestID string              `json:"requestId"`
 	Details   []domain.FieldError `json:"details,omitempty"`
 }
 

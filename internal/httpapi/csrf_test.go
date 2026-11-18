@@ -145,3 +145,17 @@ func TestLoginOriginChecked(t *testing.T) {
 		t.Error("Origin 不合法时不应触达用例层")
 	}
 }
+
+// TestUnauthenticatedWriteGets401Not403 锁定中间件顺序：未认证的写请求先得到 401，
+// 不能让「缺 CSRF token」的 403 抢先，否则会把「未登录」与「CSRF 失败」混为一谈。
+func TestUnauthenticatedWriteGets401Not403(t *testing.T) {
+	svc := &fakeService{} // 未设置 principalFn：任何会话都无效
+	h := httpapi.New(svc, httpapi.Config{})
+	rec := serve(h, http.MethodPatch, "/api/v1/models/m1", `{"displayName":"x"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeError(t, rec); body.Code != "UNAUTHORIZED" {
+		t.Fatalf("code = %q, want UNAUTHORIZED", body.Code)
+	}
+}

@@ -93,10 +93,10 @@ func TestAdminJobStatus(t *testing.T) {
 		t.Fatalf("status = %d (body=%s)", rec.Code, rec.Body.String())
 	}
 	var job struct {
-		ID      string `json:"id"`
-		Kind    string `json:"kind"`
-		State   string `json:"state"`
-		Attempts int   `json:"attempts"`
+		ID       string `json:"id"`
+		Kind     string `json:"kind"`
+		State    string `json:"state"`
+		Attempts int    `json:"attempts"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &job); err != nil {
 		t.Fatalf("bad JSON: %v", err)
