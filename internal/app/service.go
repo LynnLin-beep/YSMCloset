@@ -23,7 +23,7 @@ type Service interface {
 
 	// ---- 库与检索 ----
 	Search(ctx context.Context, p domain.Principal, req SearchRequest) (*SearchResult, error)
-	Suggest(ctx context.Context, p domain.Principal, prefix string, types []domain.TagType) ([]domain.TagSuggestion, error)
+	Suggest(ctx context.Context, p domain.Principal, prefix string, types []domain.TagType, limit int) ([]domain.TagSuggestion, error)
 	ModelDetail(ctx context.Context, p domain.Principal, id domain.ModelID) (*domain.ModelDetail, error)
 	// PatchModel 编辑普通字段；expectedRowVersion 来自 If-Match。
 	PatchModel(ctx context.Context, p domain.Principal, id domain.ModelID, expectedRowVersion int64, patch PatchRequest) (*domain.ModelDetail, error)

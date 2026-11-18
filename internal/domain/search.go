@@ -124,5 +124,8 @@ type ReviewItem struct {
 	Capability   CapabilitySet `json:"capability"`
 	Diagnostics  []Diagnostic  `json:"diagnostics,omitempty"`
 	Redacted     bool          `json:"redacted"`
-	SubmittedAt  time.Time     `json:"submittedAt"`
+	// Version 是候选版本的当前版本号，供 PATCH /admin/reviews/{rev} 的 If-Match 使用。
+	// 客户端必须原样回传；用其它版本号提交会被 412 拒绝。
+	Version     int64     `json:"version"`
+	SubmittedAt time.Time `json:"submittedAt"`
 }

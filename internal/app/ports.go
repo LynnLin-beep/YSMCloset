@@ -157,9 +157,14 @@ type SourceRepo interface {
 type JobRepo interface {
 	// Enqueue 以 dedupe_key 去重：若存在 queued/running 的同键作业则返回已有 ID。
 	Enqueue(ctx context.Context, j domain.Job) (id domain.JobID, created bool, err error)
+	// Claim 领走一个可执行作业。没有可领作业时返回 domain.ErrNotFound
+	// （不是空作业、也不是 nil），调用方可据此区分「空闲」与「出错」。
 	Claim(ctx context.Context, owner string, now time.Time, lease time.Duration) (*domain.Job, error)
 	Renew(ctx context.Context, id domain.JobID, owner string, now time.Time, lease time.Duration) error
-	// Finish 只能由当前持有 leased 的 owner 完成；否则返回 domain.ErrPreconditionFailed。
+	// Finish 只能由当前持有租约的 owner 完成；否则返回 domain.ErrPreconditionFailed。
+	//
+	// state=domain.JobQueued 表示「重新排队」（暂态错误重试）：实现必须清空租约字段，
+	// 且不得写入 finished_at，使作业可被下一次 Claim 领走。其它终态才写 finished_at。
 	Finish(ctx context.Context, id domain.JobID, owner string, state domain.JobState, lastError string, now time.Time) error
 	Get(ctx context.Context, id domain.JobID) (*domain.Job, error)
 	ListByState(ctx context.Context, state domain.JobState, limit int) ([]domain.Job, error)

@@ -8,48 +8,17 @@ import (
 	"strings"
 	"unicode"
 
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
+	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
-
-// foldCaser 是 Unicode 默认 casefold（不依赖 locale）。
-var foldCaser = cases.Fold()
 
 // Normalize 执行检索归一：NFKC → Unicode casefold → 空白折叠。
 //
-// 这是名称、关键词与检索键的唯一归一实现；改动会同时影响
-// FilterHash，因此必须保持幂等（Normalize(Normalize(s)) == Normalize(s)）。
-func Normalize(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = norm.NFKC.String(s)
-	s = foldCaser.String(s)
-	return collapseSpace(s)
-}
+// 唯一实现在 internal/textnorm；本函数只做转发，保证标签规范名、检索键与
+// FilterHash 共用同一归一（避免同一词在不同入口不相等）。
+func Normalize(s string) string { return textnorm.Normalize(s) }
 
 // SearchKey 生成检索键：名称保留原文，检索键走归一。
 func SearchKey(name string) string { return Normalize(name) }
-
-// collapseSpace 把任意连续空白（含全角空格）折叠为单个半角空格并去掉首尾空白。
-func collapseSpace(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	pendingSpace := false
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			// 只有当已经写出内容时才登记一个待补空格，天然裁掉首尾空白。
-			pendingSpace = b.Len() > 0
-			continue
-		}
-		if pendingSpace {
-			b.WriteByte(' ')
-			pendingSpace = false
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
 
 // isWordRune 报告某个码点是否属于词单元。
 //

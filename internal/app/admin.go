@@ -1,0 +1,405 @@
+package app
+
+import (
+	"context"
+	"strconv"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/domain"
+)
+
+// ---- 根目录与作业 ----
+
+// CreateRoot 配置可信根目录（管理员）。不提供任意路径浏览器。
+func (a *App) CreateRoot(ctx context.Context, p domain.Principal, path, label string) (*domain.Root, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	if path == "" {
+		return nil, domain.NewValidation(domain.FieldError{Field: "path", Reason: "required"})
+	}
+	root := domain.Root{
+		ID:        domain.RootID(a.ids.NewID(PrefixRoot)),
+		Path:      path,
+		Label:     label,
+		Enabled:   true,
+		CreatedAt: domain.Time(a.clock.Now()),
+	}
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if err := tx.Roots().Create(ctx, root); err != nil {
+			return err
+		}
+		return a.audit(ctx, tx, p, "root.create", "root", string(root.ID), "")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &root, nil
+}
+
+// Roots 列出根目录（管理员）。
+func (a *App) Roots(ctx context.Context, p domain.Principal) ([]domain.Root, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	var out []domain.Root
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		var err error
+		out, err = tx.Roots().List(ctx)
+		return err
+	})
+	return out, err
+}
+
+// RequestScan 入队一次根目录扫描并返回作业 ID。
+func (a *App) RequestScan(ctx context.Context, p domain.Principal, rootID domain.RootID) (*ScanAccepted, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	if a.queue == nil {
+		return nil, domain.ErrUnsupported
+	}
+	var jobID domain.JobID
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if _, err := tx.Roots().Get(ctx, rootID); err != nil {
+			return domain.ErrNotFound
+		}
+		id, _, err := a.queue.Enqueue(ctx, domain.Job{
+			ID:        domain.JobID(a.ids.NewID(PrefixJob)),
+			Kind:      domain.JobScanRoot,
+			DedupeKey: "scan:" + string(rootID),
+			Payload:   string(rootID),
+			State:     domain.JobQueued,
+			CreatedAt: domain.Time(a.clock.Now()),
+		})
+		if err != nil {
+			return err
+		}
+		jobID = id
+		return a.audit(ctx, tx, p, "root.scan", "root", string(rootID), string(id))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &ScanAccepted{JobID: jobID}, nil
+}
+
+// Job 返回作业状态（管理员）。
+func (a *App) Job(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	var out *domain.JobView
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		j, err := tx.Jobs().Get(ctx, id)
+		if err != nil {
+			return domain.ErrNotFound
+		}
+		out = &domain.JobView{
+			ID: j.ID, Kind: j.Kind, State: j.State, Attempts: j.Attempts,
+			LastError: j.LastError, CreatedAt: j.CreatedAt, UpdatedAt: j.UpdatedAt, FinishedAt: j.FinishedAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// JobEvents 是作业状态的 SSE 数据源：先校验权限，再按 1 秒粒度轮询状态变化。
+//
+// 说明：首版用轮询而不是全局事件总线，因为总线难以保证「会话或权限变化即关闭」
+// （设计稿 §7.2）。调用方 ctx 取消（含中间件检测到撤权）即关闭通道。
+func (a *App) JobEvents(ctx context.Context, p domain.Principal, id domain.JobID) (<-chan JobEvent, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	// 首先确认作业存在且当前主体有权查看，避免用事件流探测作业是否存在。
+	if _, err := a.Job(ctx, p, id); err != nil {
+		return nil, err
+	}
+	ch := make(chan JobEvent, 4)
+	go func() {
+		defer close(ch)
+		var last domain.JobState
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			view, err := a.Job(ctx, p, id)
+			if err != nil {
+				return
+			}
+			if view.State != last {
+				last = view.State
+				select {
+				case ch <- JobEvent{JobID: id, State: view.State, Detail: view.LastError}:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if view.State == domain.JobSucceeded || view.State == domain.JobFailed || view.State == domain.JobCanceled {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return ch, nil
+}
+
+// ---- 账户、组 ----
+
+// Users 列出账户（管理员）。
+func (a *App) Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	var out []domain.User
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		var err error
+		out, err = tx.Identities().ListUsers(ctx, domain.UserID(after), limit)
+		return err
+	})
+	return out, err
+}
+
+// CreateUser 创建账户（管理员）。口令哈希在事务外计算，避免占用 SQLite 单写锁。
+func (a *App) CreateUser(ctx context.Context, p domain.Principal, req CreateUserRequest) (*domain.User, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	var fields []domain.FieldError
+	if len(req.Username) < 3 {
+		fields = append(fields, domain.FieldError{Field: "username", Reason: "too short"})
+	}
+	if len(req.Password) < 12 {
+		fields = append(fields, domain.FieldError{Field: "password", Reason: "too short"})
+	}
+	if !req.Role.Valid() {
+		fields = append(fields, domain.FieldError{Field: "role", Reason: "unknown role"})
+	}
+	if len(fields) > 0 {
+		return nil, domain.NewValidation(fields...)
+	}
+	hash, err := a.hasher.Hash(req.Password)
+	if err != nil {
+		return nil, err
+	}
+	now := domain.Time(a.clock.Now())
+	u := domain.User{
+		ID:           domain.UserID(a.ids.NewID(PrefixUser)),
+		Username:     req.Username,
+		PasswordHash: hash,
+		Role:         req.Role,
+		Active:       true,
+		RowVersion:   1,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	err = a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if err := tx.Identities().CreateUser(ctx, u); err != nil {
+			return err
+		}
+		for _, gid := range req.Groups {
+			if _, err := tx.Identities().GroupByID(ctx, gid); err != nil {
+				return domain.NewValidation(domain.FieldError{Field: "groups", Reason: "unknown group"})
+			}
+			if err := tx.Identities().AddMember(ctx, gid, u.ID); err != nil {
+				return err
+			}
+		}
+		return a.audit(ctx, tx, p, "user.create", "user", string(u.ID), "role="+string(u.Role))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+// UpdateUser 更新账户（管理员）。
+func (a *App) UpdateUser(ctx context.Context, p domain.Principal, id domain.UserID, req UpdateUserRequest) (*domain.User, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	var hash string
+	if req.Password != nil {
+		if len(*req.Password) < 12 {
+			return nil, domain.NewValidation(domain.FieldError{Field: "password", Reason: "too short"})
+		}
+		h, err := a.hasher.Hash(*req.Password)
+		if err != nil {
+			return nil, err
+		}
+		hash = h
+	}
+	var out *domain.User
+	now := domain.Time(a.clock.Now())
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		u, err := tx.Identities().UserByID(ctx, id)
+		if err != nil {
+			return domain.ErrNotFound
+		}
+		if req.ExpectedRowVersion != 0 && u.RowVersion != req.ExpectedRowVersion {
+			return domain.ErrPreconditionFailed
+		}
+		if req.Role != nil {
+			if !req.Role.Valid() {
+				return domain.NewValidation(domain.FieldError{Field: "role", Reason: "unknown role"})
+			}
+			rv, err := tx.Identities().UpdateUserRole(ctx, id, *req.Role, u.RowVersion, now)
+			if err != nil {
+				return err
+			}
+			u.Role = *req.Role
+			u.RowVersion = rv
+		}
+		if req.Active != nil {
+			rv, err := tx.Identities().UpdateUserActive(ctx, id, *req.Active, u.RowVersion, now)
+			if err != nil {
+				return err
+			}
+			u.Active = *req.Active
+			u.RowVersion = rv
+			if !*req.Active {
+				// 禁用账户必须立即失效其会话（设计稿 §10 撤权口径）。
+				if _, err := tx.Sessions().DeleteByUser(ctx, id); err != nil {
+					return err
+				}
+			}
+		}
+		if hash != "" {
+			if err := tx.Identities().UpdateUserPassword(ctx, id, hash, now); err != nil {
+				return err
+			}
+		}
+		if req.Groups != nil {
+			current, err := tx.Identities().GroupsOfUser(ctx, id)
+			if err != nil {
+				return err
+			}
+			want := map[domain.GroupID]bool{}
+			for _, g := range *req.Groups {
+				want[g] = true
+			}
+			for _, g := range current {
+				if !want[g] {
+					if err := tx.Identities().RemoveMember(ctx, g, id); err != nil {
+						return err
+					}
+				}
+			}
+			have := map[domain.GroupID]bool{}
+			for _, g := range current {
+				have[g] = true
+			}
+			for g := range want {
+				if _, err := tx.Identities().GroupByID(ctx, g); err != nil {
+					return domain.NewValidation(domain.FieldError{Field: "groups", Reason: "unknown group"})
+				}
+				if !have[g] {
+					if err := tx.Identities().AddMember(ctx, g, id); err != nil {
+						return err
+					}
+				}
+			}
+			// 组成员变化即权限变化：提升策略代次让旧游标与旧订阅失效。
+			if err := tx.Settings().BumpPolicy(ctx, now); err != nil {
+				return err
+			}
+		}
+		if err := a.audit(ctx, tx, p, "user.update", "user", string(id), ""); err != nil {
+			return err
+		}
+		out = u
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Groups 列出组（管理员）。
+func (a *App) Groups(ctx context.Context, p domain.Principal) ([]domain.Group, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	var out []domain.Group
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		var err error
+		out, err = tx.Identities().ListGroups(ctx, 200)
+		return err
+	})
+	return out, err
+}
+
+// CreateGroup 创建组（管理员）。
+func (a *App) CreateGroup(ctx context.Context, p domain.Principal, name string) (*domain.Group, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	if name == "" {
+		return nil, domain.NewValidation(domain.FieldError{Field: "name", Reason: "required"})
+	}
+	g := domain.Group{ID: domain.GroupID(a.ids.NewID(PrefixGroup)), Name: name, CreatedAt: domain.Time(a.clock.Now())}
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if err := tx.Identities().CreateGroup(ctx, g); err != nil {
+			return err
+		}
+		return a.audit(ctx, tx, p, "group.create", "group", string(g.ID), "")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
+// SetGroupMembers 整体替换组成员（管理员）；权限变化提升策略代次。
+func (a *App) SetGroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error {
+	if !p.IsAdmin() {
+		return domain.ErrForbidden
+	}
+	now := domain.Time(a.clock.Now())
+	return a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if _, err := tx.Identities().GroupByID(ctx, id); err != nil {
+			return domain.ErrNotFound
+		}
+		current, err := tx.Identities().MembersOfGroup(ctx, id)
+		if err != nil {
+			return err
+		}
+		want := map[domain.UserID]bool{}
+		for _, u := range userIDs {
+			want[u] = true
+		}
+		for _, u := range current {
+			if !want[u] {
+				if err := tx.Identities().RemoveMember(ctx, id, u); err != nil {
+					return err
+				}
+			}
+		}
+		have := map[domain.UserID]bool{}
+		for _, u := range current {
+			have[u] = true
+		}
+		for u := range want {
+			if !have[u] {
+				if err := tx.Identities().AddMember(ctx, id, u); err != nil {
+					return err
+				}
+			}
+		}
+		if err := tx.Settings().BumpPolicy(ctx, now); err != nil {
+			return err
+		}
+		return a.audit(ctx, tx, p, "group.members", "group", string(id), strconv.Itoa(len(userIDs)))
+	})
+}

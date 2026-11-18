@@ -91,15 +91,12 @@ func (s *server) suggestTags(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	// 契约缺口：app.Service.Suggest 没有 limit 参数（冻结契约），
-	// 这里仍校验区间以保持与 OpenAPI 一致的 422 行为，条数上限由用例层决定。
-	_ = limit
 	types, err := tagTypes(q, "types")
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	items, err := s.svc.Suggest(r.Context(), *p, prefix, types)
+	items, err := s.svc.Suggest(r.Context(), *p, prefix, types, limit)
 	if err != nil {
 		s.fail(w, r, err)
 		return

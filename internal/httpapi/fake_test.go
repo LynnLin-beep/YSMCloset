@@ -108,7 +108,7 @@ func (f *fakeService) Search(ctx context.Context, p domain.Principal, req app.Se
 	return f.searchFn(ctx, p, req)
 }
 
-func (f *fakeService) Suggest(ctx context.Context, p domain.Principal, prefix string, types []domain.TagType) ([]domain.TagSuggestion, error) {
+func (f *fakeService) Suggest(ctx context.Context, p domain.Principal, prefix string, types []domain.TagType, limit int) ([]domain.TagSuggestion, error) {
 	f.note("Suggest")
 	if f.suggestFn == nil {
 		return nil, errNotImplemented
