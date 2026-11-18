@@ -1,0 +1,299 @@
+// Package sqlite 是 app.Store / app.Tx 的 SQLite 适配器：迁移、仓储与可见性 SQL。
+//
+// 约束（设计稿 §2、§4.1、§4.2、§10；计划 T3）：
+//   - 纯 Go 驱动 modernc.org/sqlite，CGO_ENABLED=0；固定 WAL + busy_timeout + foreign_keys。
+//   - 单写连接池（SetMaxOpenConns(1)）：读也走同一连接，读判定与写入共享同一代次快照。
+//   - 可见性谓词只在 visibility.go 组装，上层不得自拼（app.ModelRepo 注释同义）。
+//   - 时间戳一律 UTC 微秒整数；排序固定 updated_at DESC, model_id ASC。
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+
+	_ "modernc.org/sqlite" // 注册 "sqlite" 驱动
+)
+
+// dsnPragmas 是计划 T3 要求 1 的固定连接串参数。
+const dsnPragmas = "_pragma=journal_mode(WAL)" +
+	"&_pragma=busy_timeout(5000)" +
+	"&_pragma=foreign_keys(1)" +
+	"&_pragma=synchronous(NORMAL)"
+
+// openTimeout 是 Open 内建库与迁移的上限。
+const openTimeout = 30 * time.Second
+
+// DB 实现 app.Store。*DB 可直接传给 internal/app 组合根。
+type DB struct {
+	sql *sql.DB
+}
+
+var _ app.Store = (*DB)(nil)
+
+// Open 打开（必要时创建）数据库文件、应用挂起的迁移，返回可用的 *DB。
+//
+// path 可以是普通文件路径，也可以是 "file:" 开头的 SQLite URI。
+func Open(path string) (*DB, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("sqlite: empty database path")
+	}
+	pool, err := sql.Open("sqlite", buildDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: open %q: %w", path, err)
+	}
+	// SQLite 单写；连接池收缩到 1 保证同一时刻只有一个事务持有库，
+	// 避免 "database is locked" 与判定/写入跨连接不一致（设计稿 §10）。
+	pool.SetMaxOpenConns(1)
+	pool.SetMaxIdleConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), openTimeout)
+	defer cancel()
+	if err := pool.PingContext(ctx); err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("sqlite: ping %q: %w", path, err)
+	}
+	if err := applyMigrations(ctx, pool, time.Now().UTC()); err != nil {
+		_ = pool.Close()
+		return nil, err
+	}
+	return &DB{sql: pool}, nil
+}
+
+// buildDSN 组装带固定 pragma 的连接串。
+func buildDSN(path string) string {
+	if strings.HasPrefix(path, "file:") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		return path + sep + dsnPragmas
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: dsnPragmas}
+	return u.String()
+}
+
+// Close 释放底层连接池。
+func (db *DB) Close() error {
+	if db == nil || db.sql == nil {
+		return nil
+	}
+	return db.sql.Close()
+}
+
+type txCtxKey struct{}
+
+// WithTx 在单个事务中执行 fn；fn 返回错误则回滚。
+//
+// 事务内必须只通过传入的 Tx 访问数据：连接池只有 1 个连接，
+// 在事务未结束时旁路使用 db.sql 会自锁。为尽早暴露该错误，
+// 嵌套调用 WithTx 会直接返回错误而不是死锁。
+func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Value(txCtxKey{}) != nil {
+		return fmt.Errorf("sqlite: WithTx must not be nested")
+	}
+	sqlTx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin: %w", err)
+	}
+	t := &tx{q: sqlTx, sqlTx: sqlTx}
+	defer func() {
+		// fn 内 panic 时也保证连接归还，避免连接池被永久占满。
+		if p := recover(); p != nil {
+			_ = sqlTx.Rollback()
+			panic(p)
+		}
+	}()
+	if err := fn(context.WithValue(ctx, txCtxKey{}, t), t); err != nil {
+		_ = sqlTx.Rollback()
+		return err
+	}
+	if err := sqlTx.Commit(); err != nil {
+		_ = sqlTx.Rollback()
+		return fmt.Errorf("sqlite: commit: %w", err)
+	}
+	return nil
+}
+
+// Stats 暴露连接池统计，供测试与启动自检确认单写约束。
+func (db *DB) Stats() sql.DBStats { return db.sql.Stats() }
+
+// querier 是 *sql.Tx 的最小子集，仓储只依赖它，保证始终在事务内执行。
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// tx 实现 app.Tx：同一事务内共享 *sql.Tx，保证读判定与写入同快照。
+type tx struct {
+	q     querier
+	sqlTx *sql.Tx
+
+	identities *identityRepo
+	sessions   *sessionRepo
+	models     *modelRepo
+	revisions  *revisionRepo
+	tags       *tagRepo
+	policies   *policyRepo
+	roots      *rootRepo
+	sources    *sourceRepo
+	jobs       *jobRepo
+	artifacts  *artifactRepo
+	audit      *auditRepo
+	settings   *settingsRepo
+}
+
+var _ app.Tx = (*tx)(nil)
+
+func (t *tx) Identities() app.IdentityRepo {
+	if t.identities == nil {
+		t.identities = &identityRepo{q: t.q}
+	}
+	return t.identities
+}
+
+func (t *tx) Sessions() app.SessionRepo {
+	if t.sessions == nil {
+		t.sessions = &sessionRepo{q: t.q}
+	}
+	return t.sessions
+}
+
+func (t *tx) Models() app.ModelRepo {
+	if t.models == nil {
+		t.models = &modelRepo{q: t.q}
+	}
+	return t.models
+}
+
+func (t *tx) Revisions() app.RevisionRepo {
+	if t.revisions == nil {
+		t.revisions = &revisionRepo{q: t.q}
+	}
+	return t.revisions
+}
+
+func (t *tx) Tags() app.TagRepo {
+	if t.tags == nil {
+		t.tags = &tagRepo{q: t.q}
+	}
+	return t.tags
+}
+
+func (t *tx) Policies() app.PolicyRepo {
+	if t.policies == nil {
+		t.policies = &policyRepo{q: t.q}
+	}
+	return t.policies
+}
+
+func (t *tx) Roots() app.RootRepo {
+	if t.roots == nil {
+		t.roots = &rootRepo{q: t.q}
+	}
+	return t.roots
+}
+
+func (t *tx) Sources() app.SourceRepo {
+	if t.sources == nil {
+		t.sources = &sourceRepo{q: t.q}
+	}
+	return t.sources
+}
+
+func (t *tx) Jobs() app.JobRepo {
+	if t.jobs == nil {
+		t.jobs = &jobRepo{q: t.q}
+	}
+	return t.jobs
+}
+
+func (t *tx) Artifacts() app.ArtifactRepo {
+	if t.artifacts == nil {
+		t.artifacts = &artifactRepo{q: t.q}
+	}
+	return t.artifacts
+}
+
+func (t *tx) Audit() app.AuditRepo {
+	if t.audit == nil {
+		t.audit = &auditRepo{q: t.q}
+	}
+	return t.audit
+}
+
+func (t *tx) Settings() app.SettingsRepo {
+	if t.settings == nil {
+		t.settings = &settingsRepo{q: t.q}
+	}
+	return t.settings
+}
+
+// ---- 时间戳与参数辅助 -------------------------------------------------------
+
+// micro 是计划 T3 要求 8 的编码：UTC 微秒整数。
+func micro(t time.Time) int64 { return domain.Time(t).UnixMicro() }
+
+// fromMicro 是 micro 的逆运算。
+func fromMicro(v int64) time.Time { return time.UnixMicro(v).UTC() }
+
+// microPtr 把可选时间转为可绑定的 NULL/整数。
+func microPtr(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return micro(*t)
+}
+
+// timeFromNull 把可空整数列转为可选时间。
+func timeFromNull(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := fromMicro(v.Int64)
+	return &t
+}
+
+// placeholders 生成 "?,?,?" 片段；n==0 返回空串。
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// idArgs 把类型化 ID 切片转成绑定参数。
+func idArgs[T ~string](ids []T) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = string(id)
+	}
+	return out
+}
+
+// appendArgs 拼接参数片段，避免调用方反复 append 出错。
+func appendArgs(dst []any, groups ...[]any) []any {
+	for _, g := range groups {
+		dst = append(dst, g...)
+	}
+	return dst
+}
+
+// ---- 错误映射 ---------------------------------------------------------------
+
+// errNotFound 报告是否为 sql.ErrNoRows。
+func errNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+// errUnimplemented 是分阶段开发期的占位错误；最终版本不应出现。
+var errUnimplemented = errors.New("sqlite: not implemented")

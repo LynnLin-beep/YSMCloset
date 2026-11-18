@@ -32,8 +32,12 @@ for target in linux/amd64 windows/amd64 linux/arm64; do
   echo "  ok $target"
 done
 
-step "go test -race"
-if [ "$QUICK" = "1" ]; then
+. scripts/_race_support.sh
+step "go test"
+if ! race_supported; then
+  echo "  本机不支持 -race（无 C 编译器 / CGO_ENABLED=0），退化为普通测试；CI 主机必须跑 -race" >&2
+fi
+if [ "$QUICK" = "1" ] || ! race_supported; then
   go test ./... -count=1
 else
   go test ./... -race -count=1
@@ -51,7 +55,7 @@ if [ -f web/package.json ]; then
 fi
 
 step "契约漂移检查"
-go test ./internal/httpapi/... -run 'TestRoutesMatchOpenAPI' -count=1 2>/dev/null || \
+go test ./internal/httpapi/... -run TestRoutesMatchOpenAPI -count=1 2>/dev/null || \
   echo "  （httpapi 尚未提供路由对齐测试，M1 结束前必须补齐）"
 
 printf '\n\033[1;32mCI 全部步骤通过\033[0m\n'

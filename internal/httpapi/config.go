@@ -1,0 +1,119 @@
+// Package httpapi 是 YMM 的 HTTP 接口层：REST / SSE 路由、认证与 CSRF 中间件、
+// DTO 归一与错误映射。路由与 api/openapi.yaml 逐条对齐（见 routes_test.go）。
+//
+// 边界（与冻结契约一致）：
+//   - 权限判定只在 app.Service 内完成；本包不做可见性判断，只负责把
+//     domain 哨兵错误映射为对外状态码，且不可见与不存在都映射为 404。
+//   - 内部错误文本永不下发给客户端；422 的 details 只来自 domain.ValidationError。
+//   - 主体只来自认证中间件（Cookie），不接受请求体声明的身份。
+package httpapi
+
+import (
+	"time"
+)
+
+const (
+	// defaultBasePath 与 OpenAPI servers[0].url 对齐。
+	defaultBasePath = "/api/v1"
+	// defaultCookieName 是会话 Cookie 名（OpenAPI securitySchemes.sessionCookie.name）。
+	defaultCookieName = "ymm_session"
+	// defaultCSRFCookieName 是双提交 Cookie 名；非 HttpOnly，供同源脚本读取后放进 X-CSRF-Token。
+	defaultCSRFCookieName = "ymm_csrf"
+	// defaultMaxBodyBytes 是请求体上限 1 MiB（计划 Global Constraints）。
+	defaultMaxBodyBytes = 1 << 20
+	// defaultLoginRate / defaultLoginBurst 是登录令牌桶默认值（按用户名 + 远端分桶）。
+	defaultLoginRate  = 1.0
+	defaultLoginBurst = 5
+	// defaultSSEHeartbeat 是 SSE 心跳与重新授权间隔。
+	defaultSSEHeartbeat = 15 * time.Second
+	// defaultRetryHint 是 SSE 断线重连提示（毫秒）。
+	defaultRetryHint = 3000
+)
+
+// defaultCSP 是收紧的内容安全策略：不放行任意外部来源，模型声明的远程 URL 无法加载。
+// 只对 HTML 响应下发（本服务 API 默认不产出 HTML，预留给同源前端页面）。
+const defaultCSP = "default-src 'none'; " +
+	"script-src 'self'; " +
+	"style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; " +
+	"font-src 'self'; " +
+	"media-src 'self' blob:; " +
+	"connect-src 'self'; " +
+	"worker-src 'self' blob:; " +
+	"object-src 'none'; " +
+	"base-uri 'none'; " +
+	"form-action 'none'; " +
+	"frame-ancestors 'none'"
+
+// Config 是 HTTP 层的运行配置。零值可用（各字段有安全默认值）。
+type Config struct {
+	// BasePath 是 API 前缀，默认 "/api/v1"（须与 OpenAPI servers 对齐）。
+	BasePath string
+	// CookieName 是会话 Cookie 名，默认 "ymm_session"。
+	CookieName string
+	// CSRFCookieName 是双提交 Cookie 名，默认 "ymm_csrf"。
+	CSRFCookieName string
+	// CookieSecure 让会话与 CSRF Cookie 带 Secure；生产 HTTPS 必须开启，
+	// 仅 loopback 明文模式可关闭（设计稿 §4.2）。
+	CookieSecure bool
+	// AllowedOrigins 是额外信任的写请求 Origin（同机 HTTPS 反代场景）。
+	// 同源（Origin 的 host 等于请求 Host）始终允许；为空表示只允许同源。
+	AllowedOrigins []string
+	// MaxBodyBytes 是请求体上限，默认 1 MiB；超出返回 413。
+	MaxBodyBytes int64
+	// LoginRatePerSecond / LoginBurst 是登录令牌桶参数（按用户名 + 远端分桶）。
+	LoginRatePerSecond float64
+	LoginBurst         int
+	// SSEHeartbeat 是 SSE 心跳间隔，同时也是重新授权的检查间隔。
+	SSEHeartbeat time.Duration
+	// CSP 覆盖默认内容安全策略（只影响 HTML 响应）。
+	CSP string
+	// Now 是可注入时钟；测试不得直接依赖 time.Now。
+	Now func() time.Time
+	// Logf 是内部日志出口（不回显给客户端）。默认丢弃。
+	Logf func(format string, args ...any)
+}
+
+// withDefaults 返回填好默认值的配置副本。
+func (c Config) withDefaults() Config {
+	if c.BasePath == "" {
+		c.BasePath = defaultBasePath
+	}
+	for len(c.BasePath) > 1 && c.BasePath[len(c.BasePath)-1] == '/' {
+		c.BasePath = c.BasePath[:len(c.BasePath)-1]
+	}
+	if c.BasePath[0] != '/' {
+		c.BasePath = "/" + c.BasePath
+	}
+	if c.CookieName == "" {
+		c.CookieName = defaultCookieName
+	}
+	if c.CSRFCookieName == "" {
+		c.CSRFCookieName = defaultCSRFCookieName
+	}
+	if c.MaxBodyBytes <= 0 {
+		c.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	if c.LoginRatePerSecond <= 0 {
+		c.LoginRatePerSecond = defaultLoginRate
+	}
+	if c.LoginBurst <= 0 {
+		c.LoginBurst = defaultLoginBurst
+	}
+	if c.SSEHeartbeat <= 0 {
+		c.SSEHeartbeat = defaultSSEHeartbeat
+	}
+	if c.CSP == "" {
+		c.CSP = defaultCSP
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Logf == nil {
+		c.Logf = func(string, ...any) {}
+	}
+	return c
+}
+
+// now 返回当前时间（配置注入优先）。
+func (c Config) now() time.Time { return c.Now() }

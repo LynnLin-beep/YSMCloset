@@ -1,0 +1,335 @@
+// Package scanner 实现可信根目录的对账：受限遍历、变更检测、候选来源登记。
+//
+// 设计约束（设计稿 §5.1 / §5.3）：
+//   - 遍历以受信目录句柄为锚（os.OpenRoot），拒绝符号链接/junction、UNC/绝对路径、
+//     条目穿越与规范化冲突（含大小写）；目录深度上限 16。
+//   - 快速比较 (kind,size,mtime)，发现变化才计算摘要：文件用 SHA-256，
+//     目录用「按规范相对路径排序后的条目摘要」。
+//   - 只有 Complete=true 的完整对账才允许调用 MarkMissingNotSeen；
+//     任何遍历异常都使 Complete=false 且不标记 missing（临时不可读 ≠ 删除）。
+//   - 命中候选包目录后不对其子资产重复登记。
+//   - 本包不解析资产、不判定格式，也不写模型/版本表；候选取舍由 deps 注入。
+package scanner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+)
+
+// Mode 是对账模式。
+type Mode string
+
+const (
+	// ModeFull 是全量对账：为新增/变化的候选计算内容摘要（默认模式）。
+	ModeFull Mode = "full"
+	// ModeQuick 是快速对账：仍按 (kind,size,mtime) 判定候选，但不计算摘要，
+	// 保留已有摘要并把工作交给 ingest 作业（watcher 触发的周期扫描用）。
+	ModeQuick Mode = "quick"
+)
+
+// Valid 报告模式是否为已知取值。
+func (m Mode) Valid() bool { return m == ModeFull || m == ModeQuick }
+
+// ErrRootDisabled 表示根目录已被管理员停用，不应继续对账。
+var ErrRootDisabled = errors.New("scanner: root disabled")
+
+// IngestEnqueuer 决定候选来源是否入队 ingest 作业。
+//
+// 实现由组合根注入（lead 在 internal/app 里用 jobs.Queue 适配）；扫描器本身不
+// 构造 Job，也不假设去重键。tx 保证「登记来源」与「入队作业」在同一事务提交。
+// 返回 created=false 表示同键作业已存在（幂等重扫不会重复入队）。
+type IngestEnqueuer interface {
+	EnqueueIngest(ctx context.Context, tx app.Tx, src domain.Source) (domain.JobID, bool, error)
+}
+
+// IngestFunc 把普通函数适配为 IngestEnqueuer。
+type IngestFunc func(ctx context.Context, tx app.Tx, src domain.Source) (domain.JobID, bool, error)
+
+// EnqueueIngest 实现 IngestEnqueuer。
+func (f IngestFunc) EnqueueIngest(ctx context.Context, tx app.Tx, src domain.Source) (domain.JobID, bool, error) {
+	return f(ctx, tx, src)
+}
+
+// Deps 是扫描器依赖。Store 必需，其余可留零值。
+type Deps struct {
+	Store app.Store
+	// Clock 是可注入时钟；nil 时使用系统时钟。
+	Clock app.Clock
+	// IDs 生成来源 ID；nil 时使用内置 crypto/rand 生成器。
+	IDs app.IDGen
+	// Ingest 决定是否入队 ingest 作业；nil 时只登记来源、不入队。
+	Ingest IngestEnqueuer
+	// MaxDepth 覆盖目录深度上限；0 使用默认值 16。
+	MaxDepth int
+}
+
+// Scanner 执行单个根目录的对账。可并发用于不同根（按根加锁由调用方负责）。
+type Scanner struct {
+	store    app.Store
+	clock    app.Clock
+	ids      app.IDGen
+	ingest   IngestEnqueuer
+	maxDepth int
+}
+
+// New 构造扫描器。
+func New(deps Deps) *Scanner {
+	clock := deps.Clock
+	if clock == nil {
+		clock = systemClock{}
+	}
+	ids := deps.IDs
+	if ids == nil {
+		ids = randomIDs{}
+	}
+	maxDepth := deps.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultMaxDepth
+	}
+	return &Scanner{
+		store:    deps.Store,
+		clock:    clock,
+		ids:      ids,
+		ingest:   deps.Ingest,
+		maxDepth: maxDepth,
+	}
+}
+
+// Reconcile 对账一个根目录。
+//
+// 流程：读取根配置与已有来源（只读快照）→ 无事务遍历并计算摘要 → 单事务写入
+// 候选与缺失状态。把遍历放在事务外，避免长事务占用 SQLite 单写者。
+//
+// 错误口径：
+//   - 根不存在（domain.ErrNotFound）、已停用（ErrRootDisabled）、无法打开、
+//     事务失败 → 返回 error，报告不完整；
+//   - 遍历期的异常（符号链接、大小写冲突、超深、不可读）不返回 error，
+//     只体现在 Complete/Errors/Diagnostics 上，并且不标记 missing。
+func (s *Scanner) Reconcile(ctx context.Context, rootID domain.RootID, mode Mode) (domain.ScanReport, error) {
+	rep := domain.ScanReport{RootID: rootID}
+	if s == nil || s.store == nil {
+		return rep, errors.New("scanner: missing store dependency")
+	}
+	if mode == "" {
+		mode = ModeFull
+	}
+	if !mode.Valid() {
+		return rep, domain.NewValidation(domain.FieldError{Field: "mode", Reason: "unknown mode"})
+	}
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+	started := s.clock.Now()
+
+	root, err := s.loadRoot(ctx, rootID)
+	if err != nil {
+		return rep, err
+	}
+	if !root.Enabled {
+		return rep, ErrRootDisabled
+	}
+
+	handle, err := os.OpenRoot(root.Path)
+	if err != nil {
+		return rep, fmt.Errorf("scanner: cannot open configured root: %w", sanitizePathErr(err))
+	}
+	defer handle.Close()
+
+	w := &walker{ctx: ctx, root: handle, mode: mode, maxDepth: s.maxDepth}
+	inv := w.walk()
+
+	rep.Complete = inv.complete
+	rep.Errors = inv.errors
+	rep.Diagnostics = inv.diagnostics
+
+	if err := s.write(ctx, rootID, mode, inv, &rep); err != nil {
+		rep.Complete = false
+		return rep, err
+	}
+
+	rep.Duration = s.clock.Now().Sub(started)
+	return rep, nil
+}
+
+// loadRoot 读取根配置。
+func (s *Scanner) loadRoot(ctx context.Context, rootID domain.RootID) (*domain.Root, error) {
+	var root *domain.Root
+	err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		r, err := tx.Roots().Get(ctx, rootID)
+		if err != nil {
+			return err
+		}
+		root = r
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if root == nil {
+		return nil, domain.ErrNotFound
+	}
+	return root, nil
+}
+
+// write 在单个事务内登记候选、入队 ingest 作业并按完整性标记 missing。
+func (s *Scanner) write(ctx context.Context, rootID domain.RootID, mode Mode, inv inventory, rep *domain.ScanReport) error {
+	return s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		now := domain.Time(s.clock.Now())
+
+		sources, err := tx.Sources().ListByRoot(ctx, rootID)
+		if err != nil {
+			return err
+		}
+		index := make(map[string]domain.Source, len(sources))
+		generation := int64(1)
+		for _, src := range sources {
+			index[src.RelPath] = src
+			if src.ScanGeneration+1 > generation {
+				generation = src.ScanGeneration + 1
+			}
+		}
+		rep.ScanGeneration = generation
+
+		for _, cand := range inv.candidates {
+			prev, seen := index[cand.relPath]
+			switch {
+			case !seen:
+				saved, err := tx.Sources().Upsert(ctx, domain.Source{
+					ID:             domain.SourceID(s.ids.NewID("source")),
+					RootID:         rootID,
+					RelPath:        cand.relPath,
+					FileKind:       cand.kind,
+					SizeBytes:      cand.size,
+					MTimeNS:        cand.mtimeNS,
+					ContentDigest:  cand.digest,
+					Generation:     1,
+					Status:         domain.SourcePending,
+					ScanGeneration: generation,
+					CreatedAt:      now,
+					UpdatedAt:      now,
+				})
+				if err != nil {
+					return err
+				}
+				rep.Added++
+				rep.Candidates++
+				if err := s.enqueueIngest(ctx, tx, saved); err != nil {
+					return err
+				}
+
+			case quickIdentityEqual(prev, cand) && digestMatches(prev, cand):
+				// 未变化：只推进 scan_generation，让本轮对账把它视为「已见」。
+				prev.ScanGeneration = generation
+				if prev.Status == domain.SourceMissing {
+					prev.Status = domain.SourceActive // 重新出现
+				}
+				if _, err := tx.Sources().Upsert(ctx, prev); err != nil {
+					return err
+				}
+				rep.Unchanged++
+
+			default:
+				// 变化：递增输入代次，回到待审；快速模式保留旧摘要交给 ingest 重算。
+				digest := cand.digest
+				if digest == "" {
+					digest = prev.ContentDigest
+				}
+				next := prev
+				next.FileKind = cand.kind
+				next.SizeBytes = cand.size
+				next.MTimeNS = cand.mtimeNS
+				next.ContentDigest = digest
+				next.Generation = prev.Generation + 1
+				next.Status = domain.SourcePending
+				next.ScanGeneration = generation
+				next.UpdatedAt = now
+				saved, err := tx.Sources().Upsert(ctx, next)
+				if err != nil {
+					return err
+				}
+				rep.Changed++
+				rep.Candidates++
+				if err := s.enqueueIngest(ctx, tx, saved); err != nil {
+					return err
+				}
+			}
+		}
+
+		// 只有完整成功的遍历才允许把未见来源标记为 missing（设计稿 §5.1）。
+		if inv.complete {
+			missing, err := tx.Sources().MarkMissingNotSeen(ctx, rootID, generation, now)
+			if err != nil {
+				return err
+			}
+			rep.Missing = int(missing)
+		}
+		return nil
+	})
+}
+
+func (s *Scanner) enqueueIngest(ctx context.Context, tx app.Tx, src *domain.Source) error {
+	if s.ingest == nil || src == nil {
+		return nil
+	}
+	_, _, err := s.ingest.EnqueueIngest(ctx, tx, *src)
+	return err
+}
+
+// quickIdentityEqual 实现设计稿 §5.1 的快速比较：类型、大小、mtime。
+func quickIdentityEqual(prev domain.Source, cand candidate) bool {
+	return prev.FileKind == cand.kind && prev.SizeBytes == cand.size && prev.MTimeNS == cand.mtimeNS
+}
+
+// digestMatches 报告本轮摘要是否与已登记摘要一致。
+//
+// cand.digest 为空表示本轮没有新摘要（快速模式，或文件超限/不可读）：此时只以
+// 快速比较为准。反之若已登记摘要为空（上一轮是快速扫描），本轮算出摘要即视为
+// 变化，以便把内容摘要补齐。
+func digestMatches(prev domain.Source, cand candidate) bool {
+	if cand.digest == "" {
+		return true
+	}
+	return prev.ContentDigest == cand.digest
+}
+
+// sanitizePathErr 去掉 os 错误里的物理路径，避免路径进入日志/HTTP 响应（设计稿 §5.3）。
+func sanitizePathErr(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le.Err
+	}
+	return err
+}
+
+// systemClock 是默认时钟。
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
+
+// randomIDs 是默认 ID 生成器：crypto/rand，不透明。
+type randomIDs struct{}
+
+func (randomIDs) NewID(prefix string) string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand 失败意味着进程环境已不可信；直接 panic 优于生成可预测 ID。
+		panic("scanner: crypto/rand unavailable: " + err.Error())
+	}
+	if prefix == "" {
+		return hex.EncodeToString(b[:])
+	}
+	return prefix + "-" + hex.EncodeToString(b[:])
+}

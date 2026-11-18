@@ -87,3 +87,18 @@ reason: cannot drop privileges to an unprivileged identity (not running as root)
 - FTS5 词前缀 + `LIKE` 组合在 50k 模型规模下的 p95 尚未压测（M1 性能基线目标 300 ms）；
   若不达标，按设计稿引入 trigram/字词索引，但不得放宽 ACL。
 - 镜像 sha256 未经官方源交叉核对。
+
+## 实测 4：`-race` 在本机不可用
+
+```
+$ go test -race ./internal/identity/...
+go: -race requires cgo; enable cgo by setting CGO_ENABLED=1
+$ CGO_ENABLED=1 go test -race ./internal/identity/...
+cgo: C compiler "gcc" not found
+```
+
+结论：本沙箱无 C 编译器且全局约束 `CGO_ENABLED=0`，**本机不能跑 `-race`**。
+`scripts/ci.sh` 用 `scripts/_race_support.sh` 探测：探测失败时退化为普通 `go test`
+并在 stderr 明确提示；`-race` 由 CI 主机（ubuntu-latest，有 gcc）强制执行。
+风险：并发问题（尤其 SQLite 单连接池与 SSE 订阅）在本机只能靠代码审查与串行测试覆盖，
+首次接入 CI 前不得声称并发安全已验证。
