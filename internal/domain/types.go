@@ -8,17 +8,17 @@ import "time"
 
 // 不透明 ID。路径与文件哈希都不是模型 ID（设计稿 §4.1）。
 type (
-	ModelID     string
-	RevisionID  string
-	TagID       string
-	AliasType   string
-	UserID      string
-	GroupID     string
-	SessionID   string
-	RootID      string
-	SourceID    string
-	JobID       string
-	ArtifactID  string
+	ModelID      string
+	RevisionID   string
+	TagID        string
+	AliasType    string
+	UserID       string
+	GroupID      string
+	SessionID    string
+	RootID       string
+	SourceID     string
+	JobID        string
+	ArtifactID   string
 	AuditEventID string
 )
 

@@ -12,10 +12,10 @@ type Job struct {
 	LeaseOwner     string     `json:"-"`
 	LeaseExpiresAt *time.Time `json:"-"`
 	// Payload 是作业参数（如 root_id / source_id / generation），不含物理路径。
-	Payload   string    `json:"payload,omitempty"`
-	LastError string    `json:"lastError,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Payload    string     `json:"payload,omitempty"`
+	LastError  string     `json:"lastError,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }
 
@@ -61,16 +61,16 @@ const (
 
 // ScanReport 是一次对账的结果计数。只有完整成功才更新 missing 状态。
 type ScanReport struct {
-	RootID       RootID `json:"rootId"`
-	ScanGeneration int64 `json:"scanGeneration"`
+	RootID         RootID `json:"rootId"`
+	ScanGeneration int64  `json:"scanGeneration"`
 	// Complete 为 true 表示遍历完整成功，允许标记未见来源为 missing。
-	Complete bool `json:"complete"`
-	Candidates int `json:"candidates"`
-	Added      int `json:"added"`
-	Changed    int `json:"changed"`
-	Unchanged  int `json:"unchanged"`
-	Missing    int `json:"missing"`
-	Errors     int `json:"errors"`
-	Diagnostics []Diagnostic    `json:"diagnostics,omitempty"`
-	Duration   time.Duration    `json:"durationMs"`
+	Complete    bool          `json:"complete"`
+	Candidates  int           `json:"candidates"`
+	Added       int           `json:"added"`
+	Changed     int           `json:"changed"`
+	Unchanged   int           `json:"unchanged"`
+	Missing     int           `json:"missing"`
+	Errors      int           `json:"errors"`
+	Diagnostics []Diagnostic  `json:"diagnostics,omitempty"`
+	Duration    time.Duration `json:"durationMs"`
 }

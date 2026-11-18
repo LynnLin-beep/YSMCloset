@@ -36,9 +36,9 @@ type TagAlias struct {
 //
 // 受控标签（受限标签与年龄分级）不在此结构中：它们只能经审核用例修改。
 type MetadataPatch struct {
-	DisplayName *string  `json:"displayName,omitempty"`
-	AddTags     []TagID  `json:"addTags,omitempty"`
-	RemoveTags  []TagID  `json:"removeTags,omitempty"`
+	DisplayName *string `json:"displayName,omitempty"`
+	AddTags     []TagID `json:"addTags,omitempty"`
+	RemoveTags  []TagID `json:"removeTags,omitempty"`
 }
 
 // ModelSummary 是列表与检索返回的条目。
@@ -57,26 +57,26 @@ type ModelSummary struct {
 // ModelDetail 是详情视图。
 type ModelDetail struct {
 	ModelSummary
-	SourceID       SourceID           `json:"sourceId"`
-	Published      *RevisionSummary   `json:"publishedRevision,omitempty"`
-	Candidate      *RevisionSummary   `json:"candidateRevision,omitempty"`
-	FormatFamily   string             `json:"formatFamily,omitempty"`
-	FormatVersion  string             `json:"formatVersion,omitempty"`
-	Diagnostics    []Diagnostic       `json:"diagnostics,omitempty"`
-	SourceStatus   SourceStatus       `json:"sourceStatus"`
+	SourceID      SourceID         `json:"sourceId"`
+	Published     *RevisionSummary `json:"publishedRevision,omitempty"`
+	Candidate     *RevisionSummary `json:"candidateRevision,omitempty"`
+	FormatFamily  string           `json:"formatFamily,omitempty"`
+	FormatVersion string           `json:"formatVersion,omitempty"`
+	Diagnostics   []Diagnostic     `json:"diagnostics,omitempty"`
+	SourceStatus  SourceStatus     `json:"sourceStatus"`
 }
 
 // RevisionSummary 是版本的公开摘要；不含物理路径。
 type RevisionSummary struct {
-	ID           RevisionID    `json:"id"`
-	ModelID      ModelID       `json:"modelId"`
-	Generation   int64         `json:"generation"`
-	FormatFamily string        `json:"formatFamily,omitempty"`
-	FormatVersion string       `json:"formatVersion,omitempty"`
-	VersionBucket string       `json:"versionBucket,omitempty"`
-	Capability   CapabilitySet `json:"capability"`
-	Diagnostics  []Diagnostic  `json:"diagnostics,omitempty"`
-	CreatedAt    time.Time     `json:"createdAt"`
+	ID            RevisionID    `json:"id"`
+	ModelID       ModelID       `json:"modelId"`
+	Generation    int64         `json:"generation"`
+	FormatFamily  string        `json:"formatFamily,omitempty"`
+	FormatVersion string        `json:"formatVersion,omitempty"`
+	VersionBucket string        `json:"versionBucket,omitempty"`
+	Capability    CapabilitySet `json:"capability"`
+	Diagnostics   []Diagnostic  `json:"diagnostics,omitempty"`
+	CreatedAt     time.Time     `json:"createdAt"`
 }
 
 // ModelRevision 是解析结果的持久记录，绑定输入代次与探测证据。

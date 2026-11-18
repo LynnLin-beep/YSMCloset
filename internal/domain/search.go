@@ -65,10 +65,10 @@ type CursorPosition struct {
 
 // FacetCount 是分面计数条目。
 type FacetCount struct {
-	TagID TagID  `json:"tagId"`
+	TagID TagID   `json:"tagId"`
 	Type  TagType `json:"type"`
-	Name  string `json:"name"`
-	Count int    `json:"count"`
+	Name  string  `json:"name"`
+	Count int     `json:"count"`
 }
 
 // Facets 是五个分面的计数结果。
@@ -116,13 +116,13 @@ type TagSuggestion struct {
 
 // ReviewItem 是待审队列条目。无相应组权限时只暴露不透明任务 ID 与状态。
 type ReviewItem struct {
-	RevisionID   RevisionID   `json:"revisionId"`
-	ModelID      ModelID      `json:"modelId"`
-	DisplayName  string       `json:"displayName,omitempty"`
-	State        ModelState   `json:"state"`
-	FormatFamily string       `json:"formatFamily,omitempty"`
+	RevisionID   RevisionID    `json:"revisionId"`
+	ModelID      ModelID       `json:"modelId"`
+	DisplayName  string        `json:"displayName,omitempty"`
+	State        ModelState    `json:"state"`
+	FormatFamily string        `json:"formatFamily,omitempty"`
 	Capability   CapabilitySet `json:"capability"`
-	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
-	Redacted     bool         `json:"redacted"`
-	SubmittedAt  time.Time    `json:"submittedAt"`
+	Diagnostics  []Diagnostic  `json:"diagnostics,omitempty"`
+	Redacted     bool          `json:"redacted"`
+	SubmittedAt  time.Time     `json:"submittedAt"`
 }

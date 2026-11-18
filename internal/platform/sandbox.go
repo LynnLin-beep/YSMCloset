@@ -74,11 +74,11 @@ const UntrustedDecodeReason = "UNTRUSTED_DECODE_DISABLED"
 
 // Limits 是单个解析 worker 的资源上限（Global Constraints 的默认值）。
 type Limits struct {
-	MaxMemoryBytes  int64
-	MaxCPU          int64 // 秒；与 wall-clock 超时配合使用
-	MaxOutputBytes  int64
-	MaxOpenFiles    uint64
-	TimeoutSeconds  int
+	MaxMemoryBytes int64
+	MaxCPU         int64 // 秒；与 wall-clock 超时配合使用
+	MaxOutputBytes int64
+	MaxOpenFiles   uint64
+	TimeoutSeconds int
 }
 
 // DefaultLimits 返回首版默认限制：512 MiB / 30 秒 / 8 MiB stdout。

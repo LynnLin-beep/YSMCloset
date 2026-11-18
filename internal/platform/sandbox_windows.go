@@ -10,11 +10,11 @@ package platform
 // 或独立受限身份，属于后续里程碑，不在 M0/M1 承诺内。
 func Probe() Sandbox {
 	return Sandbox{
-		RLimits:         true, // Job Object 的内存/CPU 限制
-		ProcessTreeKill: true, // Job Object 可终止整棵进程树
-		JobObject:       true,
+		RLimits:          true, // Job Object 的内存/CPU 限制
+		ProcessTreeKill:  true, // Job Object 可终止整棵进程树
+		JobObject:        true,
 		NetworkIsolation: false,
 		IdentityDrop:     false,
-		Reason: "Windows Job Object only constrains resources; no filesystem/network isolation (AppContainer not implemented)",
+		Reason:           "Windows Job Object only constrains resources; no filesystem/network isolation (AppContainer not implemented)",
 	}
 }

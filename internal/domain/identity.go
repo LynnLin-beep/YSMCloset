@@ -73,11 +73,11 @@ type TagPolicy struct {
 //
 // 空 AllowedGroups 的受限标签使模型对所有人不可见。
 type VisibilityFilter struct {
-	UserID        UserID    `json:"userId"`
-	Role          Role      `json:"role"`
-	GroupIDs      []GroupID `json:"groupIds"`
-	PolicyEpoch   int64     `json:"policyEpoch"`
-	CatalogEpoch  int64     `json:"catalogEpoch"`
+	UserID       UserID    `json:"userId"`
+	Role         Role      `json:"role"`
+	GroupIDs     []GroupID `json:"groupIds"`
+	PolicyEpoch  int64     `json:"policyEpoch"`
+	CatalogEpoch int64     `json:"catalogEpoch"`
 }
 
 // RestrictedGroups 返回 tagID 的允许组集合，以及该标签是否为受限标签。

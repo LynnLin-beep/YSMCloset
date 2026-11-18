@@ -94,10 +94,10 @@ type groupView struct {
 
 // SearchRequest 是 GET /models 的已校验参数。
 type SearchRequest struct {
-	Query  string         `json:"q"`
+	Query   string         `json:"q"`
 	Filters domain.Filters `json:"filters"`
-	Cursor string         `json:"cursor"`
-	Limit  int            `json:"limit"`
+	Cursor  string         `json:"cursor"`
+	Limit   int            `json:"limit"`
 }
 
 // SearchResult 在领域结果外补充解析后的查询回显。
@@ -115,8 +115,8 @@ type PatchRequest struct {
 
 // BulkTagItem 是批量打标的单个对象，带各自版本以做原子并发控制。
 type BulkTagItem struct {
-	ModelID          domain.ModelID `json:"modelId"`
-	ExpectedRowVersion int64        `json:"expectedRowVersion"`
+	ModelID            domain.ModelID `json:"modelId"`
+	ExpectedRowVersion int64          `json:"expectedRowVersion"`
 }
 
 // BulkTagRequest 是 POST /models/bulk-tag 的请求体。默认上限 100 条。
@@ -139,15 +139,15 @@ type BulkTagOutcome struct {
 
 // ReviewDecision 是管理员审核结论。Approve 时必须给出年龄分级。
 type ReviewDecision struct {
-	Approve bool            `json:"approve"`
-	Reason  string          `json:"reason,omitempty"`
+	Approve bool   `json:"approve"`
+	Reason  string `json:"reason,omitempty"`
 	// RatingTagID 在 Approve 时必填：每个发布版本恰有一个年龄分级。
 	RatingTagID *domain.TagID `json:"ratingTagId,omitempty"`
 }
 
 // PreviewBundle 是已审 IR 与资源清单。IR 不含物理路径。
 type PreviewBundle struct {
-	IR        []byte                `json:"-"`
+	IR        []byte                   `json:"-"`
 	Resources []domain.PreviewArtifact `json:"resources"`
 }
 
@@ -166,25 +166,25 @@ type ScanAccepted struct {
 
 // JobEvent 是 SSE 事件载荷。
 type JobEvent struct {
-	JobID  domain.JobID   `json:"jobId"`
+	JobID  domain.JobID    `json:"jobId"`
 	State  domain.JobState `json:"state"`
-	Detail string         `json:"detail,omitempty"`
+	Detail string          `json:"detail,omitempty"`
 }
 
 // CreateUserRequest 是管理员创建账户的请求体。
 type CreateUserRequest struct {
-	Username string          `json:"username"`
-	Password string          `json:"password"`
-	Role     domain.Role     `json:"role"`
+	Username string           `json:"username"`
+	Password string           `json:"password"`
+	Role     domain.Role      `json:"role"`
 	Groups   []domain.GroupID `json:"groups,omitempty"`
 }
 
 // UpdateUserRequest 是账户更新的增量字段（带 row_version 做 412）。
 type UpdateUserRequest struct {
-	ExpectedRowVersion int64          `json:"expectedRowVersion"`
-	Role               *domain.Role   `json:"role,omitempty"`
-	Active             *bool          `json:"active,omitempty"`
-	Password           *string        `json:"password,omitempty"`
+	ExpectedRowVersion int64             `json:"expectedRowVersion"`
+	Role               *domain.Role      `json:"role,omitempty"`
+	Active             *bool             `json:"active,omitempty"`
+	Password           *string           `json:"password,omitempty"`
 	Groups             *[]domain.GroupID `json:"groups,omitempty"`
 }
 
