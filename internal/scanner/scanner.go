@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
@@ -31,8 +32,9 @@ type Mode string
 const (
 	// ModeFull 是全量对账：为新增/变化的候选计算内容摘要（默认模式）。
 	ModeFull Mode = "full"
-	// ModeQuick 是快速对账：仍按 (kind,size,mtime) 判定候选，但不计算摘要，
-	// 保留已有摘要并把工作交给 ingest 作业（watcher 触发的周期扫描用）。
+	// ModeQuick 是快速对账：跳过文件内容 SHA-256（最贵的一步），文件变化只按
+	// (kind,size,mtime) 判定；目录仍计算条目摘要，因此包目录内部的深层变化不会漏检。
+	// 未被文件摘要证伪的变化交给 ingest 作业重算（watcher 触发的周期对账用）。
 	ModeQuick Mode = "quick"
 )
 
@@ -72,13 +74,18 @@ type Deps struct {
 	MaxDepth int
 }
 
-// Scanner 执行单个根目录的对账。可并发用于不同根（按根加锁由调用方负责）。
+// Scanner 执行单个根目录的对账。
+//
+// 同一个 Scanner 对不同根可并发；对同一个根则按根串行（见 acquireRoot）——
+// scan_generation 用「写事务内 max+1」推导，只有保证同一根的对账互斥，两个并发
+// 对账才不可能拿到同一代次。
 type Scanner struct {
 	store    app.Store
 	clock    app.Clock
 	ids      app.IDGen
 	ingest   IngestEnqueuer
 	maxDepth int
+	locks    rootLocks
 }
 
 // New 构造扫描器。
@@ -109,6 +116,9 @@ func New(deps Deps) *Scanner {
 // 流程：读取根配置与已有来源（只读快照）→ 无事务遍历并计算摘要 → 单事务写入
 // 候选与缺失状态。把遍历放在事务外，避免长事务占用 SQLite 单写者。
 //
+// 同一个根的并发调用会被串行化（rootLocks）；不同根可并行。scan_generation 在
+// 写事务内用 max(scan_generation)+1 推导，因此串行化 + 单写者保证同根代次唯一递增。
+//
 // 错误口径：
 //   - 根不存在（domain.ErrNotFound）、已停用（ErrRootDisabled）、无法打开、
 //     事务失败 → 返回 error，报告不完整；
@@ -128,6 +138,14 @@ func (s *Scanner) Reconcile(ctx context.Context, rootID domain.RootID, mode Mode
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
+
+	// 同一根的对账必须串行：scan_generation 由「写事务内 max+1」推导，
+	// 并发两路同根对账否则可能算出同一代次。
+	release, err := s.locks.acquire(ctx, rootID)
+	if err != nil {
+		return rep, err
+	}
+	defer release()
 	started := s.clock.Now()
 
 	root, err := s.loadRoot(ctx, rootID)
@@ -151,8 +169,11 @@ func (s *Scanner) Reconcile(ctx context.Context, rootID domain.RootID, mode Mode
 	rep.Errors = inv.errors
 	rep.Diagnostics = inv.diagnostics
 
-	if err := s.write(ctx, rootID, mode, inv, &rep); err != nil {
+	if err := s.write(ctx, rootID, inv, &rep); err != nil {
+		// 事务已回滚：计数不可信，只保留完整性与诊断供排障。
 		rep.Complete = false
+		rep.ScanGeneration = 0
+		rep.Candidates, rep.Added, rep.Changed, rep.Unchanged, rep.Missing = 0, 0, 0, 0, 0
 		return rep, err
 	}
 
@@ -181,7 +202,7 @@ func (s *Scanner) loadRoot(ctx context.Context, rootID domain.RootID) (*domain.R
 }
 
 // write 在单个事务内登记候选、入队 ingest 作业并按完整性标记 missing。
-func (s *Scanner) write(ctx context.Context, rootID domain.RootID, mode Mode, inv inventory, rep *domain.ScanReport) error {
+func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory, rep *domain.ScanReport) error {
 	return s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 		now := domain.Time(s.clock.Now())
 
@@ -332,4 +353,35 @@ func (randomIDs) NewID(prefix string) string {
 		return hex.EncodeToString(b[:])
 	}
 	return prefix + "-" + hex.EncodeToString(b[:])
+}
+
+// rootLocks 是进程内的按根互斥：同一根的对账串行，不同根互不阻塞。
+//
+// 用带缓冲 channel 而不是 sync.Mutex，是为了支持 ctx 取消（排队中的对账可以被取消）。
+// 跨进程互斥仍由调用方保证：扫描作业用根级去重键（如 scan:<rootID>）入队，
+// 加上单实例部署 + SQLite 单写者，同根不会有两个对账同时进入写事务。
+type rootLocks struct {
+	mu    sync.Mutex
+	chans map[domain.RootID]chan struct{}
+}
+
+// acquire 获取某根的对账权；返回的释放函数必须被调用（通常 defer）。
+func (l *rootLocks) acquire(ctx context.Context, rootID domain.RootID) (func(), error) {
+	l.mu.Lock()
+	if l.chans == nil {
+		l.chans = map[domain.RootID]chan struct{}{}
+	}
+	ch, ok := l.chans[rootID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		l.chans[rootID] = ch
+	}
+	l.mu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }

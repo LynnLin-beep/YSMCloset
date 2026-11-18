@@ -15,13 +15,13 @@ import (
 // 其余仓储由内嵌 nil 的 app.Tx 占位（调用即 panic），以证明队列没有越界使用
 // 不属于它的仓储。锁粒度放在每个方法上，WithTx 不再额外加锁（避免重入死锁）。
 type memStore struct {
-	mu           sync.Mutex
-	jobs         map[domain.JobID]*domain.Job
-	order        []domain.JobID
-	renewCalls   int
+	mu            sync.Mutex
+	jobs          map[domain.JobID]*domain.Job
+	order         []domain.JobID
+	renewCalls    int
 	renewAttempts int
-	requeueCalls int
-	claimErr     error
+	requeueCalls  int
+	claimErr      error
 }
 
 func newMemStore() *memStore {

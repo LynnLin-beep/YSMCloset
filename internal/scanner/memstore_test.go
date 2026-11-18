@@ -17,12 +17,12 @@ import (
 // app.Tx 占位满足接口，一旦被调用会 panic —— 这正是我们想要的：测试能立刻发现
 // scanner 越界使用了不属于它的仓储。
 type stubStore struct {
-	mu              sync.Mutex
-	roots           map[domain.RootID]domain.Root
-	sources         map[string]domain.Source // key: rootID + "\x00" + relPath
-	markMissing     int                      // MarkMissingNotSeen 调用次数
-	lastMissingGen  int64
-	upsertCalls     int
+	mu             sync.Mutex
+	roots          map[domain.RootID]domain.Root
+	sources        map[string]domain.Source // key: rootID + "\x00" + relPath
+	markMissing    int                      // MarkMissingNotSeen 调用次数
+	lastMissingGen int64
+	upsertCalls    int
 }
 
 func newStubStore() *stubStore {
@@ -76,6 +76,19 @@ func (s *stubStore) relPaths(rootID domain.RootID) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// setSourceStatus 直接改写来源状态，用于构造「上轮误标 missing」等场景。
+func (s *stubStore) setSourceStatus(rootID domain.RootID, relPath string, status domain.SourceStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := sourceKey(rootID, relPath)
+	src, ok := s.sources[key]
+	if !ok {
+		return
+	}
+	src.Status = status
+	s.sources[key] = src
 }
 
 func (s *stubStore) markMissingCalls() int {

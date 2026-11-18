@@ -96,14 +96,50 @@ func (q *Queue) WithRetryPolicy(p domain.RetryPolicy) *Queue {
 //     需要更细的键（如含 generation）时由调用方显式给出。
 //   - 返回队列提供的 created=false 表示同键作业仍在排队/运行，未新建。
 func (q *Queue) Enqueue(ctx context.Context, spec domain.Job) (domain.JobID, bool, error) {
+	job, err := q.prepare(ctx, spec)
+	if err != nil {
+		return "", false, err
+	}
+	var (
+		id      domain.JobID
+		created bool
+	)
+	err = q.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		id, created, err = tx.Jobs().Enqueue(ctx, job)
+		return err
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return id, created, nil
+}
+
+// EnqueueTx 与 Enqueue 规则相同，但在调用方提供的的事务内执行。
+//
+// 用于「登记来源」与「入队 ingest」必须原子提交的场景（scanner 的 IngestEnqueuer
+// 适配器即通过本方法实现），避免来源已登记而作业丢失的中断窗口。
+func (q *Queue) EnqueueTx(ctx context.Context, tx app.Tx, spec domain.Job) (domain.JobID, bool, error) {
+	if tx == nil {
+		return "", false, errors.New("jobs: nil transaction")
+	}
+	job, err := q.prepare(ctx, spec)
+	if err != nil {
+		return "", false, err
+	}
+	return tx.Jobs().Enqueue(ctx, job)
+}
+
+// prepare 校验并补全作业字段（ID、状态、去重键、时间戳）。
+func (q *Queue) prepare(ctx context.Context, spec domain.Job) (domain.Job, error) {
 	if q == nil || q.store == nil {
-		return "", false, errors.New("jobs: missing store dependency")
+		return domain.Job{}, errors.New("jobs: missing store dependency")
 	}
 	if spec.Kind == "" {
-		return "", false, domain.NewValidation(domain.FieldError{Field: "kind", Reason: "required"})
+		return domain.Job{}, domain.NewValidation(domain.FieldError{Field: "kind", Reason: "required"})
 	}
 	if spec.State != "" && spec.State != domain.JobQueued {
-		return "", false, domain.NewValidation(domain.FieldError{Field: "state", Reason: "enqueue only accepts queued"})
+		return domain.Job{}, domain.NewValidation(domain.FieldError{Field: "state", Reason: "enqueue only accepts queued"})
 	}
 
 	now := domain.Time(q.clock.Now())
@@ -119,20 +155,7 @@ func (q *Queue) Enqueue(ctx context.Context, spec domain.Job) (domain.JobID, boo
 		job.CreatedAt = now
 	}
 	job.UpdatedAt = now
-
-	var (
-		id      domain.JobID
-		created bool
-	)
-	err := q.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-		var err error
-		id, created, err = tx.Jobs().Enqueue(ctx, job)
-		return err
-	})
-	if err != nil {
-		return "", false, err
-	}
-	return id, created, nil
+	return job, nil
 }
 
 // defaultDedupeKey 用不可打印分隔符拼接 kind 与 payload，避免字段边界歧义。

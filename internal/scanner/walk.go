@@ -25,16 +25,16 @@ const (
 
 // 诊断码。对外稳定码；ScopeID 只放规范化相对路径，不含本机物理路径。
 const (
-	DiagSymlinkRejected     = "SYMLINK_REJECTED"
-	DiagSpecialFileRejected = "SPECIAL_FILE_REJECTED"
-	DiagPathUnsafe          = "PATH_UNSAFE"
-	DiagPathCaseConflict    = "PATH_CASE_CONFLICT"
-	DiagDepthExceeded       = "DIR_DEPTH_EXCEEDED"
-	DiagDirUnreadable       = "DIR_UNREADABLE"
-	DiagEntryUnreadable     = "ENTRY_UNREADABLE"
-	DiagFileUnreadable      = "FILE_UNREADABLE"
-	DiagFileTooLarge        = "FILE_TOO_LARGE"
-	DiagScanCancelled       = "SCAN_CANCELLED"
+	DiagSymlinkRejected      = "SYMLINK_REJECTED"
+	DiagSpecialFileRejected  = "SPECIAL_FILE_REJECTED"
+	DiagPathUnsafe           = "PATH_UNSAFE"
+	DiagPathCaseConflict     = "PATH_CASE_CONFLICT"
+	DiagDepthExceeded        = "DIR_DEPTH_EXCEEDED"
+	DiagDirUnreadable        = "DIR_UNREADABLE"
+	DiagEntryUnreadable      = "ENTRY_UNREADABLE"
+	DiagFileUnreadable       = "FILE_UNREADABLE"
+	DiagFileTooLarge         = "FILE_TOO_LARGE"
+	DiagScanCancelled        = "SCAN_CANCELLED"
 	DiagDiagnosticsTruncated = "DIAGNOSTICS_TRUNCATED"
 )
 
@@ -160,14 +160,13 @@ func (w *walker) walk() inventory {
 	}
 
 	// 回填包目录摘要：按规范相对路径排序后哈希，与条目发现顺序无关。
-	// 快速模式不计算摘要（保留已有摘要，由 ingest 作业重算）。
-	if w.mode == ModeFull {
-		for pkgRel, entries := range w.descendants {
-			for i := range w.inv.candidates {
-				if w.inv.candidates[i].relPath == pkgRel {
-					w.inv.candidates[i].digest = digestEntries(entries)
-					break
-				}
+	// 目录摘要只哈希已收集的条目描述，代价很低，因此两种模式都计算：
+	// 否则快速模式会漏检包目录内部的深层变化（子文件改动不改变父目录 mtime）。
+	for pkgRel, entries := range w.descendants {
+		for i := range w.inv.candidates {
+			if w.inv.candidates[i].relPath == pkgRel {
+				w.inv.candidates[i].digest = digestEntries(entries)
+				break
 			}
 		}
 	}

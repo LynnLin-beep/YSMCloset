@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -98,7 +99,8 @@ func TestReconcileChangeDetectionAndMissing(t *testing.T) {
 	root := buildTree(t)
 	store := newStubStore()
 	store.addRoot(testRootID, root, true)
-	sc := newScanner(t, store, nil)
+	hook := &recordingIngest{}
+	sc := newScanner(t, store, hook)
 
 	first, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
 	if err != nil {
@@ -108,13 +110,16 @@ func TestReconcileChangeDetectionAndMissing(t *testing.T) {
 		t.Fatalf("first report = %+v", first)
 	}
 
-	// 第二次：完全没变。
+	// 第二次：完全没变，也不得重复入队 ingest 作业。
 	second, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
 	if second.Added != 0 || second.Changed != 0 || second.Unchanged != 3 || second.Candidates != 0 {
 		t.Fatalf("second report = %+v", second)
+	}
+	if got := len(hook.relPaths()); got != 3 {
+		t.Fatalf("enqueued %d times after unchanged rescan, want 3 (no duplicate enqueue)", got)
 	}
 	if second.ScanGeneration != 2 {
 		t.Fatalf("ScanGeneration = %d, want 2", second.ScanGeneration)
@@ -165,7 +170,7 @@ func TestReconcileChangeDetectionAndMissing(t *testing.T) {
 		t.Fatal("MarkMissingNotSeen was never called")
 	}
 
-	// 文件重新出现 -> 不再 missing，状态回到 active。
+	// 文件重新出现 -> 不再 missing（内容/时间戳已变，因此按变化处理，回到待审）。
 	mustWrite(t, filepath.Join(root, "plain", "model.ysm"), "YSMONE")
 	fifth, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
 	if err != nil {
@@ -175,8 +180,36 @@ func TestReconcileChangeDetectionAndMissing(t *testing.T) {
 		t.Fatalf("fifth Missing = %d, want 0", fifth.Missing)
 	}
 	back, _ := store.source(testRootID, "plain/model.ysm")
-	if back.Status != domain.SourceActive {
-		t.Fatalf("reappeared status = %q, want active", back.Status)
+	if back.Status == domain.SourceMissing {
+		t.Fatalf("reappeared source is still missing")
+	}
+	if fifth.Unchanged+fifth.Changed != 3 {
+		t.Fatalf("fifth report = %+v, want 3 seen candidates", fifth)
+	}
+}
+
+func TestReconcileReactivatesUnchangedMissingSource(t *testing.T) {
+	root := buildTree(t)
+	store := newStubStore()
+	store.addRoot(testRootID, root, true)
+	sc := newScanner(t, store, nil)
+
+	if _, err := sc.Reconcile(context.Background(), testRootID, ModeFull); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	// 模拟上轮被误标 missing，但文件本身一字未改：本轮必须重新置为 active。
+	store.setSourceStatus(testRootID, "plain/model.ysm", domain.SourceMissing)
+
+	rep, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
+	if err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if rep.Unchanged != 3 || rep.Changed != 0 {
+		t.Fatalf("report = %+v, want 3 unchanged", rep)
+	}
+	src, _ := store.source(testRootID, "plain/model.ysm")
+	if src.Status != domain.SourceActive {
+		t.Fatalf("status = %q, want active for a reappearing unchanged source", src.Status)
 	}
 }
 
@@ -289,7 +322,7 @@ func TestReconcileDepthLimit(t *testing.T) {
 	}
 }
 
-func TestReconcileQuickModeSkipsDigest(t *testing.T) {
+func TestReconcileQuickModeSkipsFileDigest(t *testing.T) {
 	root := buildTree(t)
 	store := newStubStore()
 	store.addRoot(testRootID, root, true)
@@ -303,8 +336,40 @@ func TestReconcileQuickModeSkipsDigest(t *testing.T) {
 		t.Fatalf("Added = %d, want 3", rep.Added)
 	}
 	for _, src := range store.sourcesOf(testRootID) {
-		if src.ContentDigest != "" {
-			t.Fatalf("quick mode computed digest for %q: %q", src.RelPath, src.ContentDigest)
+		switch src.FileKind {
+		case domain.FileDir:
+			// 目录摘要代价低，两种模式都计算：否则深层变化会漏检。
+			if src.ContentDigest == "" {
+				t.Fatalf("quick mode skipped directory digest for %q", src.RelPath)
+			}
+		default:
+			if src.ContentDigest != "" {
+				t.Fatalf("quick mode computed a file digest for %q: %q", src.RelPath, src.ContentDigest)
+			}
+		}
+	}
+
+	// 包目录深层改动在快速模式下仍必须被检出（目录摘要比对）。
+	mustWrite(t, filepath.Join(root, "model-a", "textures", "skin.png"), "PNGDATA-V3")
+	second, err := sc.Reconcile(context.Background(), testRootID, ModeQuick)
+	if err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if second.Changed != 1 {
+		t.Fatalf("Changed = %d, want 1 (目录深层变化漏检)", second.Changed)
+	}
+
+	// 随后的全量对账把文件摘要补齐。
+	third, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
+	if err != nil {
+		t.Fatalf("third reconcile: %v", err)
+	}
+	if third.Changed != 1 {
+		t.Fatalf("Changed = %d, want 1 when backfilling digests", third.Changed)
+	}
+	for _, src := range store.sourcesOf(testRootID) {
+		if src.ContentDigest == "" {
+			t.Fatalf("source %q still has no digest after a full scan", src.RelPath)
 		}
 	}
 }
@@ -392,4 +457,68 @@ func hasDiag(diags []domain.Diagnostic, code string) bool {
 		}
 	}
 	return false
+}
+
+func TestReconcileCancelledContext(t *testing.T) {
+	root := buildTree(t)
+	store := newStubStore()
+	store.addRoot(testRootID, root, true)
+	sc := newScanner(t, store, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sc.Reconcile(ctx, testRootID, ModeFull); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := store.relPaths(testRootID); len(got) != 0 {
+		t.Fatalf("sources = %v, want none", got)
+	}
+}
+
+func TestReconcileUnknownMode(t *testing.T) {
+	store := newStubStore()
+	store.addRoot(testRootID, t.TempDir(), true)
+	sc := newScanner(t, store, nil)
+	if _, err := sc.Reconcile(context.Background(), testRootID, Mode("incremental")); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("err = %v, want ErrValidation", err)
+	}
+}
+
+// TestReconcileSameRootSerialized 验证同一个根上的两路并发对账不会拿到同一代次、
+// 不会重复登记来源，且都完整成功。
+func TestReconcileSameRootSerialized(t *testing.T) {
+	root := buildTree(t)
+	store := newStubStore()
+	store.addRoot(testRootID, root, true)
+	sc := newScanner(t, store, nil)
+
+	const n = 4
+	reports := make([]domain.ScanReport, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			reports[i], errs[i] = sc.Reconcile(context.Background(), testRootID, ModeFull)
+		}(i)
+	}
+	wg.Wait()
+
+	gens := map[int64]bool{}
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("reconcile %d: %v", i, errs[i])
+		}
+		if !reports[i].Complete {
+			t.Fatalf("reconcile %d incomplete: %+v", i, reports[i].Diagnostics)
+		}
+		if gens[reports[i].ScanGeneration] {
+			t.Fatalf("duplicate scan generation %d across concurrent reconciles", reports[i].ScanGeneration)
+		}
+		gens[reports[i].ScanGeneration] = true
+	}
+	if got := store.relPaths(testRootID); !equalStrings(got, []string{"model-a", "outer", "plain/model.ysm"}) {
+		t.Fatalf("sources = %v", got)
+	}
 }

@@ -319,6 +319,9 @@ func TestRunRequeuesExpiredOnIdle(t *testing.T) {
 	}
 }
 
+// TestRunLeaseLostIsReclaimedWithoutDuplicateJob 模拟「worker 被杀」后的中断恢复：
+// A 的执行体不响应取消（模拟挂起/崩溃边缘），租约过期后 B 重领同一作业并完成；
+// A 迟到的完成不得覆盖 B 的结果，也不得产生第二条作业。
 func TestRunLeaseLostIsReclaimedWithoutDuplicateJob(t *testing.T) {
 	store := newMemStore()
 	clock := newFakeClock()
@@ -334,38 +337,54 @@ func TestRunLeaseLostIsReclaimedWithoutDuplicateJob(t *testing.T) {
 
 	rec := &recorder{}
 	startedA := make(chan struct{})
-	aReturned := make(chan struct{})
+	releaseA := make(chan struct{})
 	var once sync.Once
 	cancelA, doneA := startRun(t, qA, "owner-a", func(ctx context.Context, j *domain.Job) error {
 		rec.add(j)
 		once.Do(func() { close(startedA) })
-		<-ctx.Done() // 模拟挂起/被杀：只在租约丢失被取消时返回
-		close(aReturned)
-		return ctx.Err()
+		<-releaseA // 不响应 ctx：模拟无法合作中止的挂起执行体
+		return nil
 	})
 	<-startedA
-	// 先确认心跳确实跑起来（否则下一步的过期判定会退化成「从未续租」）。
+	// 先确认心跳确实跑起来（否则过期判定会退化成「从未续租」）。
 	waitFor(t, 2*time.Second, "first heartbeat", func() bool { return store.renewTries() > 0 })
 
-	// 租约过期：A 的下一次心跳续租失败，A 的执行被取消且不能 Finish。
+	// 租约过期：A 的心跳续租失败，A 失去租约。
 	clock.Advance(2 * lease)
-	<-aReturned
-	stopRun(t, cancelA, doneA)
+	waitFor(t, 2*time.Second, "owner-a lease lost", func() bool {
+		j, ok := store.job(id)
+		return ok && j.LeaseExpiresAt != nil && clock.Now().After(*j.LeaseExpiresAt)
+	})
 
 	ranB := make(chan struct{})
 	var onceB sync.Once
 	cancelB, doneB := startRun(t, qB, "owner-b", func(ctx context.Context, j *domain.Job) error {
 		rec.add(j)
 		onceB.Do(func() { close(ranB) })
-		return nil
+		return WithClass(errors.New("owner-b failed"), domain.ErrorCorrupt)
 	})
 	<-ranB
-	waitFor(t, 3*time.Second, "job succeeded by owner-b", func() bool {
+	waitFor(t, 3*time.Second, "job finished by owner-b", func() bool {
 		j, ok := store.job(id)
-		return ok && j.State == domain.JobSucceeded
+		return ok && j.State == domain.JobFailed
 	})
+
+	// A 迟到返回「成功」：旧租约不得覆盖 B 的结果。
+	close(releaseA)
+	waitFor(t, 2*time.Second, "owner-a drained", func() bool { return rec.count() == 2 })
+	stopRun(t, cancelA, doneA)
 	stopRun(t, cancelB, doneB)
 
+	job, _ := store.job(id)
+	if job.State != domain.JobFailed {
+		t.Fatalf("state = %q, want failed (owner-a 的迟到结果不得覆盖 owner-b)", job.State)
+	}
+	if !strings.Contains(job.LastError, "owner-b failed") {
+		t.Fatalf("LastError = %q, want owner-b 的错误", job.LastError)
+	}
+	if job.Attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", job.Attempts)
+	}
 	if store.count() != 1 {
 		t.Fatalf("job count = %d, want 1（重领不得重复入队）", store.count())
 	}
@@ -376,12 +395,43 @@ func TestRunLeaseLostIsReclaimedWithoutDuplicateJob(t *testing.T) {
 	if ids[0] != id || ids[1] != id {
 		t.Fatalf("ids = %v, want both %q", ids, id)
 	}
-	job, _ := store.job(id)
-	if job.Attempts != 2 {
-		t.Fatalf("attempts = %d, want 2", job.Attempts)
-	}
 	if store.renewTries() == 0 {
 		t.Fatal("heartbeat never attempted to renew the lease")
+	}
+}
+
+// TestFinishSwallowsStaleLease 覆盖「旧租约不得完成任务」的落库侧：
+// owner-a 的 Finish 被 CAS 拒绝时不得返回错误（正常竞争），也不得改写 owner-b 的记录。
+func TestFinishSwallowsStaleLease(t *testing.T) {
+	store := newMemStore()
+	clock := newFakeClock()
+	q := newTestQueue(store, clock, &seqIDs{})
+	ctx := context.Background()
+
+	id, _, err := q.Enqueue(ctx, domain.Job{Kind: domain.JobIngestSource, DedupeKey: "stale"})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	repo := &memJobRepo{store: store}
+	claimed, err := repo.Claim(ctx, "owner-a", clock.Now(), time.Minute)
+	if err != nil {
+		t.Fatalf("claim owner-a: %v", err)
+	}
+
+	clock.Advance(2 * time.Minute)
+	if _, err := repo.RequeueExpired(ctx, clock.Now()); err != nil {
+		t.Fatalf("requeue: %v", err)
+	}
+	if _, err := repo.Claim(ctx, "owner-b", clock.Now(), time.Minute); err != nil {
+		t.Fatalf("claim owner-b: %v", err)
+	}
+
+	if err := q.finish(ctx, "owner-a", claimed, nil); err != nil {
+		t.Fatalf("stale finish err = %v, want nil (CAS 竞争不是故障)", err)
+	}
+	job, _ := store.job(id)
+	if job.State != domain.JobRunning || job.LeaseOwner != "owner-b" {
+		t.Fatalf("job = %+v, want owner-b 仍在运行", job)
 	}
 }
 

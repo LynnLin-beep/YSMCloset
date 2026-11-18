@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
@@ -159,5 +160,40 @@ func TestOptionsClamp(t *testing.T) {
 	}
 	if q.policy.MaxAttempts != domain.DefaultRetryPolicy.MaxAttempts {
 		t.Fatalf("MaxAttempts = %d, want default %d", q.policy.MaxAttempts, domain.DefaultRetryPolicy.MaxAttempts)
+	}
+}
+
+func TestEnqueueTxUsesCallerTransaction(t *testing.T) {
+	store := newMemStore()
+	clock := newFakeClock()
+	q := newTestQueue(store, clock, &seqIDs{})
+	ctx := context.Background()
+
+	var (
+		id      domain.JobID
+		created bool
+	)
+	err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		id, created, err = q.EnqueueTx(ctx, tx, domain.Job{
+			Kind:      domain.JobIngestSource,
+			DedupeKey: "source-1|1|adapter-v1|ir-v1",
+			Payload:   `{"sourceId":"source-1","generation":1}`,
+		})
+		return err
+	})
+	if err != nil || !created || id == "" {
+		t.Fatalf("EnqueueTx = (%q, %v, %v)", id, created, err)
+	}
+	job, ok := store.job(id)
+	if !ok {
+		t.Fatalf("job %q not stored", id)
+	}
+	if job.State != domain.JobQueued || job.CreatedAt.IsZero() || !job.UpdatedAt.Equal(clock.Now()) {
+		t.Fatalf("job defaults not applied: %+v", job)
+	}
+
+	if _, _, err := q.EnqueueTx(ctx, nil, domain.Job{Kind: domain.JobScanRoot}); err == nil {
+		t.Fatal("EnqueueTx accepted a nil transaction")
 	}
 }
