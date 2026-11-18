@@ -123,6 +123,12 @@ func TestIngestReviewPublishFlow(t *testing.T) {
 	viewer.Do(http.MethodGet, "/api/v1/models/"+string(modelID)+"/revisions/"+string(item.RevisionID)+"/preview", nil).
 		mustStatus(t, http.StatusNotFound, "preview unavailable in index-only mode")
 
+	// 7.5) 用同一个 ETag 重复审核必须 412：审核已改变聚合版本，旧前置条件失效
+	admin.DoH(http.MethodPatch, "/api/v1/admin/reviews/"+string(item.RevisionID), map[string]any{
+		"approve": true, "ratingTagId": string(rating),
+	}, map[string]string{"If-Match": reviewETag(item.RevisionID, item.Version)}).
+		mustStatus(t, http.StatusPreconditionFailed, "repeated approve with stale ETag")
+
 	// 8) 无 If-Match 的审核请求必须 412（不允许静默覆盖）
 	admin.Do(http.MethodPatch, "/api/v1/admin/reviews/"+string(item.RevisionID), map[string]any{
 		"approve": true, "ratingTagId": string(rating),

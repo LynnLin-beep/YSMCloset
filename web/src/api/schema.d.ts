@@ -1449,7 +1449,7 @@ export interface components {
             capability: components["schemas"]["CapabilitySet"];
             diagnostics?: components["schemas"]["Diagnostic"][];
             redacted: boolean;
-            /** @description 候选版本当前版本号；PATCH /admin/reviews/{rev} 的 If-Match 必须使用 "r-<revisionId>-<version>" */
+            /** @description 模型当前 row_version（审核聚合版本）。PATCH /admin/reviews/{rev} 的 If-Match 必须使用 "r-<revisionId>-<version>"；审核会改变该版本，旧值将被 412 拒绝。 */
             version?: number;
             /** Format: date-time */
             submittedAt: string;
