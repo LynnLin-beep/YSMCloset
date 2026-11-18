@@ -97,6 +97,11 @@ func (a *App) DecideReview(ctx context.Context, p domain.Principal, rev domain.R
 			}, domain.Time(a.clock.Now())); err != nil {
 				return err
 			}
+			// 审核通过同时验收来源：新来源登记为 pending，只有验收后才允许进入可见集
+			// （可见性谓词要求 source.status='active'，设计稿 §4.2）。
+			if err := tx.Sources().SetStatus(ctx, m.SourceID, domain.SourceActive, domain.Time(a.clock.Now())); err != nil {
+				return err
+			}
 		}
 		action := "review.reject"
 		if decision.Approve {

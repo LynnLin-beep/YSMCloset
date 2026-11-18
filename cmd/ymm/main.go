@@ -1,0 +1,541 @@
+// Command ymm 是 YSM Model Manager 的服务入口。
+//
+// 子命令：
+//
+//	serve      启动 Web 服务（同源 API + 前端）
+//	scan       对某个根目录立即执行一次对账（不入队）
+//	doctor     打印工具链、数据库、沙箱与迁移状态
+//	backup     用 SQLite 一致性快照备份数据库
+//	restore    从备份恢复（恢复后需重新对账源目录）
+//	user-init  创建初始管理员并打印一次性口令
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysm-model-manager/ymm/internal/identity"
+	"github.com/ysm-model-manager/ymm/internal/jobs"
+	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
+	"github.com/ysm-model-manager/ymm/internal/platform"
+	"github.com/ysm-model-manager/ymm/internal/scanner"
+	"github.com/ysm-model-manager/ymm/internal/wire"
+)
+
+// version 由构建注入（-ldflags "-X main.version=..."）；未注入时为 dev。
+var version = "dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+	var err error
+	switch cmd {
+	case "serve":
+		err = runServe(args)
+	case "scan":
+		err = runScan(args)
+	case "doctor":
+		err = runDoctor(args)
+	case "backup":
+		err = runBackup(args)
+	case "restore":
+		err = runRestore(args)
+	case "user-init":
+		err = runUserInit(args)
+	case "-h", "--help", "help":
+		usage()
+		return
+	case "version":
+		fmt.Println(version)
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令 %q\n\n", cmd)
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ymm %s: %v\n", cmd, err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `用法: ymm <serve|scan|doctor|backup|restore|user-init> [flags]
+
+  serve      启动 Web 服务（默认只监听 127.0.0.1）
+  scan       对根目录执行一次对账
+  doctor     打印环境与数据库诊断
+  backup     备份数据库（一致性快照）
+  restore    从备份恢复
+  user-init  创建初始管理员（打印一次性口令）
+
+`)
+}
+
+// ---- serve ----
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:8080", "监听地址（默认仅 loopback）")
+	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（不得位于 SMB/NFS）")
+	webDir := fs.String("web-dir", "web/dist", "前端静态目录（不存在时只提供 API）")
+	openBrowser := fs.Bool("open", false, "启动后打开系统浏览器（仅桌面便利功能）")
+	secureCookie := fs.Bool("secure-cookie", false, "会话 Cookie 加 Secure（生产 HTTPS 必须开启）")
+	allowedOrigins := fs.String("allowed-origins", "", "额外信任的写请求 Origin，逗号分隔")
+	enableLoop := fs.Bool("jobs", true, "在后台消费持久队列")
+	_ = openBrowser // 故意不自动拉起浏览器：无头环境常见，且打开浏览器属可选便利功能。
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger.Info("starting ymm", "version", version, "dataDir", *dataDir, "addr", *addr)
+
+	rt, err := wire.Build(wire.Options{DataDir: *dataDir, Logger: logger, EnableJobLoop: *enableLoop})
+	if err != nil {
+		return err
+	}
+	defer rt.DB.Close()
+
+	sb := platform.Probe()
+	logger.Info("sandbox probe", "detail", sb.String())
+	if allowed, reason := platform.DecodeAllowed(sb); !allowed {
+		logger.Warn("untrusted decode disabled (index-only)", "reason", reason)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if *enableLoop {
+		go func() {
+			logger.Info("job loop started")
+			if err := rt.RunJobLoop(ctx, "ymm-serve"); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("job loop stopped", "err", err)
+			}
+		}()
+	}
+	go sessionJanitor(ctx, rt.DB, logger)
+
+	api := httpapi.New(rt.App, httpapi.Config{
+		CookieSecure:   *secureCookie,
+		AllowedOrigins: splitCSV(*allowedOrigins),
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/", api)
+	mux.HandleFunc("/healthz", healthz)
+	if fi, err := os.Stat(*webDir); err == nil && fi.IsDir() {
+		mux.Handle("/", spaHandler(*webDir))
+		logger.Info("serving web assets", "dir", *webDir)
+	} else {
+		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"service": "ymm",
+				"version": version,
+				"hint":    "API 在 /api/v1；前端未构建（pnpm -C web build）",
+			})
+		})
+	}
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("listening", "addr", *addr)
+		errCh <- srv.ListenAndServe()
+	}()
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		logger.Info("shutting down")
+		return srv.Shutdown(shutdownCtx)
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+// healthz 只返回最小状态，不暴露库存量或版本细节之外的内部信息。
+func healthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, no-store")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": version})
+}
+
+// spaHandler 提供前端静态文件，未知路径回落到 index.html（客户端路由）。
+func spaHandler(dir string) http.Handler {
+	fs := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := filepath.Clean(r.URL.Path)
+		if clean == "/" || clean == "." {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		target := filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
+		if st, err := os.Stat(target); err == nil && !st.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+	})
+}
+
+// sessionJanitor 周期清理过期会话（设计稿 §4.2：会话存期限，过期即失效）。
+func sessionJanitor(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				n, err := tx.Sessions().DeleteExpired(ctx, time.Now().UTC())
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					log.Info("expired sessions removed", "count", n)
+				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Warn("session janitor failed", "err", err)
+			}
+		}
+	}
+}
+
+// ---- scan ----
+
+func runScan(args []string) error {
+	fs := flag.NewFlagSet("scan", flag.ExitOnError)
+	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	rootPath := fs.String("root", "", "要扫描的根目录绝对路径（须已在数据库中登记）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *rootPath == "" {
+		return errors.New("--root 必填")
+	}
+	rt, err := wire.Build(wire.Options{DataDir: *dataDir})
+	if err != nil {
+		return err
+	}
+	defer rt.DB.Close()
+
+	rootID, err := findRootByPath(rt.DB, *rootPath)
+	if err != nil {
+		return err
+	}
+	report, err := rt.Scanner.Reconcile(context.Background(), rootID, scanner.ModeFull)
+	if err != nil {
+		return err
+	}
+	out, _ := json.MarshalIndent(report, "", "  ")
+	fmt.Println(string(out))
+	return nil
+}
+
+func findRootByPath(db *sqlite.DB, path string) (domain.RootID, error) {
+	var id domain.RootID
+	err := db.WithTx(context.Background(), func(ctx context.Context, tx app.Tx) error {
+		roots, err := tx.Roots().List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, r := range roots {
+			if r.Path == path {
+				id = r.ID
+				return nil
+			}
+		}
+		return fmt.Errorf("根目录未登记: %s", path)
+	})
+	return id, err
+}
+
+// ---- doctor ----
+
+func runDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	asJSON := fs.Bool("json", false, "以 JSON 输出")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	sb := platform.Probe()
+	decodeAllowed, decodeReason := platform.DecodeAllowed(sb)
+	report := map[string]any{
+		"version":         version,
+		"goVersion":       goVersion(),
+		"sandbox":         sb.String(),
+		"decodeAllowed":   decodeAllowed,
+		"decodeReason":    decodeReason,
+		"dataDir":         *dataDir,
+		"databasePath":    wire.DBPath(*dataDir),
+		"cacheRoot":       wire.CacheRoot(*dataDir),
+		"tlsVerified":     false,
+		"windowsVerified": false, // 平台口径：本环境只能验收 Linux
+	}
+	if _, err := os.Stat(wire.DBPath(*dataDir)); err == nil {
+		db, err := sql.Open("sqlite", "file:"+wire.DBPath(*dataDir)+"?_pragma=busy_timeout(5000)")
+		if err != nil {
+			report["database"] = "open failed: " + err.Error()
+		} else {
+			defer db.Close()
+			// 只读统计：用独立连接执行裸查询，避免把诊断逻辑塞进事务端口。
+			for name, q := range map[string]string{
+				"migrations":   "SELECT COUNT(*) FROM schema_migrations",
+				"models":       "SELECT COUNT(*) FROM models",
+				"revisions":    "SELECT COUNT(*) FROM model_revisions",
+				"jobs":         "SELECT COUNT(*) FROM jobs",
+				"users":        "SELECT COUNT(*) FROM users",
+				"policyEpoch":  "SELECT value FROM settings WHERE key='policy_epoch'",
+				"catalogEpoch": "SELECT value FROM settings WHERE key='catalog_epoch'",
+			} {
+				var n int64
+				if err := db.QueryRow(q).Scan(&n); err == nil {
+					report[name] = n
+				} else {
+					report[name] = "n/a"
+				}
+			}
+			report["database"] = "ok"
+		}
+	} else {
+		report["database"] = "not initialized"
+	}
+	if *asJSON {
+		out, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(out))
+		return nil
+	}
+	for _, k := range sortedKeys(report) {
+		fmt.Printf("%-16s %v\n", k+":", report[k])
+	}
+	return nil
+}
+
+// ---- backup / restore ----
+
+func runBackup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	out := fs.String("out", "", "备份输出文件路径（.db）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" {
+		return errors.New("--out 必填")
+	}
+	if err := os.MkdirAll(filepath.Dir(*out), 0o750); err != nil {
+		return err
+	}
+	// VACUUM INTO 生成一致性快照，不需要停服（SQLite 单写者下最简可靠做法）。
+	db, err := sql.Open("sqlite", "file:"+wire.DBPath(*dataDir)+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.Exec(`VACUUM INTO ?`, *out); err != nil {
+		return fmt.Errorf("备份失败: %w", err)
+	}
+	fi, err := os.Stat(*out)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已备份到 %s (%d 字节)\n", *out, fi.Size())
+	return nil
+}
+
+func runRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	in := fs.String("in", "", "备份文件路径")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *in == "" {
+		return errors.New("--in 必填")
+	}
+	if _, err := os.Stat(*in); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(*dataDir, 0o750); err != nil {
+		return err
+	}
+	target := wire.DBPath(*dataDir)
+	// 恢复前先备份现场，避免误操作不可逆。
+	if _, err := os.Stat(target); err == nil {
+		prev := target + ".pre-restore." + time.Now().UTC().Format("20060102T150405")
+		if err := copyFile(target, prev); err != nil {
+			return err
+		}
+		fmt.Printf("已保存恢复前现场: %s\n", prev)
+	}
+	// 清掉 WAL/SHM，避免旧日志回放到新文件。
+	_ = os.Remove(target + "-wal")
+	_ = os.Remove(target + "-shm")
+	if err := copyFile(*in, target); err != nil {
+		return err
+	}
+	fmt.Printf("已从 %s 恢复到 %s\n", *in, target)
+	fmt.Println("后续要求：重新对账源目录、失效旧会话、重新校验授权绑定（见 docs/operations/runbook.md）")
+	return nil
+}
+
+// ---- user-init ----
+
+func runUserInit(args []string) error {
+	fs := flag.NewFlagSet("user-init", flag.ExitOnError)
+	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	username := fs.String("username", "admin", "管理员用户名")
+	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/edititor/viewer）")
+	password := fs.String("password", "", "指定口令（留空则生成一次性口令）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *dataDir == "" {
+		return errors.New("--data-dir 必填")
+	}
+	rt, err := wire.Build(wire.Options{DataDir: *dataDir})
+	if err != nil {
+		return err
+	}
+	defer rt.DB.Close()
+
+	pw := *password
+	generated := false
+	if pw == "" {
+		pw, err = randomPassword()
+		if err != nil {
+			return err
+		}
+		generated = true
+	}
+	r := domain.Role(*role)
+	if !r.Valid() {
+		return fmt.Errorf("未知角色 %q", *role)
+	}
+	hasher := identity.NewHasher()
+	hash, err := hasher.Hash(pw)
+	if err != nil {
+		return err
+	}
+	now := domain.Time(time.Now())
+	u := domain.User{
+		ID:           domain.UserID(app.RandomIDGen{}.NewID(app.PrefixUser)),
+		Username:     *username,
+		PasswordHash: hash,
+		Role:         r,
+		Active:       true,
+		RowVersion:   1,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := rt.DB.WithTx(context.Background(), func(ctx context.Context, tx app.Tx) error {
+		return tx.Identities().CreateUser(ctx, u)
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("已创建账户 %s（角色 %s）\n", u.Username, u.Role)
+	if generated {
+		fmt.Println("一次性口令（只显示这一次，请立即保存）：")
+		fmt.Println("  " + pw)
+	}
+	return nil
+}
+
+func randomPassword() (string, error) {
+	var b [18]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b[:]), nil
+}
+
+// ---- helpers ----
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func copyFile(src, dst string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// goVersion 返回运行时 Go 版本（doctor 用）。
+func goVersion() string { return runtime.Version() }
+
+// sortedKeys 返回稳定排序的 map 键，保证 doctor 输出可 diff。
+func sortedKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// 说明：jobs 包类型仅出现在 Runtime.Queue 字段上，这里不直接引用。
+var _ = jobs.DefaultLease

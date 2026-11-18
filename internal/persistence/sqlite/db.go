@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,6 +45,15 @@ var _ app.Store = (*DB)(nil)
 func Open(path string) (*DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("sqlite: empty database path")
+	}
+	// 相对路径在 SQLite URI 里会被当成 authority（"invalid uri authority"），
+	// 先转成绝对路径，避免"能否打开取决于启动目录"的隐患。
+	if !strings.HasPrefix(path, "file:") && !filepath.IsAbs(path) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: resolve %q: %w", path, err)
+		}
+		path = abs
 	}
 	pool, err := sql.Open("sqlite", buildDSN(path))
 	if err != nil {

@@ -58,6 +58,9 @@ type Scanner interface {
 // JobQueue 是作业队列端口（由 internal/jobs 实现）。
 type JobQueue interface {
 	Enqueue(ctx context.Context, j domain.Job) (domain.JobID, bool, error)
+	// EnqueueTx 在调用方事务内入队：app 用例本身已开启事务，
+	// 再调 Enqueue 会嵌套事务（SQLite 单写者下直接报错）。
+	EnqueueTx(ctx context.Context, tx Tx, j domain.Job) (domain.JobID, bool, error)
 }
 
 // PreviewStore 是已发布预览资源的读取端口（由 internal/preview 实现）。

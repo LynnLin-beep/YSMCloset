@@ -64,7 +64,7 @@ func (a *App) RequestScan(ctx context.Context, p domain.Principal, rootID domain
 		if _, err := tx.Roots().Get(ctx, rootID); err != nil {
 			return domain.ErrNotFound
 		}
-		id, _, err := a.queue.Enqueue(ctx, domain.Job{
+		id, _, err := a.queue.EnqueueTx(ctx, tx, domain.Job{
 			ID:        domain.JobID(a.ids.NewID(PrefixJob)),
 			Kind:      domain.JobScanRoot,
 			DedupeKey: "scan:" + string(rootID),
