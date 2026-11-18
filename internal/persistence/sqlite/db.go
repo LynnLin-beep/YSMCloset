@@ -282,18 +282,7 @@ func idArgs[T ~string](ids []T) []any {
 	return out
 }
 
-// appendArgs 拼接参数片段，避免调用方反复 append 出错。
-func appendArgs(dst []any, groups ...[]any) []any {
-	for _, g := range groups {
-		dst = append(dst, g...)
-	}
-	return dst
-}
-
 // ---- 错误映射 ---------------------------------------------------------------
 
 // errNotFound 报告是否为 sql.ErrNoRows。
 func errNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }
-
-// errUnimplemented 是分阶段开发期的占位错误；最终版本不应出现。
-var errUnimplemented = errors.New("sqlite: not implemented")

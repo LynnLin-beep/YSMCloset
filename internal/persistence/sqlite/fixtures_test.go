@@ -20,9 +20,9 @@ type fixture struct {
 	groupA domain.GroupID
 	groupB domain.GroupID
 
-	tagA domain.TagID // 受限：仅组 A
-	tagB domain.TagID // 受限：仅组 B
-	tagC domain.TagID // 受限：允许集为空
+	tagA    domain.TagID // 受限：仅组 A
+	tagB    domain.TagID // 受限：仅组 B
+	tagC    domain.TagID // 受限：允许集为空
 	tagFree domain.TagID
 
 	authorX domain.TagID
@@ -42,17 +42,17 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{
-		db:       openTestDB(t),
-		groupA:   "group-a",
-		groupB:   "group-b",
-		tagA:     "tag-restricted-a",
-		tagB:     "tag-restricted-b",
-		tagC:     "tag-restricted-empty",
-		tagFree:  "tag-free",
-		authorX:  "tag-author-x",
-		authorY:  "tag-author-y",
-		work1:    "tag-work-1",
-		work2:    "tag-work-2",
+		db:            openTestDB(t),
+		groupA:        "group-a",
+		groupB:        "group-b",
+		tagA:          "tag-restricted-a",
+		tagB:          "tag-restricted-b",
+		tagC:          "tag-restricted-empty",
+		tagFree:       "tag-free",
+		authorX:       "tag-author-x",
+		authorY:       "tag-author-y",
+		work1:         "tag-work-1",
+		work2:         "tag-work-2",
 		modelNone:     "model-none",
 		modelA:        "model-a",
 		modelB:        "model-b",
@@ -100,11 +100,11 @@ func newFixture(t *testing.T) *fixture {
 		}
 
 		type modelSpec struct {
-			id    domain.ModelID
-			name  string
-			state domain.ModelState
+			id     domain.ModelID
+			name   string
+			state  domain.ModelState
 			status domain.SourceStatus
-			tags  []domain.TagID
+			tags   []domain.TagID
 		}
 		specs := []modelSpec{
 			{id: f.modelNone, name: "Miku Hatsune", state: domain.ModelPublished, status: domain.SourceActive, tags: []domain.TagID{f.authorX, f.work1}},
@@ -207,16 +207,19 @@ func (f *fixture) visibleIDs(t *testing.T, vis domain.VisibilityFilter) []domain
 	return out
 }
 
+// assertIDs 断言两个 ID 列表是同一集合（顺序无关；排序语义由专门用例检查）。
 func assertIDs(t *testing.T, got []domain.ModelID, want ...domain.ModelID) {
 	t.Helper()
-	sorted := append([]domain.ModelID(nil), want...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	if len(got) != len(sorted) {
-		t.Fatalf("visible ids = %v, want %v", got, sorted)
+	g := append([]domain.ModelID(nil), got...)
+	w := append([]domain.ModelID(nil), want...)
+	sort.Slice(g, func(i, j int) bool { return g[i] < g[j] })
+	sort.Slice(w, func(i, j int) bool { return w[i] < w[j] })
+	if len(g) != len(w) {
+		t.Fatalf("ids = %v, want %v", got, want)
 	}
-	for i := range got {
-		if got[i] != sorted[i] {
-			t.Fatalf("visible ids = %v, want %v", got, sorted)
+	for i := range g {
+		if g[i] != w[i] {
+			t.Fatalf("ids = %v, want %v", got, want)
 		}
 	}
 }

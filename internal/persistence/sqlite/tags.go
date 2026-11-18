@@ -1,0 +1,279 @@
+package sqlite
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/domain"
+)
+
+// tagRepo 是标签定义、别名与模型关联。
+type tagRepo struct{ q querier }
+
+const tagColumns = `id, type, name, canonical`
+
+func scanTag(s scanner) (*domain.Tag, error) {
+	var t domain.Tag
+	if err := s.Scan(&t.ID, &t.Type, &t.Name, &t.Canonical); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// Get 按 ID 取标签。
+func (r *tagRepo) Get(ctx context.Context, id domain.TagID) (*domain.Tag, error) {
+	t, err := scanTag(r.q.QueryRowContext(ctx, `SELECT `+tagColumns+` FROM tags WHERE id = ?`, id))
+	if err != nil {
+		if errNotFound(err) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, fmt.Errorf("sqlite: tag by id: %w", err)
+	}
+	return t, nil
+}
+
+// ByCanonical 按 (类型, 规范名) 取标签。
+func (r *tagRepo) ByCanonical(ctx context.Context, typ domain.TagType, canonical string) (*domain.Tag, error) {
+	t, err := scanTag(r.q.QueryRowContext(ctx,
+		`SELECT `+tagColumns+` FROM tags WHERE type = ? AND canonical = ?`, string(typ), canonical))
+	if err != nil {
+		if errNotFound(err) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, fmt.Errorf("sqlite: tag by canonical: %w", err)
+	}
+	return t, nil
+}
+
+// Create 新建标签；同类型规范名唯一。
+func (r *tagRepo) Create(ctx context.Context, t domain.Tag) error {
+	if !t.Type.Valid() {
+		return domain.NewValidation(domain.FieldError{Field: "type", Reason: "unknown tag type"})
+	}
+	_, err := r.q.ExecContext(ctx,
+		`INSERT INTO tags (id, type, name, canonical, created_at) VALUES (?, ?, ?, ?, ?)`,
+		t.ID, string(t.Type), t.Name, t.Canonical, micro(time.Now().UTC()))
+	if err != nil {
+		return fmt.Errorf("sqlite: create tag %q: %w", t.Canonical, err)
+	}
+	return nil
+}
+
+// List 按 ID 升序返回一页标签；typ 非 nil 时限定类型。afterID 为空表示从头开始。
+func (r *tagRepo) List(ctx context.Context, typ *domain.TagType, afterID domain.TagID, limit int) ([]domain.Tag, error) {
+	query := `SELECT ` + tagColumns + ` FROM tags WHERE id > ?`
+	args := []any{string(afterID)}
+	if typ != nil {
+		query += ` AND type = ?`
+		args = append(args, string(*typ))
+	}
+	query += ` ORDER BY id ASC LIMIT ?`
+	args = append(args, normalizeLimit(limit))
+
+	rows, err := r.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list tags: %w", err)
+	}
+	return collectTags(rows)
+}
+
+// ListAll 返回全部标签（策略与管理页使用；数据量小，不做分页）。
+func (r *tagRepo) ListAll(ctx context.Context) ([]domain.Tag, error) {
+	rows, err := r.q.QueryContext(ctx,
+		`SELECT `+tagColumns+` FROM tags ORDER BY type ASC, canonical ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list all tags: %w", err)
+	}
+	return collectTags(rows)
+}
+
+func collectTags(rows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close() error
+}) ([]domain.Tag, error) {
+	defer rows.Close()
+	out := []domain.Tag{}
+	for rows.Next() {
+		t, err := scanTag(rows)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: scan tag: %w", err)
+		}
+		out = append(out, *t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate tags: %w", err)
+	}
+	return out, nil
+}
+
+// Rename 修改显示名与规范名（规范名参与唯一约束）。
+func (r *tagRepo) Rename(ctx context.Context, id domain.TagID, name, canonical string) error {
+	res, err := r.q.ExecContext(ctx, `UPDATE tags SET name = ?, canonical = ? WHERE id = ?`, name, canonical, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: rename tag: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// AliasOf 查同类型别名。
+func (r *tagRepo) AliasOf(ctx context.Context, typ domain.TagType, alias string) (*domain.TagAlias, error) {
+	var a domain.TagAlias
+	err := r.q.QueryRowContext(ctx,
+		`SELECT alias, type, tag_id, canonical FROM tag_aliases WHERE type = ? AND alias = ?`,
+		string(typ), alias).Scan(&a.Alias, &a.Type, &a.TagID, &a.Canonical)
+	if err != nil {
+		if errNotFound(err) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, fmt.Errorf("sqlite: tag alias: %w", err)
+	}
+	return &a, nil
+}
+
+// AddAlias 登记别名。同一类型下别名不得指向不同标签。
+func (r *tagRepo) AddAlias(ctx context.Context, a domain.TagAlias) error {
+	res, err := r.q.ExecContext(ctx,
+		`INSERT INTO tag_aliases (alias, type, tag_id, canonical) VALUES (?, ?, ?, ?)
+		 ON CONFLICT (type, alias) DO UPDATE SET canonical = excluded.canonical
+		 WHERE tag_aliases.tag_id = excluded.tag_id`,
+		a.Alias, string(a.Type), a.TagID, a.Canonical)
+	if err != nil {
+		return fmt.Errorf("sqlite: add tag alias: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		// 别名已指向别的标签：按 §4.1「同类型别名不可指向不同标签」拒绝。
+		return domain.NewValidation(domain.FieldError{
+			Field:  "alias",
+			Reason: "alias already maps to a different tag",
+		})
+	}
+	return nil
+}
+
+// Merge 把 from 合并进 into：关联迁移、别名重指、策略按更严格一侧保留，最后删除 from。
+func (r *tagRepo) Merge(ctx context.Context, from, into domain.TagID) error {
+	if from == into {
+		return domain.NewValidation(domain.FieldError{Field: "tagId", Reason: "cannot merge a tag into itself"})
+	}
+	src, err := r.Get(ctx, from)
+	if err != nil {
+		return err
+	}
+	dst, err := r.Get(ctx, into)
+	if err != nil {
+		return err
+	}
+	if src.Type != dst.Type {
+		return domain.NewValidation(domain.FieldError{Field: "tagId", Reason: "tags must share the same type"})
+	}
+
+	if _, err := r.q.ExecContext(ctx,
+		`INSERT INTO model_tags (model_id, tag_id) SELECT model_id, ? FROM model_tags WHERE tag_id = ?
+		 ON CONFLICT DO NOTHING`, into, from); err != nil {
+		return fmt.Errorf("sqlite: merge model tags: %w", err)
+	}
+	if _, err := r.q.ExecContext(ctx, `DELETE FROM model_tags WHERE tag_id = ?`, from); err != nil {
+		return fmt.Errorf("sqlite: merge drop model tags: %w", err)
+	}
+	if _, err := r.q.ExecContext(ctx,
+		`UPDATE tag_aliases SET tag_id = ?, canonical = ? WHERE tag_id = ?`,
+		into, dst.Canonical, from); err != nil {
+		return fmt.Errorf("sqlite: merge aliases: %w", err)
+	}
+	// 被合并标签的规范名保留为别名，避免旧检索条件失效。
+	if _, err := r.q.ExecContext(ctx,
+		`INSERT INTO tag_aliases (alias, type, tag_id, canonical) VALUES (?, ?, ?, ?)
+		 ON CONFLICT DO NOTHING`, src.Canonical, string(src.Type), into, dst.Canonical); err != nil {
+		return fmt.Errorf("sqlite: merge keep alias: %w", err)
+	}
+
+	if err := r.mergePolicy(ctx, from, into); err != nil {
+		return err
+	}
+
+	res, err := r.q.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, from)
+	if err != nil {
+		return fmt.Errorf("sqlite: merge delete source tag: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// mergePolicy 处理受限标签合并：只保留更严格的一侧，绝不因合并放宽读取范围。
+//
+//   - from 无策略：保持 into 现状。
+//   - from 有策略且 into 无策略：把 from 的允许组集合复制给 into。
+//   - 两侧都有策略：取交集（更严格）。
+func (r *tagRepo) mergePolicy(ctx context.Context, from, into domain.TagID) error {
+	var fromHas, intoHas int
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM tag_policies WHERE tag_id = ?`, from).Scan(&fromHas); err != nil {
+		return fmt.Errorf("sqlite: merge policy probe: %w", err)
+	}
+	if fromHas == 0 {
+		return nil
+	}
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM tag_policies WHERE tag_id = ?`, into).Scan(&intoHas); err != nil {
+		return fmt.Errorf("sqlite: merge policy probe: %w", err)
+	}
+	if intoHas == 0 {
+		if _, err := r.q.ExecContext(ctx,
+			`INSERT INTO tag_policies (tag_id, updated_at) VALUES (?, ?)`,
+			into, micro(time.Now().UTC())); err != nil {
+			return fmt.Errorf("sqlite: merge policy create: %w", err)
+		}
+		if _, err := r.q.ExecContext(ctx,
+			`INSERT INTO tag_policy_groups (tag_id, group_id) SELECT ?, group_id FROM tag_policy_groups WHERE tag_id = ?
+			 ON CONFLICT DO NOTHING`, into, from); err != nil {
+			return fmt.Errorf("sqlite: merge policy copy: %w", err)
+		}
+		return nil
+	}
+	// 两侧都有策略：交集，但交集为空时保留空集合（= 谁都不可读，仍是 fail-closed）。
+	if _, err := r.q.ExecContext(ctx,
+		`DELETE FROM tag_policy_groups
+		 WHERE tag_id = ?
+		   AND group_id NOT IN (SELECT group_id FROM tag_policy_groups WHERE tag_id = ?)`, into, from); err != nil {
+		return fmt.Errorf("sqlite: merge policy intersect: %w", err)
+	}
+	return nil
+}
+
+// Delete 删除标签定义。仍被模型引用的受限标签必须由管理员先解除策略，禁止直接删除。
+func (r *tagRepo) Delete(ctx context.Context, id domain.TagID) error {
+	var policyRows, references int
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM tag_policies WHERE tag_id = ?`, id).Scan(&policyRows); err != nil {
+		return fmt.Errorf("sqlite: delete tag probe: %w", err)
+	}
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_tags WHERE tag_id = ?`, id).Scan(&references); err != nil {
+		return fmt.Errorf("sqlite: delete tag probe: %w", err)
+	}
+	if policyRows > 0 && references > 0 {
+		// 设计稿 §4.2：禁止删除仍被模型引用的受限标签（冲突语义，交由上层提示先改策略）。
+		return domain.ErrPreconditionFailed
+	}
+	res, err := r.q.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: delete tag: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// CountReferences 返回引用该标签的模型数（不受可见性限制，仅供管理员校验删除）。
+func (r *tagRepo) CountReferences(ctx context.Context, id domain.TagID) (int, error) {
+	var n int
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_tags WHERE tag_id = ?`, id).Scan(&n); err != nil {
+		return 0, fmt.Errorf("sqlite: count tag references: %w", err)
+	}
+	return n, nil
+}

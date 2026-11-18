@@ -96,16 +96,18 @@ func TestCountVisibleWithTag(t *testing.T) {
 	ctx := context.Background()
 
 	for _, tc := range []struct {
-		name   string
-		vis    domain.VisibilityFilter
-		tag    domain.TagID
-		want   int
+		name string
+		vis  domain.VisibilityFilter
+		tag  domain.TagID
+		want int
 	}{
 		{"no groups sees no restricted model", f.vis(), f.tagA, 0},
-		{"group A counts its own models", f.vis(f.groupA), f.tagA, 2}, // model-a + model-ab
+		// 组 A 只能看到 model-a：model-ab 同时受 tagB 限制，model-inactive 来源已 missing。
+		{"group A counts only models it may read", f.vis(f.groupA), f.tagA, 1},
 		{"group A cannot count tag of B", f.vis(f.groupA), f.tagB, 0},
 		{"group B counts its own models", f.vis(f.groupB), f.tagB, 1},
 		{"A+B counts both", f.vis(f.groupA, f.groupB), f.tagB, 2},
+		{"A+B counts tag A too", f.vis(f.groupA, f.groupB), f.tagA, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got int

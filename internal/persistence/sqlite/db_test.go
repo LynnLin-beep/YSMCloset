@@ -32,7 +32,7 @@ func TestOpenAppliesPinnedPragmas(t *testing.T) {
 		want   string
 	}{
 		{"journal_mode", "wal"},
-		{"synchronous", "1"},   // NORMAL
+		{"synchronous", "1"}, // NORMAL
 		{"foreign_keys", "1"},
 		{"busy_timeout", "5000"},
 	} {
