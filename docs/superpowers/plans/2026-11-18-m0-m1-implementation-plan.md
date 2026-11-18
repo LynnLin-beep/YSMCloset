@@ -260,17 +260,20 @@ func (p *Publisher) Publish(ctx context.Context, tx app.Tx, rev domain.RevisionI
 ## M0 / M1 验收清单（lead 在 T14 后逐条取证）
 
 M0
-- [ ] `go build ./...` 与三目标交叉编译（linux/amd64、windows/amd64、linux/arm64）通过。
-- [ ] 空服务 `ymm serve` 启动、`/healthz` 返回最小状态、`Cache-Control` 头正确。
-- [ ] 无桌面 Linux 通过 `curl`（等同远程浏览器）完成登录 → 检索 → 详情。
-- [ ] 合成目录样本 pivot/UV golden 通过（Go IR golden + 前端数学 golden）。
-- [ ] 沙箱不可用时 decode 默认关闭并给出 `UNTRUSTED_DECODE_DISABLED`（有测试与文档）。
-- [ ] `scripts/ci.sh` 全绿。
+- [x] `go build ./...` 与三目标交叉编译（linux/amd64、windows/amd64、linux/arm64）通过。
+- [x] 空服务 `ymm serve` 启动、`/healthz` 返回最小状态、`Cache-Control` 头正确。
+- [x] 无桌面 Linux 通过 `curl`（等同远程浏览器）完成登录 → 检索 → 详情。
+- [x] 合成目录样本 pivot/UV golden 通过（Go IR golden + 前端数学 golden）。
+- [x] 沙箱不可用时 decode 默认关闭并给出 `UNTRUSTED_DECODE_DISABLED`（有测试与文档）。
+- [x] `scripts/ci.sh` 全绿。
 
 M1
-- [ ] 至少五种身份覆盖整条 API（无组 viewer、仅 A、仅 B、A+B、admin；另加禁用账户）。
-- [ ] 同一模型兼中两个受限标签时，缺任一组即不可见（列表、详情、搜索计数、联想、分面、资源、SSE、待审路由）。
-- [ ] 并发编辑：过期 `row_version` → `412`；批量打标部分失败整批不生效。
-- [ ] 重扫与中断恢复不重复入库；旧代次不得发布（`Publish` CAS）。
-- [ ] 游标跨用户/跨筛选/跨代次 → `409 CURSOR_STALE`。
-- [ ] `docs/operations/release-notes.md` 列明已通过/部分/仅索引/未验证。
+- [x] 至少五种身份覆盖整条 API（无组 viewer、仅 A、仅 B、A+B、admin；另加禁用账户）。
+- [x] 同一模型兼中两个受限标签时，缺任一组即不可见（列表、详情、搜索计数、联想、分面、资源、SSE、待审路由）。
+- [x] 并发编辑：过期 `row_version` → `412`；批量打标部分失败整批不生效。
+- [x] 重扫与中断恢复不重复入库；旧代次不得发布（`Publish` CAS）。
+- [x] 游标跨用户/跨筛选/跨代次 → `409 CURSOR_STALE`。
+- [x] `docs/operations/release-notes.md` 列明已通过/部分/仅索引/未验证。
+
+取证位置：`tests/acceptance`（6 个端到端用例）、`docs/compat/toolchain.md`（工具链/沙箱实测）、`docs/operations/release-notes.md`（矩阵与未验证项）。
+未验证项（Windows 运行、OCI、真实浏览器 WebGL、`.ysm` 解码、性能基线）已在 release notes 明示，不在此勾选。
