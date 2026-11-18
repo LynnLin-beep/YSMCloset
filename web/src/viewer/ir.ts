@@ -1,12 +1,5 @@
 /** ModelIR v1 的浏览器端类型（与 api/preview-ir.schema.json 对应，字段只读）。 */
 
-export interface Vec3Tuple {
-  readonly 0: number;
-  readonly 1: number;
-  readonly 2: number;
-  readonly length: 3;
-}
-
 export type Vec3 = readonly [number, number, number];
 
 export interface ResourceRef {
@@ -167,7 +160,10 @@ export function parsePreviewIR(value: unknown): PreviewIR {
   if (!Array.isArray(skeletons) || !Array.isArray(meshes) || !Array.isArray(materials)) {
     throw new InvalidIRError('scene.skeletons/meshes/materials 必须是数组');
   }
-  if (!Array.isArray(value.resources) || !Array.isArray(value.clips) || !Array.isArray(value.warnings)) {
+  const resources = value.resources;
+  const clips = value.clips;
+  const warnings = value.warnings;
+  if (!Array.isArray(resources) || !Array.isArray(clips) || !Array.isArray(warnings)) {
     throw new InvalidIRError('resources/clips/warnings 必须是数组');
   }
 
@@ -183,12 +179,62 @@ export function parsePreviewIR(value: unknown): PreviewIR {
     assertVec3(item.pivot, `scene.skeletons[${index}].pivot`);
   }
 
+  // 资源白名单：首版只允许 PNG/JPEG；渲染器不会尝试任何其他类型或远程地址。
+  const resourceIds = new Set<string>();
+  for (const [index, item] of resources.entries()) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(item.id)) {
+      throw new InvalidIRError(`resources[${index}].id 无效`);
+    }
+    if (resourceIds.has(item.id)) {
+      throw new InvalidIRError(`资源 ID 重复: ${item.id}`);
+    }
+    if (item.mediaType !== 'image/png' && item.mediaType !== 'image/jpeg') {
+      throw new InvalidIRError(`resources[${index}].mediaType 不受支持`);
+    }
+    if (!isFiniteNumber(item.size) || item.size < 0 || item.size > 134217728) {
+      throw new InvalidIRError(`resources[${index}].size 越界`);
+    }
+    resourceIds.add(item.id);
+  }
+
+  const materialIds = new Set<string>();
+  for (const [index, item] of materials.entries()) {
+    if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0) {
+      throw new InvalidIRError(`scene.materials[${index}].id 无效`);
+    }
+    if (materialIds.has(item.id)) {
+      throw new InvalidIRError(`材质 ID 重复: ${item.id}`);
+    }
+    materialIds.add(item.id);
+    if (item.alphaMode !== 'opaque' && item.alphaMode !== 'cutout' && item.alphaMode !== 'blend') {
+      throw new InvalidIRError(`scene.materials[${index}].alphaMode 无效`);
+    }
+    if (item.resourceId !== undefined && item.resourceId !== null) {
+      if (typeof item.resourceId !== 'string' || !resourceIds.has(item.resourceId)) {
+        throw new InvalidIRError(`材质引用了未知资源: ${String(item.resourceId)}`);
+      }
+    }
+    if (item.uvMirrored !== undefined && typeof item.uvMirrored !== 'boolean') {
+      throw new InvalidIRError(`scene.materials[${index}].uvMirrored 必须是布尔值`);
+    }
+  }
+
+  const meshIds = new Set<string>();
   for (const [index, item] of meshes.entries()) {
     if (!isRecord(item) || typeof item.id !== 'string' || typeof item.skeletonId !== 'string') {
       throw new InvalidIRError(`scene.meshes[${index}] 缺少 id/skeletonId`);
     }
+    if (meshIds.has(item.id)) {
+      throw new InvalidIRError(`网格 ID 重复: ${item.id}`);
+    }
+    meshIds.add(item.id);
     if (!skeletonIds.has(item.skeletonId)) {
       throw new InvalidIRError(`mesh 引用了未知骨骼: ${item.skeletonId}`);
+    }
+    if (item.materialId !== undefined && item.materialId !== null) {
+      if (typeof item.materialId !== 'string' || !materialIds.has(item.materialId)) {
+        throw new InvalidIRError(`mesh 引用了未知材质: ${String(item.materialId)}`);
+      }
     }
     if (
       !Array.isArray(item.positions) ||
@@ -200,7 +246,137 @@ export function parsePreviewIR(value: unknown): PreviewIR {
     ) {
       throw new InvalidIRError(`scene.meshes[${index}] 几何数据无效`);
     }
+    if (item.positions.length % 3 !== 0) {
+      throw new InvalidIRError(`scene.meshes[${index}] 顶点数据长度不是 3 的倍数`);
+    }
+    const vertexCount = item.positions.length / 3;
+    if (item.uvs.length !== vertexCount * 2) {
+      throw new InvalidIRError(`scene.meshes[${index}] UV 数量与顶点数量不匹配`);
+    }
+    if (item.triangles.length % 3 !== 0) {
+      throw new InvalidIRError(`scene.meshes[${index}] 索引数量不是 3 的倍数`);
+    }
+    if (item.triangles.some((value) => (value as number) >= vertexCount)) {
+      throw new InvalidIRError(`scene.meshes[${index}] 索引越界`);
+    }
+  }
+
+  const clipIds = new Set<string>();
+  for (const [index, item] of clips.entries()) {
+    if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0) {
+      throw new InvalidIRError(`clips[${index}].id 无效`);
+    }
+    if (clipIds.has(item.id)) {
+      throw new InvalidIRError(`动画 ID 重复: ${item.id}`);
+    }
+    clipIds.add(item.id);
+    if (!isFiniteNumber(item.durationSec) || item.durationSec < 0 || item.durationSec > 86400) {
+      throw new InvalidIRError(`clips[${index}].durationSec 越界`);
+    }
+    if (item.loop !== 'once' && item.loop !== 'loop' && item.loop !== 'hold') {
+      throw new InvalidIRError(`clips[${index}].loop 无效`);
+    }
+    if (!Array.isArray(item.tracks) || !Array.isArray(item.events)) {
+      throw new InvalidIRError(`clips[${index}] tracks/events 必须是数组`);
+    }
+    for (const [trackIndex, track] of item.tracks.entries()) {
+      if (!isRecord(track) || typeof track.boneId !== 'string' || !skeletonIds.has(track.boneId)) {
+        throw new InvalidIRError(`clips[${index}].tracks[${trackIndex}] 引用了未知骨骼`);
+      }
+      for (const field of ['position', 'rotation', 'scale'] as const) {
+        const keys = track[field];
+        if (!Array.isArray(keys)) {
+          throw new InvalidIRError(`clips[${index}].tracks[${trackIndex}].${field} 必须是关键帧数组`);
+        }
+        for (const key of keys) {
+          if (!isRecord(key) || !isFiniteNumber(key.t) || key.t < 0 || key.t > 86400) {
+            throw new InvalidIRError(`clips[${index}].tracks[${trackIndex}].${field} 关键帧时间无效`);
+          }
+          assertVec3(key.v, `clips[${index}].tracks[${trackIndex}].${field} 关键帧值`);
+        }
+      }
+    }
+    for (const [eventIndex, event] of item.events.entries()) {
+      if (
+        !isRecord(event) ||
+        !isFiniteNumber(event.atSec) ||
+        (event.kind !== 'sound' && event.kind !== 'particle' && event.kind !== 'unsupported')
+      ) {
+        throw new InvalidIRError(`clips[${index}].events[${eventIndex}] 无效`);
+      }
+    }
+  }
+
+  const roulette = value.roulette;
+  if (roulette !== undefined && roulette !== null) {
+    if (!isRecord(roulette) || typeof roulette.rootId !== 'string' || !Array.isArray(roulette.menus)) {
+      throw new InvalidIRError('roulette 结构无效');
+    }
+    const menuIds = new Set<string>();
+    for (const [index, menu] of roulette.menus.entries()) {
+      if (!isRecord(menu) || typeof menu.id !== 'string' || !Array.isArray(menu.items)) {
+        throw new InvalidIRError(`轮盘菜单 ${index} 结构无效`);
+      }
+      if (menuIds.has(menu.id)) {
+        throw new InvalidIRError(`轮盘菜单 ID 重复: ${menu.id}`);
+      }
+      menuIds.add(menu.id);
+      for (const [itemIndex, menuItem] of menu.items.entries()) {
+        if (!isRecord(menuItem) || typeof menuItem.label !== 'string' || !isRecord(menuItem.action)) {
+          throw new InvalidIRError(`轮盘菜单 ${menu.id} 的第 ${itemIndex} 项无效`);
+        }
+        assertWheelAction(menuItem.action, `轮盘菜单 ${menu.id}.${itemIndex} 的动作`);
+      }
+    }
+  }
+
+  for (const [index, warning] of warnings.entries()) {
+    if (!isRecord(warning) || typeof warning.code !== 'string' || warning.code.length === 0) {
+      throw new InvalidIRError(`warnings[${index}] 无效`);
+    }
   }
 
   return value as unknown as PreviewIR;
+}
+
+function assertWheelAction(action: Record<string, unknown>, path: string): void {
+  switch (action.kind) {
+    case 'play':
+      if (typeof action.clipId !== 'string' || action.clipId.length === 0) {
+        throw new InvalidIRError(`${path}：play 缺少 clipId`);
+      }
+      return;
+    case 'submenu':
+      if (typeof action.menuId !== 'string' || action.menuId.length === 0) {
+        throw new InvalidIRError(`${path}：submenu 缺少 menuId`);
+      }
+      return;
+    case 'back':
+      return;
+    case 'setting':
+      if (typeof action.settingId !== 'string' || action.settingId.length === 0) {
+        throw new InvalidIRError(`${path}：setting 缺少 settingId`);
+      }
+      if (
+        action.valueType !== undefined &&
+        action.valueType !== 'bool' &&
+        action.valueType !== 'number'
+      ) {
+        throw new InvalidIRError(`${path}：setting.valueType 无效`);
+      }
+      if (action.min !== undefined && !isFiniteNumber(action.min)) {
+        throw new InvalidIRError(`${path}：setting.min 无效`);
+      }
+      if (action.max !== undefined && !isFiniteNumber(action.max)) {
+        throw new InvalidIRError(`${path}：setting.max 无效`);
+      }
+      return;
+    case 'unsupported':
+      if (typeof action.reasonCode !== 'string' || action.reasonCode.length === 0) {
+        throw new InvalidIRError(`${path}：unsupported 缺少 reasonCode`);
+      }
+      return;
+    default:
+      throw new InvalidIRError(`${path}：未知的轮盘动作`);
+  }
 }

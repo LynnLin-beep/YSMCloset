@@ -479,3 +479,73 @@ func (s *server) audit(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, nonNil(items))
 }
+
+// renameTagBody 是 PATCH /admin/tags/{id} 的请求体。
+type renameTagBody struct {
+	Name string `json:"name"`
+}
+
+// renameTag 处理 PATCH /admin/tags/{id}：重命名标签（管理员）。
+//
+// 别名与合并关系属受控字段（设计稿 §4.2），因此本接口只允许管理员调用，
+// 且用例层会递增目录代次使旧游标失效。
+func (s *server) renameTag(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.principal(w, r)
+	if !ok {
+		return
+	}
+	id := domain.TagID(r.PathValue("id"))
+	if id == "" {
+		s.fail(w, r, domain.ErrNotFound)
+		return
+	}
+	var body renameTagBody
+	if err := s.decodeBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if n := utf8.RuneCountInString(strings.TrimSpace(body.Name)); n < 1 || n > maxTagNameLen {
+		s.fail(w, r, invalid("name", "LENGTH"))
+		return
+	}
+	if err := s.svc.RenameTag(r.Context(), *p, id, body.Name); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// mergeTagsBody 是 POST /admin/tags/merge 的请求体。
+type mergeTagsBody struct {
+	From domain.TagID `json:"from"`
+	Into domain.TagID `json:"into"`
+}
+
+// mergeTags 处理 POST /admin/tags/merge：把 from 的引用合并到 into（管理员）。
+func (s *server) mergeTags(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.principal(w, r)
+	if !ok {
+		return
+	}
+	var body mergeTagsBody
+	if err := s.decodeBody(w, r, &body); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var fields []domain.FieldError
+	if body.From == "" {
+		fields = append(fields, domain.FieldError{Field: "from", Reason: "REQUIRED"})
+	}
+	if body.Into == "" {
+		fields = append(fields, domain.FieldError{Field: "into", Reason: "REQUIRED"})
+	}
+	if len(fields) > 0 {
+		s.fail(w, r, invalidFields(fields...))
+		return
+	}
+	if err := s.svc.MergeTags(r.Context(), *p, body.From, body.Into); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

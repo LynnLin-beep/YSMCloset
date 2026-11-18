@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -93,4 +94,40 @@ func (s *server) decideReview(w http.ResponseWriter, r *http.Request) {
 // 用例层额外检查受限标签与年龄分级（无权限 404）。
 func (s *server) reviewPreview(w http.ResponseWriter, r *http.Request) {
 	s.writePreview(w, r, "", domain.RevisionID(r.PathValue("rev")), true)
+}
+
+// reviewResource 处理 GET /admin/reviews/{rev}/resources/{rid}：审核路由下的贴图读取。
+//
+// 与审核预览同权限：管理员 + 该模型受限标签的组要求；不满足按不可见 404。
+// 模型 ID 由用例层从 revision 反查，路径上不出现模型 ID，避免被用来枚举模型。
+func (s *server) reviewResource(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.principal(w, r)
+	if !ok {
+		return
+	}
+	rev := domain.RevisionID(r.PathValue("rev"))
+	artifactID := r.PathValue("rid")
+	if rev == "" || artifactID == "" {
+		s.fail(w, r, domain.ErrNotFound)
+		return
+	}
+	res, err := s.svc.PreviewResource(r.Context(), *p, "", rev, artifactID, true)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if res == nil || !isAllowedAssetMediaType(res.MediaType) || res.Open == nil {
+		s.fail(w, r, domain.ErrNotFound)
+		return
+	}
+	data, err := res.Open()
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", res.MediaType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }

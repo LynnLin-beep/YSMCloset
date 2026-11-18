@@ -238,6 +238,20 @@ paths:
             application/vnd.ymm.preview-ir+json:
               schema: { type: object }
         '404': { $ref: '#/components/responses/NotFound' }
+  /admin/reviews/{rev}/resources/{rid}:
+    parameters:
+      - { name: rev, in: path, required: true, schema: { type: string } }
+      - { name: rid, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [review]
+      summary: 待审预览的贴图资源（与审核预览同权限；不满足按不可见 404）
+      responses:
+        '200':
+          description: 二进制资源（image/png 或 image/jpeg）
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '404': { $ref: '#/components/responses/NotFound' }
   /admin/roots:
     get:
       tags: [admin]
@@ -460,6 +474,47 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Tag' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/tags/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [admin]
+      summary: 重命名标签（受控变更，递增目录代次使旧游标失效）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        '204': { description: 已重命名 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/tags/merge:
+    post:
+      tags: [admin]
+      summary: 合并标签（把 from 的引用迁移到 into）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, into]
+              additionalProperties: false
+              properties:
+                from: { type: string }
+                into: { type: string }
+      responses:
+        '204': { description: 已合并 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
   /admin/tag-policies:
     get:
@@ -751,6 +806,7 @@ components:
           type: array
           items: { $ref: '#/components/schemas/Diagnostic' }
         redacted: { type: boolean }
+        version: { type: integer, description: '候选版本当前版本号；PATCH /admin/reviews/{rev} 的 If-Match 必须使用 "r-<revisionId>-<version>"' }
         submittedAt: { type: string, format: date-time }
     ReviewDecision:
       type: object

@@ -85,6 +85,20 @@ describe('facet selection semantics', () => {
     expect(params.get('limit')).toBe('24');
     expect(params.get('cursor')).toBeNull();
   });
+
+  it('maps the custom facet to the `tag` query parameter (frozen REST contract)', () => {
+    let selection = toggleFacet(EMPTY_SELECTION, 'custom', 'x1');
+    selection = toggleFacet(selection, 'custom', 'x2');
+    selection = toggleFacet(selection, 'author', 'a1');
+    expect(facetParamPairs(selection)).toEqual([
+      ['author', 'a1'],
+      ['tag', 'x1'],
+      ['tag', 'x2'],
+    ]);
+    const params = buildSearchParams({ q: '', selection, limit: 24 });
+    expect(params.getAll('tag')).toEqual(['x1', 'x2']);
+    expect(params.getAll('custom')).toEqual([]);
+  });
 });
 
 describe('search pagination state machine', () => {

@@ -555,6 +555,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/reviews/{rev}/resources/{rid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                rev: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        /** 待审预览的贴图资源（与审核预览同权限；不满足按不可见 404） */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    rev: string;
+                    rid: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 二进制资源（image/png 或 image/jpeg） */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "image/png": string;
+                        "image/jpeg": string;
+                    };
+                };
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/roots": {
         parameters: {
             query?: never;
@@ -1040,6 +1084,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/tags/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 重命名标签（受控变更，递增目录代次使旧游标失效） */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        name: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description 已重命名 */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                422: components["responses"]["ValidationFailed"];
+            };
+        };
+        trace?: never;
+    };
+    "/admin/tags/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 合并标签（把 from 的引用迁移到 into） */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        from: string;
+                        into: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description 已合并 */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                422: components["responses"]["ValidationFailed"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/admin/tag-policies": {
         parameters: {
             query?: never;
@@ -1314,6 +1449,8 @@ export interface components {
             capability: components["schemas"]["CapabilitySet"];
             diagnostics?: components["schemas"]["Diagnostic"][];
             redacted: boolean;
+            /** @description 候选版本当前版本号；PATCH /admin/reviews/{rev} 的 If-Match 必须使用 "r-<revisionId>-<version>" */
+            version?: number;
             /** Format: date-time */
             submittedAt: string;
         };

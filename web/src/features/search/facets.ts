@@ -52,12 +52,21 @@ export function selectionCount(selection: FacetSelection): number {
   return TAG_TYPES.reduce((total, type) => total + selection[type].length, 0);
 }
 
+/** 分面类型到 REST 查询参数的映射（自定义标签在契约里叫 `tag`）。 */
+export const FACET_PARAM_NAMES: Readonly<Record<TagType, string>> = {
+  author: 'author',
+  work: 'work',
+  character: 'character',
+  rating: 'rating',
+  custom: 'tag',
+};
+
 /** 稳定顺序的查询参数对：类型按 author/work/character/rating/custom，类型内保留点击顺序。 */
-export function facetParamPairs(selection: FacetSelection): Array<[TagType, string]> {
-  const pairs: Array<[TagType, string]> = [];
+export function facetParamPairs(selection: FacetSelection): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
   for (const type of TAG_TYPES) {
     for (const tagId of selection[type]) {
-      pairs.push([type, tagId]);
+      pairs.push([FACET_PARAM_NAMES[type], tagId]);
     }
   }
   return pairs;

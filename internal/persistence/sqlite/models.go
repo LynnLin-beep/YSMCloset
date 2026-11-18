@@ -396,3 +396,16 @@ func validModelState(s domain.ModelState) bool {
 	}
 	return false
 }
+
+// BySource 按来源查找模型。扫描/ingest 需要「同来源已登记则复用原模型 ID」，
+// 而 Create 的 ON CONFLICT DO NOTHING 不返回既有行，故单独提供。
+func (r *modelRepo) BySource(ctx context.Context, sourceID domain.SourceID) (*domain.Model, error) {
+	m, err := scanModel(r.q.QueryRowContext(ctx, `SELECT `+modelColumns+` FROM models m WHERE m.source_id = ?`, sourceID))
+	if err != nil {
+		if errNotFound(err) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, fmt.Errorf("sqlite: model by source: %w", err)
+	}
+	return &m, nil
+}

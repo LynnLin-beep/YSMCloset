@@ -45,6 +45,7 @@ var routeSpecs = []routeSpec{
 	{method: http.MethodGet, path: "/admin/reviews", bind: func(s *server) http.HandlerFunc { return s.reviews }},
 	{method: http.MethodPatch, path: "/admin/reviews/{rev}", bind: func(s *server) http.HandlerFunc { return s.decideReview }},
 	{method: http.MethodGet, path: "/admin/reviews/{rev}/preview", bind: func(s *server) http.HandlerFunc { return s.reviewPreview }},
+	{method: http.MethodGet, path: "/admin/reviews/{rev}/resources/{rid}", bind: func(s *server) http.HandlerFunc { return s.reviewResource }},
 
 	{method: http.MethodGet, path: "/admin/roots", bind: func(s *server) http.HandlerFunc { return s.roots }},
 	{method: http.MethodPost, path: "/admin/roots", bind: func(s *server) http.HandlerFunc { return s.createRoot }},
@@ -62,6 +63,8 @@ var routeSpecs = []routeSpec{
 
 	{method: http.MethodGet, path: "/admin/tags", bind: func(s *server) http.HandlerFunc { return s.tags }},
 	{method: http.MethodPost, path: "/admin/tags", bind: func(s *server) http.HandlerFunc { return s.createTag }},
+	{method: http.MethodPatch, path: "/admin/tags/{id}", bind: func(s *server) http.HandlerFunc { return s.renameTag }},
+	{method: http.MethodPost, path: "/admin/tags/merge", bind: func(s *server) http.HandlerFunc { return s.mergeTags }},
 
 	{method: http.MethodGet, path: "/admin/tag-policies", bind: func(s *server) http.HandlerFunc { return s.policies }},
 	{method: http.MethodGet, path: "/admin/tag-policies/{tagId}", bind: func(s *server) http.HandlerFunc { return s.policyImpact }},

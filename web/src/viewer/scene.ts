@@ -135,6 +135,9 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
   let homeDistance = 4;
   let minDistance = 0.2;
   let maxDistance = 100;
+  /** 取景目标（包围盒中心），相机沿 +Z 看向它。 */
+  const target = new THREE.Vector3(0, 0, 0);
+  const homeTarget = new THREE.Vector3(0, 0, 0);
 
   let clip: Clip | null = null;
   let clipTime = 0;
@@ -192,14 +195,20 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       needsRender = false;
       renderFrame();
     }
-    if (clip && playing) {
+    if (clip && playing && rafId === 0) {
       rafId = requestAnimationFrame(loop);
     }
   }
 
   function updateCamera(): void {
-    const target = new THREE.Vector3(0, 0, 0);
-    camera.position.set(target.x, target.y, distance);
+    // 相机绕取景目标做球面轨道运动；模型本身保持不动，避免偏心模型旋转时漂移。
+    const cosPitch = Math.cos(pitch);
+    camera.position.set(
+      target.x + distance * Math.sin(yaw) * cosPitch,
+      target.y + distance * Math.sin(pitch),
+      target.z + distance * Math.cos(yaw) * cosPitch,
+    );
+    camera.up.set(0, 1, 0);
     camera.near = Math.max(0.01, distance / 500);
     camera.far = Math.max(100, distance * 10);
     camera.updateProjectionMatrix();
@@ -298,9 +307,7 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       return;
     }
     restoreBindPose();
-    const trackIds = new Set<string>();
     for (const track of clip.tracks) {
-      trackIds.add(track.boneId);
       const position = sampleKeyframes(track.position, time);
       const rotation = sampleKeyframes(track.rotation, time);
       const scale = sampleKeyframes(track.scale, time);
@@ -454,6 +461,8 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     root.updateMatrixWorld(true);
     const box = new THREE.Box3().setFromObject(root);
     if (box.isEmpty()) {
+      homeTarget.set(0, 0, 0);
+      target.set(0, 0, 0);
       homeDistance = 4;
       distance = 4;
       updateCamera();
@@ -479,6 +488,8 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     minDistance = Math.max(homeDistance * 0.15, 0.05);
     maxDistance = Math.max(homeDistance * 8, 10);
     distance = homeDistance;
+    homeTarget.copy(center);
+    target.copy(center);
     updateCamera();
   }
 
@@ -490,8 +501,6 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     buildMaterials(next.scene.materials);
     buildSkeletons(next.scene.skeletons);
     buildMeshes(next.scene.meshes);
-    const view = new THREE.Vector3();
-    view.set(0, 0, 1);
     root.rotation.set(0, 0, 0);
     yaw = 0;
     pitch = 0;
@@ -508,7 +517,14 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     schedule();
   }
 
-  function pointerState: { active: boolean; x: number; y: number; pointerId: number } = {
+  interface PointerState {
+    active: boolean;
+    x: number;
+    y: number;
+    pointerId: number;
+  }
+
+  const pointerState: PointerState = {
     active: false,
     x: 0,
     y: 0,
@@ -573,11 +589,13 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       releaseModel();
       ir = null;
       renderer.dispose();
+      renderer.forceContextLoss();
     },
     resetView(): void {
       yaw = 0;
       pitch = 0;
       distance = homeDistance;
+      target.copy(homeTarget);
       root.rotation.set(0, 0, 0);
       updateCamera();
     },
@@ -586,10 +604,9 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       updateCamera();
     },
     rotateBy(deltaX: number, deltaY: number): void {
-      yaw += deltaX * 0.01;
-      pitch = Math.min(1.45, Math.max(-1.45, pitch + deltaY * 0.01));
-      root.rotation.set(pitch, yaw, 0);
-      schedule();
+      yaw -= deltaX * 0.01;
+      pitch = Math.min(1.45, Math.max(-1.45, pitch - deltaY * 0.01));
+      updateCamera();
     },
     playClip(clipId: string): void {
       const next = ir?.clips.find((item) => item.id === clipId);

@@ -21,6 +21,12 @@ export type TagSuggestion = components['schemas']['TagSuggestion'];
 export type Tag = components['schemas']['Tag'];
 export type TagType = components['schemas']['TagType'];
 export type ReviewItem = components['schemas']['ReviewItem'];
+/**
+ * 冻结的 OpenAPI ReviewItem 未声明 `version`，但 httpapi 的 DTO 会额外输出
+ * `version`（= revision.generation），用于 PATCH /admin/reviews/{rev} 的 If-Match。
+ * 这是契约与实现的已知漂移；前端从响应里读取该字段，并不复制权限规则。
+ */
+export type ReviewQueueItem = ReviewItem & { readonly version?: number };
 export type ReviewDecision = components['schemas']['ReviewDecision'];
 export type User = components['schemas']['User'];
 export type Group = components['schemas']['Group'];
@@ -254,15 +260,15 @@ export const api = {
     return response.blob();
   },
 
-  async listReviews(cursor?: string | null, limit = 20): Promise<ReviewItem[]> {
+  async listReviews(cursor?: string | null, limit = 20): Promise<ReviewQueueItem[]> {
     const query = new URLSearchParams();
     if (cursor) query.set('cursor', cursor);
     query.set('limit', String(limit));
-    return request<ReviewItem[]>('GET', '/admin/reviews', { query });
+    return request<ReviewQueueItem[]>('GET', '/admin/reviews', { query });
   },
 
-  async decideReview(revisionId: string, decision: ReviewDecision, ifMatch: string): Promise<ReviewItem> {
-    return request<ReviewItem>('PATCH', `/admin/reviews/${encodeURIComponent(revisionId)}`, {
+  async decideReview(revisionId: string, decision: ReviewDecision, ifMatch: string): Promise<ReviewQueueItem> {
+    return request<ReviewQueueItem>('PATCH', `/admin/reviews/${encodeURIComponent(revisionId)}`, {
       body: decision,
       ifMatch,
     });
@@ -361,10 +367,10 @@ export function modelETag(modelId: string, rowVersion: number): string {
 }
 
 /**
- * 审核条目的 If-Match。
- * 冻结契约（api/openapi.yaml）只要求字符串、ReviewItem 未暴露 rowVersion，
- * 因此使用版本限定的稳定标识；服务端若采用其他 ETag 方案，需要 httpapi 与本函数同步。
+ * 审核条目的 If-Match：httpapi 使用 `"r-<revisionId>-<generation>"`，
+ * 版本号来自 GET /admin/reviews 响应中的 `version` 字段。
+ * 冻结 OpenAPI 的 ReviewItem 未列出该字段，属于契约漂移，已记录在 web/README.md。
  */
-export function reviewETag(revisionId: string): string {
-  return `"rev-${revisionId}"`;
+export function reviewETag(revisionId: string, version: number): string {
+  return `"r-${revisionId}-${version}"`;
 }

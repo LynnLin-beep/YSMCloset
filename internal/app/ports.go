@@ -75,6 +75,8 @@ type SessionRepo interface {
 // （见 sqlite/visibility.go），上层不得自行拼装可见性条件。
 type ModelRepo interface {
 	Get(ctx context.Context, id domain.ModelID) (*domain.Model, error)
+	// BySource 按来源查找模型；未登记返回 domain.ErrNotFound。
+	BySource(ctx context.Context, sourceID domain.SourceID) (*domain.Model, error)
 	// Create 建立模型；若同一 source 已有模型则返回已有的 ID 且 created=false。
 	Create(ctx context.Context, m domain.Model) (created bool, err error)
 	// SearchVisible 返回当前可见集合内的一页结果，并计算分面。

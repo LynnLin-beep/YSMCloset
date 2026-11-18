@@ -17,7 +17,9 @@ import {
 } from './math';
 
 const close = (actual: number, expected: number) => expect(actual).toBeCloseTo(expected, 10);
-const closeVec = (actual: readonly number[], expected: readonly number[]) => {
+const closeVec = (actual: readonly number[] | null, expected: readonly number[]) => {
+  expect(actual).not.toBeNull();
+  if (!actual) return;
   expect(actual).toHaveLength(expected.length);
   expected.forEach((value, index) => close(actual[index] as number, value));
 };
@@ -140,12 +142,12 @@ describe('keyframe sampling', () => {
   ];
 
   it('interpolates linearly between keys', () => {
-    closeVec(sampleKeyframes(keys, 2) as number[], [1, 2, 3]);
+    closeVec(sampleKeyframes(keys, 2), [1, 2, 3]);
   });
 
   it('clamps before the first and after the last key', () => {
-    closeVec(sampleKeyframes(keys, 0) as number[], [0, 0, 0]);
-    closeVec(sampleKeyframes(keys, 99) as number[], [2, 4, 6]);
+    closeVec(sampleKeyframes(keys, 0), [0, 0, 0]);
+    closeVec(sampleKeyframes(keys, 99), [2, 4, 6]);
   });
 
   it('holds the previous value for step curves', () => {
@@ -153,7 +155,7 @@ describe('keyframe sampling', () => {
       { t: 0, v: [0, 0, 0] as const, curve: 'step' as const },
       { t: 2, v: [5, 0, 0] as const, curve: 'step' as const },
     ];
-    closeVec(sampleKeyframes(stepKeys, 1.9) as number[], [0, 0, 0]);
-    closeVec(sampleKeyframes(stepKeys, 2) as number[], [5, 0, 0]);
+    closeVec(sampleKeyframes(stepKeys, 1.9), [0, 0, 0]);
+    closeVec(sampleKeyframes(stepKeys, 2), [5, 0, 0]);
   });
 });
