@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"time"
 
@@ -116,14 +114,14 @@ type ErrorPayload struct {
 
 // Response 是 worker 响应（单行 JSON）。
 type Response struct {
-	ProtocolVersion int                 `json:"protocolVersion"`
-	RequestID       string              `json:"requestId"`
-	Status          string              `json:"status"`
-	Format          *FormatPayload      `json:"format,omitempty"`
+	ProtocolVersion int                   `json:"protocolVersion"`
+	RequestID       string                `json:"requestId"`
+	Status          string                `json:"status"`
+	Format          *FormatPayload        `json:"format,omitempty"`
 	Capabilities    *domain.CapabilitySet `json:"capabilities,omitempty"`
-	Manifest        *ManifestPayload    `json:"manifest,omitempty"`
-	Diagnostics     []domain.Diagnostic `json:"diagnostics,omitempty"`
-	Error           *ErrorPayload       `json:"error,omitempty"`
+	Manifest        *ManifestPayload      `json:"manifest,omitempty"`
+	Diagnostics     []domain.Diagnostic   `json:"diagnostics,omitempty"`
+	Error           *ErrorPayload         `json:"error,omitempty"`
 }
 
 // Runner 执行一次 worker 请求并返回 stdout/stderr 字节。
@@ -366,6 +364,3 @@ func truncate(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
-
-var _ = fmt.Sprintf
-var _ = strings.TrimSpace

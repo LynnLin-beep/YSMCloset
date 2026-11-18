@@ -140,8 +140,8 @@ func TestProbeUnknownInputs(t *testing.T) {
 		dir  string
 		file []byte
 	}{
-		"empty dir":     {},
-		"random bytes":  {file: []byte("\x00\x01\x02 not a container")},
+		"empty dir":         {},
+		"random bytes":      {file: []byte("\x00\x01\x02 not a container")},
 		"text with zip ext": {file: []byte("just text, not a zip")},
 	}
 	for name, tc := range cases {

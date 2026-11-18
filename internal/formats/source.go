@@ -3,7 +3,6 @@ package formats
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -38,13 +37,6 @@ func NewFileSource(p string) BoundedSource {
 // NewSnapshotSource 把已登记的来源快照包装成有界探测源。
 func NewSnapshotSource(snap SourceSnapshot) BoundedSource {
 	return &snapshotSource{snap: snap, lim: DefaultLimits()}
-}
-
-// WithLimits 覆盖该探测源的默认限制（只用于降低上限）。
-func (s *snapshotSource) WithLimits(lim Limits) BoundedSource {
-	cp := *s
-	cp.lim = lim.WithDefaults()
-	return &cp
 }
 
 // Kind 返回登记类型；探测以内容为准。
@@ -97,37 +89,6 @@ func (s *snapshotSource) Read(ctx context.Context, relPath string, maxBytes int6
 	}
 	defer c.Close()
 	return c.Read(ctx, relPath, maxBytes)
-}
-
-// dirEntries 是探测用的目录条目（未做包根裁剪），供 probe 的兜底路径使用。
-func dirEntries(root string) ([]Entry, error) {
-	var out []Entry
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if p == root {
-			return nil
-		}
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return relErr
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			return nil
-		}
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return infoErr
-		}
-		out = append(out, Entry{RelPath: rel, SizeBytes: info.Size()})
-		return nil
-	})
-	if err != nil {
-		return nil, newError(ClassTransient, CodeUnreadableSnapshot, "cannot walk snapshot")
-	}
-	return out, nil
 }
 
 // firstEntry 返回满足条件的第一个条目路径。

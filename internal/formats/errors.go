@@ -47,9 +47,14 @@ const (
 	CodeMissingGeometry = "MISSING_GEOMETRY"
 	CodeInvalidJSON     = "INVALID_JSON"
 	CodeBoneLimit       = "BONE_LIMIT"
+	CodeDuplicateBone   = "DUPLICATE_BONE"
+	CodeUnknownBone     = "UNKNOWN_BONE"
+	CodeCubeLimit       = "CUBE_LIMIT"
+	CodeMenuTruncated   = "MENU_TRUNCATED"
 	CodeTextureLimit    = "TEXTURE_LIMIT"
 	CodeTextureTooLarge = "TEXTURE_TOO_LARGE"
 	CodeTextureType     = "TEXTURE_UNSUPPORTED_TYPE"
+	CodeMissingTexture  = "TEXTURE_MISSING"
 	CodeBrokenAnimation = "BROKEN_ANIMATION"
 	CodeMissingClip     = "MISSING_CLIP"
 	// worker 边界。
@@ -69,11 +74,11 @@ const (
 
 // 哨兵值：调用方用 errors.Is 判定，不解析错误文本。
 var (
-	ErrQuota         = errors.New("formats: quota exceeded")
-	ErrCorrupt       = errors.New("formats: corrupt input")
-	ErrUnsupported   = errors.New("formats: unsupported input")
-	ErrDenied        = errors.New("formats: denied")
-	ErrTransient     = errors.New("formats: transient failure")
+	ErrQuota          = errors.New("formats: quota exceeded")
+	ErrCorrupt        = errors.New("formats: corrupt input")
+	ErrUnsupported    = errors.New("formats: unsupported input")
+	ErrDenied         = errors.New("formats: denied")
+	ErrTransient      = errors.New("formats: transient failure")
 	ErrDecodeDisabled = errors.New("formats: untrusted decode disabled")
 )
 

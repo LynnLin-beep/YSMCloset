@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -156,7 +155,7 @@ type fileRef struct {
 	size int64
 }
 
-func (c *container) Root() string    { return c.root }
+func (c *container) Root() string     { return c.root }
 func (c *container) Entries() []Entry { return c.entries }
 func (c *container) Nested() []string { return c.nested }
 
@@ -507,8 +506,4 @@ func majorVersion(version string) (int, bool) {
 		return 0, false
 	}
 	return major, true
-}
-
-func formatCodeError(format string, args ...any) *CodeError {
-	return &CodeError{Class: ClassCorrupt, Code: CodeInvalidJSON, Message: fmt.Sprintf(format, args...)}
 }

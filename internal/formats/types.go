@@ -187,10 +187,10 @@ const (
 
 // RawBone 是骨骼：名字、父名与 bind pose pivot（模型单位）。
 type RawBone struct {
-	ID      string `json:"id"`
-	Parent  string `json:"parent,omitempty"`
-	Pivot   Vec3   `json:"pivot"`
-	Rotation Vec3  `json:"rotation,omitempty"`
+	ID       string `json:"id"`
+	Parent   string `json:"parent,omitempty"`
+	Pivot    Vec3   `json:"pivot"`
+	Rotation Vec3   `json:"rotation,omitempty"`
 }
 
 // RawCube 是一个立方体部件，坐标以骨骼 pivot 为基准（模型单位）。
@@ -271,15 +271,15 @@ type RawMenu struct {
 
 // RawModel 是包内容的结构化中间模型。
 type RawModel struct {
-	Match           FormatMatch           `json:"match"`
-	GeometryID      string                `json:"geometryId,omitempty"`
-	TextureWidth    int                   `json:"textureWidth"`
-	TextureHeight   int                   `json:"textureHeight"`
-	Bones           []RawBone             `json:"bones"`
-	Cubes           []RawCube             `json:"cubes"`
-	Textures        []RawTexture          `json:"textures"`
-	Animations      []RawAnimation        `json:"animations"`
-	Menus           []RawMenu             `json:"menus,omitempty"`
-	Diagnostics     []domain.Diagnostic   `json:"diagnostics,omitempty"`
-	Capabilities    domain.CapabilitySet  `json:"capabilities"`
+	Match         FormatMatch          `json:"match"`
+	GeometryID    string               `json:"geometryId,omitempty"`
+	TextureWidth  int                  `json:"textureWidth"`
+	TextureHeight int                  `json:"textureHeight"`
+	Bones         []RawBone            `json:"bones"`
+	Cubes         []RawCube            `json:"cubes"`
+	Textures      []RawTexture         `json:"textures"`
+	Animations    []RawAnimation       `json:"animations"`
+	Menus         []RawMenu            `json:"menus,omitempty"`
+	Diagnostics   []domain.Diagnostic  `json:"diagnostics,omitempty"`
+	Capabilities  domain.CapabilitySet `json:"capabilities"`
 }

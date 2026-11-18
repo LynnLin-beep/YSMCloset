@@ -150,3 +150,12 @@ func mediaTypeOf(rel string) string {
 	}
 	return ""
 }
+
+// isForeignImageFile 报告是否是白名单外的图片类型（需诊断，不当作错误）。
+func isForeignImageFile(rel string) bool {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".webp", ".avif", ".gif", ".bmp", ".tga", ".tif", ".tiff":
+		return true
+	}
+	return false
+}
