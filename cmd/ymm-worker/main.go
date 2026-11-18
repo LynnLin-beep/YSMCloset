@@ -16,12 +16,15 @@ import (
 	"os"
 
 	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysm-model-manager/ymm/internal/platform"
 )
 
 // maxRequestBytes 是单条请求上限（主进程只会发很小的控制消息）。
 const maxRequestBytes = 4 << 20
 
 func main() {
+	// 隔离自检子进程分支：必须以最先执行的方式处理（见 internal/platform）。
+	platform.MaybeRunIsolationProbe()
 	os.Exit(run(context.Background(), os.Stdin, os.Stdout, os.Stderr))
 }
 

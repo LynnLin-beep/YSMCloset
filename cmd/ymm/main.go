@@ -45,6 +45,8 @@ import (
 var version = "dev"
 
 func main() {
+	// 隔离自检子进程分支：必须最先执行（见 internal/platform/isolation_linux.go）。
+	platform.MaybeRunIsolationProbe()
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)

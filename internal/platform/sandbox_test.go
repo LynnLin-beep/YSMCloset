@@ -104,3 +104,38 @@ func TestDecodeAllowedIsFailClosedToday(t *testing.T) {
 		t.Fatalf("unexpected reason %q", reason)
 	}
 }
+
+// TestProbeRequiresIsolationVerification 覆盖「内核声称支持但实测被拒」的情形：
+// 这正是本机的真实情况（/proc/sys 说支持，CLONE_NEWUSER 被容器安全策略拒绝）。
+func TestProbeRequiresIsolationVerification(t *testing.T) {
+	orig := verifier
+	defer func() { verifier = orig }()
+	verifier = func() (bool, string) { return false, "user/net namespaces unusable: operation not permitted" }
+
+	s := Probe()
+	if s.UserNamespaces || s.NetworkIsolation {
+		t.Fatalf("probe must not claim isolation when verification fails: %s", s.String())
+	}
+	if s.CanSandbox() {
+		t.Fatal("CanSandbox must be false when verification fails")
+	}
+	if !strings.Contains(s.Reason, "operation not permitted") {
+		t.Fatalf("reason must carry the concrete failure, got %q", s.Reason)
+	}
+}
+
+// TestProbeVerificationSuccessStillCannotRunDecode 确保「可沙箱」不等于「已放行」：
+// M0/M1 里程碑的启动器尚未实现，DecodeAllowed 仍必须拒绝。
+func TestProbeVerificationSuccessStillCannotRunDecode(t *testing.T) {
+	orig := verifier
+	defer func() { verifier = orig }()
+	verifier = func() (bool, string) { return true, "" }
+
+	s := Probe()
+	if !s.CanSandbox() {
+		t.Fatalf("expected CanSandbox with verified isolation: %s", s.String())
+	}
+	if allowed, reason := DecodeAllowed(s); allowed {
+		t.Fatalf("decode must stay gated while launcher is unimplemented, reason=%q", reason)
+	}
+}
