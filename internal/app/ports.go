@@ -1,0 +1,207 @@
+// Package app 是应用用例层与组合根：事务边界、事件、适配器编排。
+//
+// 本文件是**冻结的持久层端口契约**。所有适配器（internal/persistence/sqlite 等）
+// 通过 Go 隐式接口实现这些方法集；httpapi / catalog / scanner / preview 只依赖这里。
+// 修改任何方法签名都必须同步该适配器与其测试，并在提交信息中注明 "contract:"。
+package app
+
+import (
+	"context"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/domain"
+)
+
+// Store 是持久化入口：提供事务与只读快照。
+type Store interface {
+	// WithTx 在单个事务中执行 fn。fn 返回错误则回滚。
+	WithTx(ctx context.Context, fn func(ctx context.Context, tx Tx) error) error
+	// Close 释放底层资源。
+	Close() error
+}
+
+// Tx 是一次事务（或只读快照）内可见的仓储集合。
+//
+// 约束：同一 Tx 内的读判定与写必须共用同一快照，避免先判定后跨事务泄漏
+// （设计稿 §10 权限验证项）。
+type Tx interface {
+	Identities() IdentityRepo
+	Sessions() SessionRepo
+	Models() ModelRepo
+	Revisions() RevisionRepo
+	Tags() TagRepo
+	Policies() PolicyRepo
+	Roots() RootRepo
+	Sources() SourceRepo
+	Jobs() JobRepo
+	Artifacts() ArtifactRepo
+	Audit() AuditRepo
+	Settings() SettingsRepo
+}
+
+// IdentityRepo 是用户、组与成员关系。
+type IdentityRepo interface {
+	UserByID(ctx context.Context, id domain.UserID) (*domain.User, error)
+	UserByUsername(ctx context.Context, username string) (*domain.User, error)
+	CreateUser(ctx context.Context, u domain.User) error
+	// UpdateUserRole 以 row_version 做乐观并发控制，返回新版本号。
+	UpdateUserRole(ctx context.Context, id domain.UserID, role domain.Role, expectedRowVersion int64, now time.Time) (int64, error)
+	// UpdateUserActive 启用/禁用账户，返回新版本号。
+	UpdateUserActive(ctx context.Context, id domain.UserID, active bool, expectedRowVersion int64, now time.Time) (int64, error)
+	UpdateUserPassword(ctx context.Context, id domain.UserID, passwordHash string, now time.Time) error
+	ListUsers(ctx context.Context, afterID domain.UserID, limit int) ([]domain.User, error)
+
+	GroupByID(ctx context.Context, id domain.GroupID) (*domain.Group, error)
+	GroupByName(ctx context.Context, name string) (*domain.Group, error)
+	CreateGroup(ctx context.Context, g domain.Group) error
+	ListGroups(ctx context.Context, limit int) ([]domain.Group, error)
+	GroupsOfUser(ctx context.Context, userID domain.UserID) ([]domain.GroupID, error)
+	MembersOfGroup(ctx context.Context, groupID domain.GroupID) ([]domain.UserID, error)
+	AddMember(ctx context.Context, groupID domain.GroupID, userID domain.UserID) error
+	RemoveMember(ctx context.Context, groupID domain.GroupID, userID domain.UserID) error
+}
+
+// SessionRepo 只持有令牌摘要。
+type SessionRepo interface {
+	Create(ctx context.Context, s domain.Session) error
+	ByTokenHash(ctx context.Context, tokenHash []byte) (*domain.Session, error)
+	Touch(ctx context.Context, tokenHash []byte, at time.Time) error
+	Delete(ctx context.Context, tokenHash []byte) error
+	DeleteExpired(ctx context.Context, now time.Time) (int64, error)
+	DeleteByUser(ctx context.Context, userID domain.UserID) (int64, error)
+}
+
+// ModelRepo 覆盖目录、检索与分面。可见性 SQL 的唯一实现点在此适配器内
+// （见 sqlite/visibility.go），上层不得自行拼装可见性条件。
+type ModelRepo interface {
+	Get(ctx context.Context, id domain.ModelID) (*domain.Model, error)
+	// Create 建立模型；若同一 source 已有模型则返回已有的 ID 且 created=false。
+	Create(ctx context.Context, m domain.Model) (created bool, err error)
+	// SearchVisible 返回当前可见集合内的一页结果，并计算分面。
+	SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error)
+	// SuggestVisible 返回可见集合内的标签联想。
+	SuggestVisible(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int) ([]domain.TagSuggestion, error)
+	// PatchMetadata 更新显示名与普通标签，返回新 row_version。
+	PatchMetadata(ctx context.Context, id domain.ModelID, expectedRowVersion int64, patch domain.MetadataPatch, now time.Time) (int64, error)
+	// UpdateSearchKey 重算检索键（NFKC + casefold + 空白归一）。
+	UpdateSearchKey(ctx context.Context, id domain.ModelID, searchKey string) error
+	// SetState 更新状态与已发布/候选版本指针。
+	SetState(ctx context.Context, id domain.ModelID, state domain.ModelState, published, candidate *domain.RevisionID, now time.Time) error
+	// ListPending 返回待审队列（需裁剪：调用方按自身可见性决定是否脱敏）。
+	ListPending(ctx context.Context, vis domain.VisibilityFilter, after *domain.CursorPosition, limit int) ([]domain.ReviewItem, error)
+	// CountVisibleWithTag 统计可见集合内引用某标签的模型数；用于策略变更前的影响面展示。
+	CountVisibleWithTag(ctx context.Context, vis domain.VisibilityFilter, tagID domain.TagID) (int, error)
+	TagsForModel(ctx context.Context, id domain.ModelID) ([]domain.Tag, error)
+	Detail(ctx context.Context, vis domain.VisibilityFilter, id domain.ModelID) (*domain.ModelDetail, error)
+}
+
+// RevisionRepo 是版本与发布指针。
+type RevisionRepo interface {
+	Get(ctx context.Context, id domain.RevisionID) (*domain.ModelRevision, error)
+	Create(ctx context.Context, r domain.ModelRevision) error
+	ListByModel(ctx context.Context, id domain.ModelID) ([]domain.ModelRevision, error)
+	// CandidateForSource 返回某来源的候选版本及其输入代次。
+	CandidateForSource(ctx context.Context, sourceID domain.SourceID) (*domain.ModelRevision, error)
+	// Publish 以代次 CAS 发布；代次不符返回 domain.ErrPreconditionFailed。
+	Publish(ctx context.Context, id domain.RevisionID, expectedGeneration int64, now time.Time) error
+	SetCapability(ctx context.Context, id domain.RevisionID, caps domain.CapabilitySet, diagnostics []domain.Diagnostic) error
+}
+
+// TagRepo 是标签定义、别名与关联。
+type TagRepo interface {
+	Get(ctx context.Context, id domain.TagID) (*domain.Tag, error)
+	ByCanonical(ctx context.Context, t domain.TagType, canonical string) (*domain.Tag, error)
+	Create(ctx context.Context, t domain.Tag) error
+	List(ctx context.Context, t *domain.TagType, afterID domain.TagID, limit int) ([]domain.Tag, error)
+	ListAll(ctx context.Context) ([]domain.Tag, error)
+	Rename(ctx context.Context, id domain.TagID, name, canonical string) error
+	AliasOf(ctx context.Context, t domain.TagType, alias string) (*domain.TagAlias, error)
+	AddAlias(ctx context.Context, a domain.TagAlias) error
+	Merge(ctx context.Context, from domain.TagID, into domain.TagID) error
+	Delete(ctx context.Context, id domain.TagID) error
+	// CountReferences 返回引用该标签的模型数（不受可见性限制，仅供管理员校验删除）。
+	CountReferences(ctx context.Context, id domain.TagID) (int, error)
+}
+
+// PolicyRepo 是受限标签策略。
+type PolicyRepo interface {
+	// All 返回全部受限标签策略，供可见集解析与单条判定使用。
+	All(ctx context.Context) ([]domain.TagPolicy, error)
+	ForTag(ctx context.Context, tagID domain.TagID) (*domain.TagPolicy, error)
+	// Set 用给定组集合整体替换策略；空集合表示任何人都不可读。
+	Set(ctx context.Context, tagID domain.TagID, groupIDs []domain.GroupID, now time.Time) error
+	Delete(ctx context.Context, tagID domain.TagID) error
+}
+
+// RootRepo 是可信根目录配置。
+type RootRepo interface {
+	Create(ctx context.Context, r domain.Root) error
+	Get(ctx context.Context, id domain.RootID) (*domain.Root, error)
+	List(ctx context.Context) ([]domain.Root, error)
+	SetEnabled(ctx context.Context, id domain.RootID, enabled bool) error
+}
+
+// SourceRepo 是来源登记与对账状态。
+type SourceRepo interface {
+	Get(ctx context.Context, id domain.SourceID) (*domain.Source, error)
+	ByPath(ctx context.Context, rootID domain.RootID, relPath string) (*domain.Source, error)
+	ListByRoot(ctx context.Context, rootID domain.RootID) ([]domain.Source, error)
+	// Upsert 按 (root_id, rel_path) 写入；返回持久化后的记录。
+	Upsert(ctx context.Context, s domain.Source) (*domain.Source, error)
+	// MarkMissingNotSeen 只在本轮完整对账成功后调用：把 scan_generation 落后的来源标为 missing。
+	MarkMissingNotSeen(ctx context.Context, rootID domain.RootID, scanGeneration int64, now time.Time) (int64, error)
+	SetStatus(ctx context.Context, id domain.SourceID, status domain.SourceStatus, now time.Time) error
+}
+
+// JobRepo 是持久队列。租约为 compare-and-set 语义。
+type JobRepo interface {
+	// Enqueue 以 dedupe_key 去重：若存在 queued/running 的同键作业则返回已有 ID。
+	Enqueue(ctx context.Context, j domain.Job) (id domain.JobID, created bool, err error)
+	Claim(ctx context.Context, owner string, now time.Time, lease time.Duration) (*domain.Job, error)
+	Renew(ctx context.Context, id domain.JobID, owner string, now time.Time, lease time.Duration) error
+	// Finish 只能由当前持有 leased 的 owner 完成；否则返回 domain.ErrPreconditionFailed。
+	Finish(ctx context.Context, id domain.JobID, owner string, state domain.JobState, lastError string, now time.Time) error
+	Get(ctx context.Context, id domain.JobID) (*domain.Job, error)
+	ListByState(ctx context.Context, state domain.JobState, limit int) ([]domain.Job, error)
+	// RequeueExpired 把租约过期且 running 的作业重新排队。
+	RequeueExpired(ctx context.Context, now time.Time) (int64, error)
+}
+
+// ArtifactRepo 登记已发布衍生物。
+type ArtifactRepo interface {
+	Create(ctx context.Context, artifacts []domain.PreviewArtifact) error
+	ListByRevision(ctx context.Context, id domain.RevisionID) ([]domain.PreviewArtifact, error)
+	Get(ctx context.Context, id domain.ArtifactID) (*domain.PreviewArtifact, error)
+}
+
+// AuditRepo 追加与查询审计。
+type AuditRepo interface {
+	Append(ctx context.Context, e domain.AuditEvent) error
+	List(ctx context.Context, f domain.AuditFilter) ([]domain.AuditEvent, error)
+}
+
+// SettingsRepo 维护策略代次与目录代次；同一事务内与变更一起提交。
+type SettingsRepo interface {
+	Epochs(ctx context.Context) (policyEpoch, catalogEpoch int64, err error)
+	BumpPolicy(ctx context.Context, now time.Time) error
+	BumpCatalog(ctx context.Context, now time.Time) error
+}
+
+// Clock 是可注入时钟；测试与游标逻辑不得直接读 time.Now。
+type Clock interface{ Now() time.Time }
+
+// IDGen 生成不透明 ID；实现必须使用 crypto/rand。
+type IDGen interface{ NewID(prefix string) string }
+
+// PasswordHasher 是 Argon2id 抽象（参数随硬件校准，见 docs/operations）。
+type PasswordHasher interface {
+	Hash(password string) (string, error)
+	Verify(hash, password string) (bool, error)
+}
+
+// SessionIssuer 签发与校验会话令牌；明文令牌只出现在 Cookie 中。
+type SessionIssuer interface {
+	// Issue 返回明文令牌与持久化用摘要。
+	Issue() (token string, digest []byte, err error)
+	Digest(token string) []byte
+}

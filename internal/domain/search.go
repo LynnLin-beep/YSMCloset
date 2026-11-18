@@ -1,0 +1,128 @@
+package domain
+
+import "time"
+
+// SearchSpec 是已解析的检索请求。原始关键词由 search 包解析为词法单元，
+// 持久层只消费解析结果，不解释原始字符串。
+type SearchSpec struct {
+	// PrefixTerms 是 FTS5 前缀匹配单元（已 NFKC + casefold）。
+	PrefixTerms []string `json:"prefixTerms"`
+	// CJKLiterals 是走字面子串分支的单元（中文、日文、短词）。
+	CJKLiterals []string `json:"cjkLiterals"`
+	// Filters 是分面筛选；同一类型多选为 OR，类型间为 AND。
+	Filters Filters `json:"filters"`
+	// Limit 是期望条数；持久层返回 Limit+1 条以便判断是否还有下一页。
+	Limit int
+	// AfterPublished 是游标位置；nil 表示从头开始。
+	After *CursorPosition
+	// Sort 固定为 updated_at DESC, model_id ASC。
+}
+
+// Filters 是分面筛选集合，每个类型是标签 ID 的 OR 集合。
+type Filters struct {
+	Author    []TagID `json:"author,omitempty"`
+	Work      []TagID `json:"work,omitempty"`
+	Character []TagID `json:"character,omitempty"`
+	Rating    []TagID `json:"rating,omitempty"`
+	Custom    []TagID `json:"custom,omitempty"`
+}
+
+// IsEmpty 报告是否没有任何分面筛选。
+func (f Filters) IsEmpty() bool {
+	return len(f.Author) == 0 && len(f.Work) == 0 && len(f.Character) == 0 &&
+		len(f.Rating) == 0 && len(f.Custom) == 0
+}
+
+// ForType 返回某个类型已选标签。
+func (f Filters) ForType(t TagType) []TagID {
+	switch t {
+	case TagAuthor:
+		return f.Author
+	case TagWork:
+		return f.Work
+	case TagCharacter:
+		return f.Character
+	case TagRating:
+		return f.Rating
+	case TagCustom:
+		return f.Custom
+	}
+	return nil
+}
+
+// CursorPosition 是稳定排序下的续页位置。
+type CursorPosition struct {
+	UpdatedAtMicro int64   `json:"updatedAtMicro"`
+	ModelID        ModelID `json:"modelId"`
+	// FilterHash 绑定筛选条件：条件变化后旧游标必须失效。
+	FilterHash string `json:"filterHash"`
+	// UserID 绑定用户：换用户或撤权后旧游标必须失效。
+	UserID string `json:"userId"`
+	// PolicyEpoch / CatalogEpoch 绑定目录与策略代次。
+	PolicyEpoch  int64 `json:"policyEpoch"`
+	CatalogEpoch int64 `json:"catalogEpoch"`
+}
+
+// FacetCount 是分面计数条目。
+type FacetCount struct {
+	TagID TagID  `json:"tagId"`
+	Type  TagType `json:"type"`
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// Facets 是五个分面的计数结果。
+type Facets struct {
+	Author    []FacetCount `json:"author"`
+	Work      []FacetCount `json:"work"`
+	Character []FacetCount `json:"character"`
+	Rating    []FacetCount `json:"rating"`
+	Custom    []FacetCount `json:"custom"`
+}
+
+// ForType 返回某个分面的计数。
+func (f Facets) ForType(t TagType) []FacetCount {
+	switch t {
+	case TagAuthor:
+		return f.Author
+	case TagWork:
+		return f.Work
+	case TagCharacter:
+		return f.Character
+	case TagRating:
+		return f.Rating
+	case TagCustom:
+		return f.Custom
+	}
+	return nil
+}
+
+// SearchResult 是检索结果页。
+type SearchResult struct {
+	Items         []ModelSummary `json:"items"`
+	Facets        Facets         `json:"facets"`
+	NextCursor    string         `json:"nextCursor,omitempty"`
+	TotalEstimate int            `json:"totalEstimate"`
+	PolicyEpoch   int64          `json:"policyEpoch"`
+}
+
+// TagSuggestion 是自动补全条目，只能来自当前用户可见集合。
+type TagSuggestion struct {
+	TagID TagID   `json:"tagId"`
+	Type  TagType `json:"type"`
+	Name  string  `json:"name"`
+	Count int     `json:"count"`
+}
+
+// ReviewItem 是待审队列条目。无相应组权限时只暴露不透明任务 ID 与状态。
+type ReviewItem struct {
+	RevisionID   RevisionID   `json:"revisionId"`
+	ModelID      ModelID      `json:"modelId"`
+	DisplayName  string       `json:"displayName,omitempty"`
+	State        ModelState   `json:"state"`
+	FormatFamily string       `json:"formatFamily,omitempty"`
+	Capability   CapabilitySet `json:"capability"`
+	Diagnostics  []Diagnostic `json:"diagnostics,omitempty"`
+	Redacted     bool         `json:"redacted"`
+	SubmittedAt  time.Time    `json:"submittedAt"`
+}

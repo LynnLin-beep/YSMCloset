@@ -1,0 +1,870 @@
+openapi: 3.1.0
+info:
+  title: YMM API
+  version: 1.0.0
+  description: |
+    YSM Model Manager 的 HTTP 契约（冻结稿）。
+
+    通用约定：
+    - 认证走 `ymm_session` Cookie（HttpOnly / SameSite=Lax / 生产 HTTPS 加 Secure）。
+    - 写请求必须带 `X-CSRF-Token` 且 `Origin` 校验通过。
+    - 不可见资源与不存在资源统一返回 `404`，角色不足返回 `403`。
+    - 所有响应带 `Cache-Control: private, no-store`。
+    - 错误体统一为 `Error`；不回显输入文件的原始本机路径。
+servers:
+  - url: /api/v1
+security:
+  - sessionCookie: []
+tags:
+  - name: auth
+  - name: library
+  - name: review
+  - name: admin
+paths:
+  /sessions:
+    post:
+      tags: [auth]
+      summary: 登录（按用户名 + 密码，登录限速；限速触发 429）
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              additionalProperties: false
+              properties:
+                username: { type: string, minLength: 1, maxLength: 128 }
+                password: { type: string, minLength: 1, maxLength: 512 }
+      responses:
+        '200':
+          description: 登录成功，Set-Cookie 下发会话令牌
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /sessions/current:
+    delete:
+      tags: [auth]
+      summary: 注销当前会话
+      responses:
+        '204': { description: 已注销 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me:
+    get:
+      tags: [auth]
+      summary: 当前主体、角色、组与策略代次
+      responses:
+        '200':
+          description: 主体信息
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /models:
+    get:
+      tags: [library]
+      summary: 检索当前可见集合（关键词 + 分面 + 游标）
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 200 } }
+        - { name: author, in: query, style: form, explode: true, schema: { type: array, items: { type: string } } }
+        - { name: work, in: query, style: form, explode: true, schema: { type: array, items: { type: string } } }
+        - { name: character, in: query, style: form, explode: true, schema: { type: array, items: { type: string } } }
+        - { name: rating, in: query, style: form, explode: true, schema: { type: array, items: { type: string } } }
+        - { name: tag, in: query, style: form, explode: true, schema: { type: array, items: { type: string } } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 24 } }
+      responses:
+        '200':
+          description: 结果页与分面计数
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: 游标失效（筛选、用户或代次已变化）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /tags/suggest:
+    get:
+      tags: [library]
+      summary: 标签联想（只来自当前可见集合）
+      parameters:
+        - { name: prefix, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 64 } }
+        - { name: types, in: query, style: form, explode: true, schema: { type: array, items: { $ref: '#/components/schemas/TagType' } } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 10 } }
+      responses:
+        '200':
+          description: 联想条目
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/TagSuggestion' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /models/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [library]
+      summary: 模型详情（不可见按 404 处理）
+      responses:
+        '200':
+          description: 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelDetail' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [library]
+      summary: 编辑普通字段（显示名与普通标签；受控标签不可经此修改）
+      parameters:
+        - { name: If-Match, in: header, required: true, schema: { type: string }, description: '强 ETag，形如 "m-<modelId>-<rowVersion>"' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PatchRequest' }
+      responses:
+        '200':
+          description: 更新后的详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModelDetail' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /models/bulk-tag:
+    post:
+      tags: [library]
+      summary: 批量打标（原子批次，默认上限 100）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BulkTagRequest' }
+      responses:
+        '200':
+          description: 各对象的新版本号
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BulkTagResult' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /models/{id}/revisions/{rev}/preview:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: rev, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [library]
+      summary: 已审 IR（仅对当前发布版本与当前可见用户开放）
+      responses:
+        '200':
+          description: ModelIR v1（application/vnd.ymm.preview-ir+json）
+          content:
+            application/vnd.ymm.preview-ir+json:
+              schema: { type: object }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /models/{id}/revisions/{rev}/resources/{rid}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: rev, in: path, required: true, schema: { type: string } }
+      - { name: rid, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [library]
+      summary: 版本限定资源（类型白名单 + 固定 Content-Type + nosniff）
+      responses:
+        '200':
+          description: 二进制资源（image/png 或 image/jpeg）
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/reviews:
+    get:
+      tags: [review]
+      summary: 待审队列（无相应组时仅暴露不透明任务 ID 与状态）
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: 待审条目
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ReviewItem' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/reviews/{rev}:
+    parameters:
+      - { name: rev, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [review]
+      summary: 审核结论（批准时必须给出年龄分级；受控标签只能经此修改）
+      parameters:
+        - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReviewDecision' }
+      responses:
+        '200':
+          description: 审核后的条目
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReviewItem' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/reviews/{rev}/preview:
+    parameters:
+      - { name: rev, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [review]
+      summary: 待审预览（额外检查受限标签与分级；无权限 404）
+      responses:
+        '200':
+          description: ModelIR v1
+          content:
+            application/vnd.ymm.preview-ir+json:
+              schema: { type: object }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/roots:
+    get:
+      tags: [admin]
+      summary: 根目录列表
+      responses:
+        '200':
+          description: 根目录
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Root' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin]
+      summary: 新增可信根目录（不提供任意路径浏览器）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              additionalProperties: false
+              properties:
+                path: { type: string, minLength: 1 }
+                label: { type: string, maxLength: 200 }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Root' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/roots/{id}/scans:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [admin]
+      summary: 请求一次根目录扫描（异步）
+      responses:
+        '202':
+          description: 已入队
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobId]
+                properties:
+                  jobId: { type: string }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/jobs/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [admin]
+      summary: 作业状态
+      responses:
+        '200':
+          description: 作业状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobView' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/jobs/{id}/events:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [admin]
+      summary: 作业状态 SSE；会话或权限变化时关闭订阅
+      responses:
+        '200':
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/users:
+    get:
+      tags: [admin]
+      summary: 账户列表
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200':
+          description: 账户
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin]
+      summary: 创建账户
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateUserRequest' }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/users/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    patch:
+      tags: [admin]
+      summary: 更新账户（角色、启用状态、密码、组）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateUserRequest' }
+      responses:
+        '200':
+          description: 更新后的账户
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/groups:
+    get:
+      tags: [admin]
+      summary: 组列表
+      responses:
+        '200':
+          description: 组
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Group' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin]
+      summary: 创建组
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Group' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/groups/{id}/members:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [admin]
+      summary: 整体替换组成员
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userIds]
+              additionalProperties: false
+              properties:
+                userIds: { type: array, items: { type: string } }
+      responses:
+        '204': { description: 已更新 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/tags:
+    get:
+      tags: [admin]
+      summary: 标签定义列表
+      parameters:
+        - { name: type, in: query, schema: { $ref: '#/components/schemas/TagType' } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        '200':
+          description: 标签
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Tag' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin]
+      summary: 创建标签
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, name]
+              additionalProperties: false
+              properties:
+                type: { $ref: '#/components/schemas/TagType' }
+                name: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Tag' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/tag-policies:
+    get:
+      tags: [admin]
+      summary: 受限标签策略
+      responses:
+        '200':
+          description: 策略
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/TagPolicy' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/tag-policies/{tagId}:
+    parameters:
+      - { name: tagId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [admin]
+      summary: 策略变更影响面（只统计调用方可见部分）
+      responses:
+        '200':
+          description: 影响面
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyImpact' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [admin]
+      summary: 设置受限标签的允许组（空集合 = 任何人都不可读）
+      parameters:
+        - { name: If-Match, in: header, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [groupIds]
+              additionalProperties: false
+              properties:
+                groupIds: { type: array, items: { type: string } }
+      responses:
+        '204': { description: 已更新 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+  /admin/audit:
+    get:
+      tags: [admin]
+      summary: 审计（内容裁剪）
+      parameters:
+        - { name: action, in: query, schema: { type: string } }
+        - { name: objectType, in: query, schema: { type: string } }
+        - { name: objectId, in: query, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: 审计事件
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AuditEvent' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: ymm_session
+  responses:
+    Unauthorized:
+      description: 未认证或会话失效
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: 角色权限不足
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: 不存在或当前用户不可见
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionFailed:
+      description: If-Match / row_version 冲突
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationFailed:
+      description: 参数或请求体验证失败
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RateLimited:
+      description: 超出速率
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [code, message, requestId]
+      additionalProperties: false
+      properties:
+        code: { type: string, examples: [CURSOR_STALE] }
+        message: { type: string }
+        requestId: { type: string }
+        details:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              reason: { type: string }
+    TagType:
+      type: string
+      enum: [author, work, character, rating, custom]
+    ModelState:
+      type: string
+      enum: [pending_review, published, rejected, unavailable]
+    CapabilityStatus:
+      type: string
+      enum: [ok, partial, unavailable]
+    CapabilitySet:
+      type: object
+      required: [indexed, static, wheel]
+      additionalProperties: false
+      properties:
+        indexed: { $ref: '#/components/schemas/CapabilityStatus' }
+        static: { $ref: '#/components/schemas/CapabilityStatus' }
+        wheel: { $ref: '#/components/schemas/CapabilityStatus' }
+    Tag:
+      type: object
+      required: [id, type, name, canonical]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/TagType' }
+        name: { type: string }
+        canonical: { type: string }
+    TagSuggestion:
+      type: object
+      required: [tagId, type, name, count]
+      additionalProperties: false
+      properties:
+        tagId: { type: string }
+        type: { $ref: '#/components/schemas/TagType' }
+        name: { type: string }
+        count: { type: integer }
+    ModelSummary:
+      type: object
+      required: [id, displayName, state, rowVersion, updatedAt, tags, capability]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        displayName: { type: string }
+        state: { $ref: '#/components/schemas/ModelState' }
+        rowVersion: { type: integer }
+        updatedAt: { type: string, format: date-time }
+        tags:
+          type: array
+          items: { $ref: '#/components/schemas/Tag' }
+        capability: { $ref: '#/components/schemas/CapabilitySet' }
+        previewUnavailableReason: { type: string }
+    RevisionSummary:
+      type: object
+      required: [id, modelId, generation, capability, createdAt]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        modelId: { type: string }
+        generation: { type: integer }
+        formatFamily: { type: string }
+        formatVersion: { type: string }
+        versionBucket: { type: string }
+        capability: { $ref: '#/components/schemas/CapabilitySet' }
+        diagnostics:
+          type: array
+          items: { $ref: '#/components/schemas/Diagnostic' }
+        createdAt: { type: string, format: date-time }
+    Diagnostic:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: { type: string }
+        scopeId: { type: string }
+        message: { type: string }
+    ModelDetail:
+      allOf:
+        - $ref: '#/components/schemas/ModelSummary'
+        - type: object
+          required: [sourceId, sourceStatus]
+          properties:
+            sourceId: { type: string }
+            sourceStatus: { type: string, enum: [active, missing, pending] }
+            publishedRevision: { $ref: '#/components/schemas/RevisionSummary' }
+            candidateRevision: { $ref: '#/components/schemas/RevisionSummary' }
+            formatFamily: { type: string }
+            formatVersion: { type: string }
+            diagnostics:
+              type: array
+              items: { $ref: '#/components/schemas/Diagnostic' }
+    FacetCount:
+      type: object
+      required: [tagId, type, name, count]
+      additionalProperties: false
+      properties:
+        tagId: { type: string }
+        type: { $ref: '#/components/schemas/TagType' }
+        name: { type: string }
+        count: { type: integer }
+    Facets:
+      type: object
+      required: [author, work, character, rating, custom]
+      additionalProperties: false
+      properties:
+        author: { type: array, items: { $ref: '#/components/schemas/FacetCount' } }
+        work: { type: array, items: { $ref: '#/components/schemas/FacetCount' } }
+        character: { type: array, items: { $ref: '#/components/schemas/FacetCount' } }
+        rating: { type: array, items: { $ref: '#/components/schemas/FacetCount' } }
+        custom: { type: array, items: { $ref: '#/components/schemas/FacetCount' } }
+    SearchPage:
+      type: object
+      required: [items, facets, policyEpoch]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ModelSummary' }
+        facets: { $ref: '#/components/schemas/Facets' }
+        nextCursor: { type: string }
+        totalEstimate: { type: integer }
+        policyEpoch: { type: integer }
+    PatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        displayName: { type: string, minLength: 1, maxLength: 200 }
+        addTags: { type: array, items: { type: string } }
+        removeTags: { type: array, items: { type: string } }
+    BulkTagRequest:
+      type: object
+      required: [items]
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [modelId, expectedRowVersion]
+            additionalProperties: false
+            properties:
+              modelId: { type: string }
+              expectedRowVersion: { type: integer }
+        addTags: { type: array, items: { type: string } }
+        removeTags: { type: array, items: { type: string } }
+    BulkTagResult:
+      type: object
+      required: [updated]
+      additionalProperties: false
+      properties:
+        updated:
+          type: array
+          items:
+            type: object
+            required: [modelId, rowVersion]
+            additionalProperties: false
+            properties:
+              modelId: { type: string }
+              rowVersion: { type: integer }
+    ReviewItem:
+      type: object
+      required: [revisionId, modelId, state, capability, redacted, submittedAt]
+      additionalProperties: false
+      properties:
+        revisionId: { type: string }
+        modelId: { type: string }
+        displayName: { type: string }
+        state: { $ref: '#/components/schemas/ModelState' }
+        formatFamily: { type: string }
+        capability: { $ref: '#/components/schemas/CapabilitySet' }
+        diagnostics:
+          type: array
+          items: { $ref: '#/components/schemas/Diagnostic' }
+        redacted: { type: boolean }
+        submittedAt: { type: string, format: date-time }
+    ReviewDecision:
+      type: object
+      required: [approve]
+      additionalProperties: false
+      properties:
+        approve: { type: boolean }
+        reason: { type: string, maxLength: 1000 }
+        ratingTagId: { type: string }
+    Root:
+      type: object
+      required: [id, path, label, enabled, createdAt]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        path: { type: string }
+        label: { type: string }
+        enabled: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    JobView:
+      type: object
+      required: [id, kind, state, attempts, createdAt, updatedAt]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [scan_root, ingest_source] }
+        state: { type: string, enum: [queued, running, succeeded, failed, canceled] }
+        attempts: { type: integer }
+        lastError: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
+    User:
+      type: object
+      required: [id, username, role, active, rowVersion]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        username: { type: string }
+        role: { type: string, enum: [viewer, editor, admin] }
+        active: { type: boolean }
+        rowVersion: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    CreateUserRequest:
+      type: object
+      required: [username, password, role]
+      additionalProperties: false
+      properties:
+        username: { type: string, minLength: 3, maxLength: 128 }
+        password: { type: string, minLength: 12, maxLength: 512 }
+        role: { type: string, enum: [viewer, editor, admin] }
+        groups: { type: array, items: { type: string } }
+    UpdateUserRequest:
+      type: object
+      required: [expectedRowVersion]
+      additionalProperties: false
+      properties:
+        expectedRowVersion: { type: integer }
+        role: { type: string, enum: [viewer, editor, admin] }
+        active: { type: boolean }
+        password: { type: string, minLength: 12, maxLength: 512 }
+        groups: { type: array, items: { type: string } }
+    Group:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        name: { type: string }
+        createdAt: { type: string, format: date-time }
+    TagPolicy:
+      type: object
+      required: [tagId, groupIds]
+      additionalProperties: false
+      properties:
+        tagId: { type: string }
+        groupIds: { type: array, items: { type: string } }
+        updatedAt: { type: string, format: date-time }
+    PolicyImpact:
+      type: object
+      required: [tagId, affectedCount, visibleToCaller]
+      additionalProperties: false
+      properties:
+        tagId: { type: string }
+        affectedCount: { type: integer }
+        visibleToCaller: { type: integer }
+    AuditEvent:
+      type: object
+      required: [id, action, objectType, objectId, at]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        actorUserId: { type: string }
+        action: { type: string }
+        objectType: { type: string }
+        objectId: { type: string }
+        detail: { type: string }
+        at: { type: string, format: date-time }
+    Account:
+      type: object
+      required: [user, groups, policyEpoch]
+      additionalProperties: false
+      properties:
+        user:
+          type: object
+          required: [id, username, role, active]
+          additionalProperties: false
+          properties:
+            id: { type: string }
+            username: { type: string }
+            role: { type: string, enum: [viewer, editor, admin] }
+            active: { type: boolean }
+        groups:
+          type: array
+          items: { $ref: '#/components/schemas/Group' }
+        policyEpoch: { type: integer }
