@@ -1,0 +1,17 @@
+# local toolchain (installed by scripts/bootstrap-toolchain.sh, not vendored)
+/.toolchain/
+# build outputs
+/bin/
+/dist/
+*.test
+*.out
+# local runtime data
+/.data/
+*.db
+*.db-wal
+*.db-shm
+# node
+node_modules/
+web/dist/
+# editor / OS noise
+.DS_Store
