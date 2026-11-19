@@ -41,3 +41,21 @@
 
 合成样本与仓库代码同许可（MIT）。不要在此目录放入任何来自 YSM 社区模型包、
 官方默认模型或第三方作品的资产——那些资产有各自的许可（含 CC BY-NC-SA 等限制）。
+
+## M3 增量样本
+
+| 路径 | 内容 | 覆盖点 |
+|---|---|---|
+| `modern-roulette/mr/` | `manifest.json`（含 `extra_animation`、`extra_animation_classify`、`extra_animation_buttons`）+ `geometry.modern.json` + `animation.json` + 1×1 PNG | 现代清单、配置按钮（bool / 有界 number / 非法 number）、嵌套子菜单、子菜单内 `#return` |
+
+`modern-roulette/mr` 的期望结构（经真实服务链路验证）：
+
+- 根菜单 `menu:root` 6 槽：`submenu`（动作）、`submenu`（更多）、`setting`（阴影，bool）、
+  `setting`（缩放，number 0.5–2）、`unsupported`（倾斜：缺 min/max → `INVALID_SETTING_BOUNDS`）、`play`（打招呼）
+- 根菜单里的 `#return` 条目被丢弃并记诊断 `RETURN_AT_ROOT`（根菜单没有可返回的上级）
+- `menu:classify.0`（动作）：`play` ×2；`menu:classify.1`（更多）：`submenu`（指回动作页）、`play`、`back`
+- 能力：`indexed=ok`、`static=ok`、`wheel=partial`（因存在被禁用的非法配置槽）
+- 深度：根为 0，最多 3 层；超限/成环的槽位降级为 `unsupported`，不递归、不 panic
+
+`.ysm` 合成字节流不在仓库里：由测试代码现场构造（见 `internal/formats/ysm_test.go`
+与 `tests/acceptance/m3_ysm_test.go`），覆盖 v1/v2/v3、受保护、未知版本、仅魔数截断。

@@ -35,6 +35,9 @@ type fakeService struct {
 	decideFn         func(ctx context.Context, p domain.Principal, rev domain.RevisionID, expected int64, dec app.ReviewDecision) (*domain.ReviewItem, error)
 	createRootFn     func(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
 	setRootTrustedFn func(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
+	bindingsFn       func(ctx context.Context, p domain.Principal) ([]domain.PreviewBinding, error)
+	createBindingFn  func(ctx context.Context, p domain.Principal, packageSourceID, plainSourceID domain.SourceID, packageVersion string) (*domain.PreviewBinding, error)
+	revokeBindingFn  func(ctx context.Context, p domain.Principal, id string) error
 	rootsFn          func(ctx context.Context, p domain.Principal) ([]domain.Root, error)
 	requestScanFn    func(ctx context.Context, p domain.Principal, rootID domain.RootID) (*app.ScanAccepted, error)
 	jobFn            func(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error)
@@ -442,4 +445,31 @@ func (f *fakeService) SetRootTrusted(ctx context.Context, p domain.Principal, ro
 		return errNotImplemented
 	}
 	return f.setRootTrustedFn(ctx, p, rootID, trusted)
+}
+
+// Bindings 记录调用；默认未实现。
+func (f *fakeService) Bindings(ctx context.Context, p domain.Principal) ([]domain.PreviewBinding, error) {
+	f.note("Bindings")
+	if f.bindingsFn == nil {
+		return nil, errNotImplemented
+	}
+	return f.bindingsFn(ctx, p)
+}
+
+// CreateBinding 记录调用；默认未实现。
+func (f *fakeService) CreateBinding(ctx context.Context, p domain.Principal, packageSourceID, plainSourceID domain.SourceID, packageVersion string) (*domain.PreviewBinding, error) {
+	f.note("CreateBinding")
+	if f.createBindingFn == nil {
+		return nil, errNotImplemented
+	}
+	return f.createBindingFn(ctx, p, packageSourceID, plainSourceID, packageVersion)
+}
+
+// RevokeBinding 记录调用；默认未实现。
+func (f *fakeService) RevokeBinding(ctx context.Context, p domain.Principal, id string) error {
+	f.note("RevokeBinding")
+	if f.revokeBindingFn == nil {
+		return errNotImplemented
+	}
+	return f.revokeBindingFn(ctx, p, id)
 }

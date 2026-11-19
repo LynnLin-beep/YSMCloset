@@ -53,6 +53,8 @@ type Runtime struct {
 	Formats *formats.Registry
 	// CacheRoot 是私有预览缓存根目录（artifacts 与暂存区都在其下）。
 	CacheRoot string
+	// Bindings 是预览绑定仓储（原包 ↔ 明文预览源）。
+	Bindings app.BindingRepo
 
 	clock app.Clock
 	log   *slog.Logger
@@ -160,6 +162,7 @@ func Build(opts Options) (*Runtime, error) {
 		Scanner:    scannerAdapter{inner: sc},
 		Queue:      queueAdapter{inner: queue},
 		Hasher:     hasher,
+		Bindings:   db.Bindings(),
 		Logger:     log,
 	})
 	if err != nil {
@@ -175,6 +178,7 @@ func Build(opts Options) (*Runtime, error) {
 		Preview:   publisher,
 		Formats:   registry,
 		CacheRoot: cacheRoot,
+		Bindings:  db.Bindings(),
 		clock:     clock,
 		log:       log,
 	}, nil
@@ -189,6 +193,7 @@ func (r *Runtime) Handler() *ingest.Ingester {
 		Registry:  r.Formats,
 		Scanner:   r.Scanner,
 		Publisher: r.Preview,
+		Bindings:  r.Bindings,
 	}
 }
 

@@ -214,3 +214,17 @@ type SessionIssuer interface {
 	Issue() (token string, digest []byte, err error)
 	Digest(token string) []byte
 }
+
+// BindingRepo 是「原包 ↔ 明文预览源」绑定（设计稿 §5.2）。
+type BindingRepo interface {
+	// Create 建立绑定；同一原包已有有效绑定时返回 domain.ErrPreconditionFailed。
+	Create(ctx context.Context, b domain.PreviewBinding) error
+	Get(ctx context.Context, id string) (*domain.PreviewBinding, error)
+	ByPackage(ctx context.Context, packageSourceID domain.SourceID) (*domain.PreviewBinding, error)
+	List(ctx context.Context, limit int) ([]domain.PreviewBinding, error)
+	// Invalidate 失效一个绑定并记录原因；重复失效幂等。
+	Invalidate(ctx context.Context, id, reason string, now time.Time) error
+	// InvalidateByPackageDigestMismatch 在来源内容变化后调用：凡 package_digest 与当前摘要
+	// 不一致的有效绑定都被失效。返回失效数量。
+	InvalidateByPackageDigestMismatch(ctx context.Context, packageSourceID domain.SourceID, currentDigest string, now time.Time) (int64, error)
+}

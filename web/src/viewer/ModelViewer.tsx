@@ -229,6 +229,7 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
           <RoulettePanel
             roulette={roulette}
             clipIds={clipIds}
+            modelKey={modelId}
             onPlay={(clipId) => viewerRef.current?.playClip(clipId)}
           />
 

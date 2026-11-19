@@ -1,0 +1,20 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "animation.ymm_synthetic_modern.idle": {
+      "animation_length": 2.0,
+      "loop": true,
+      "bones": { "arm": { "rotation": { "0.0": [0, 0, 0], "2.0": [0, 10, 0] } } }
+    },
+    "animation.ymm_synthetic_modern.wave": {
+      "animation_length": 1.0,
+      "loop": false,
+      "bones": { "arm": { "rotation": { "0.0": [0, 0, 0], "0.5": [0, 60, 0], "1.0": [0, 0, 0] } } }
+    },
+    "animation.ymm_synthetic_modern.sit": {
+      "animation_length": 0.5,
+      "loop": "hold_on_last_frame",
+      "bones": { "arm": { "rotation": { "0.0": [0, -20, 0], "0.5": [0, -30, 0] } } }
+    }
+  }
+}

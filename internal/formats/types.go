@@ -283,3 +283,27 @@ type RawModel struct {
 	Diagnostics   []domain.Diagnostic  `json:"diagnostics,omitempty"`
 	Capabilities  domain.CapabilitySet `json:"capabilities"`
 }
+
+// ExtraAnimationButton 是清单里的**配置按钮**（M3 轮盘扩展）。
+//
+// 语义（设计稿 §6）：点击只改预览的局部状态，不播放动画、不触达游戏逻辑；
+// 因此 IR 里落成 WheelAction{kind:"setting"}，浏览器侧只做本地开关。
+//
+// 支持的子集（M3 承诺范围，超出部分标 unsupported 并给原因码）：
+//   - value_type = "bool"：布尔开关（min/max 忽略）
+//   - value_type = "number"：有界数值，必须给 min/max 且 min <= max
+//
+// 冻结契约：字段名与清单 JSON 键对齐，改动需同步文档与 IR 测试。
+type ExtraAnimationButton struct {
+	Name      string   `json:"name"`
+	Key       string   `json:"key"`
+	ValueType string   `json:"value_type"`
+	Min       *float64 `json:"min,omitempty"`
+	Max       *float64 `json:"max,omitempty"`
+}
+
+// 轮盘里的保留标签：点击后返回上一级菜单。
+const RouletteReturnLabel = "#return"
+
+// 轮盘子菜单的最大嵌套深度（超出即降级为 unsupported，避免深层递归解析）。
+const MaxRouletteDepth = 3

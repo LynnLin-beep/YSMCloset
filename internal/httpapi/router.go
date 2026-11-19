@@ -72,6 +72,9 @@ var routeSpecs = []routeSpec{
 	{method: http.MethodPut, path: "/admin/tag-policies/{tagId}", bind: func(s *server) http.HandlerFunc { return s.setPolicy }},
 
 	{method: http.MethodGet, path: "/admin/audit", bind: func(s *server) http.HandlerFunc { return s.audit }},
+	{method: http.MethodGet, path: "/admin/bindings", bind: func(s *server) http.HandlerFunc { return s.bindings }},
+	{method: http.MethodPost, path: "/admin/bindings", bind: func(s *server) http.HandlerFunc { return s.createBinding }},
+	{method: http.MethodDelete, path: "/admin/bindings/{id}", bind: func(s *server) http.HandlerFunc { return s.revokeBinding }},
 }
 
 // Routes 返回与 OpenAPI 对齐的路由清单（供契约漂移测试与 CI 使用）。

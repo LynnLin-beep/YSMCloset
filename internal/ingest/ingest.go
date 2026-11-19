@@ -11,12 +11,13 @@
 package ingest
 
 import (
-	"time"
-
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -34,6 +35,7 @@ type Ingester struct {
 	Registry  *formats.Registry
 	Scanner   *scanner.Scanner
 	Publisher *preview.Publisher
+	Bindings  app.BindingRepo
 }
 
 // Handle 处理一个作业（scan_root 或 ingest_source）。
@@ -78,6 +80,13 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 	}
 
 	abs := filepath.Join(rootPath, filepath.FromSlash(src.RelPath))
+
+	// 原包内容变化后，锁在旧摘要上的预览绑定必须立即失效（设计稿 §5.2）。
+	if i.Bindings != nil && !i.Clock.Now().IsZero() {
+		if _, err := i.Bindings.InvalidateByPackageDigestMismatch(ctx, src.ID, src.ContentDigest, domain.Time(i.Clock.Now())); err != nil {
+			return fmt.Errorf("ingest: invalidate stale bindings: %w", err)
+		}
+	}
 	decode := i.decodeSource(ctx, src, abs, trusted)
 
 	now := domain.Time(i.Clock.Now())
@@ -200,6 +209,21 @@ func (i *Ingester) decodeSource(ctx context.Context, src *domain.Source, abs str
 	}
 	snap := formats.SourceSnapshot{Path: abs, Kind: src.FileKind, Digest: src.ContentDigest}
 
+	// `.ysm` 容器：先看头部。受保护容器**只登记索引**——不解密、不猜内容，
+	// 也不因为受保护就判损坏（设计稿 §5.2 末段、§5.1「未知新版本不当损坏」）。
+	if src.FileKind == domain.FileYSM {
+		if head, err := readHead(abs, formats.YSMHeaderLen); err == nil {
+			if header, ok := formats.ProbeYSMHeader(head); ok {
+				out.match = header.Match
+				out.diags = append(out.diags, header.Diagnostics...)
+				if header.Protected {
+					out.caps = header.Capabilities // 恒为仅索引
+					return out
+				}
+			}
+		}
+	}
+
 	// 未可信时先看沙箱能力；不可沙箱则只探测，保持 fail-closed。
 	if !trusted {
 		if allowed, reason := i.Registry.DecodeAllowed(); !allowed {
@@ -255,4 +279,19 @@ func displayNameFor(src *domain.Source) string {
 		return string(src.ID)
 	}
 	return base
+}
+
+// readHead 读取文件开头最多 n 字节；不足 n 字节时返回实际长度（不补零）。
+func readHead(path string, n int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	read, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf[:read], nil
 }

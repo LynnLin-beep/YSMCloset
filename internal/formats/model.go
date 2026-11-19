@@ -137,11 +137,12 @@ type manifestTexture struct {
 }
 
 type manifestDoc struct {
-	FormatVersion       string            `json:"format_version"`
-	ModelVersion        string            `json:"model_version"`
-	Textures            []manifestTexture `json:"textures"`
-	ExtraAnimation      []extraAnimation  `json:"extra_animation"`
-	ExtraAnimationClass []rouletteGroup   `json:"extra_animation_classify"`
+	FormatVersion         string                 `json:"format_version"`
+	ModelVersion          string                 `json:"model_version"`
+	Textures              []manifestTexture      `json:"textures"`
+	ExtraAnimation        []extraAnimation       `json:"extra_animation"`
+	ExtraAnimationClass   []rouletteGroup        `json:"extra_animation_classify"`
+	ExtraAnimationButtons []ExtraAnimationButton `json:"extra_animation_buttons"`
 }
 
 // loadTextures 收集 PNG/JPEG 纹素，校验尺寸上限与总像素上限。
@@ -758,156 +759,6 @@ func vec2Of(vals []float64) Vec2 {
 		}
 	}
 	return Vec2{vals[0], vals[1]}
-}
-
-// ---------------------------------------------------------------------------
-// 轮盘
-// ---------------------------------------------------------------------------
-
-type extraAnimation struct {
-	Name      string `json:"name"`
-	Animation string `json:"animation"`
-	Icon      string `json:"icon"`
-}
-
-type rouletteGroup struct {
-	Name       string   `json:"name"`
-	Animations []string `json:"animations"`
-}
-
-type rouletteDoc struct {
-	ExtraAnimations []extraAnimation `json:"extra_animations"`
-	Groups          []rouletteGroup  `json:"extra_animation_classify"`
-}
-
-type rouletteSource struct {
-	items  []extraAnimation
-	groups []rouletteGroup
-}
-
-// loadRoulette 生成轮盘菜单；返回是否存在无法解析的槽位（用于 wheel=partial）。
-func loadRoulette(manifest manifestDoc, entries []Entry, ctx context.Context, c Container, lim Limits, m *RawModel) bool {
-	src := rouletteSource{
-		items:  manifest.ExtraAnimation,
-		groups: manifest.ExtraAnimationClass,
-	}
-	if rel, ok := firstEntry(entries, isRouletteFile); ok {
-		if raw, err := c.Read(ctx, rel, lim.MaxEntryBytes); err == nil {
-			var doc rouletteDoc
-			if jsonErr := json.Unmarshal(raw, &doc); jsonErr == nil {
-				src.items = append(src.items, doc.ExtraAnimations...)
-				src.groups = append(src.groups, doc.Groups...)
-			} else {
-				m.Diagnostics = append(m.Diagnostics, domain.Diagnostic{
-					Code:    CodeBrokenAnimation,
-					ScopeID: "file:" + path.Base(rel),
-					Message: "roulette definition is not valid json",
-				})
-			}
-		}
-	}
-	if len(src.items) == 0 && len(src.groups) == 0 {
-		return false
-	}
-
-	clipSet := make(map[string]bool, len(m.Animations))
-	for _, a := range m.Animations {
-		clipSet[a.ID] = true
-	}
-	byName := make(map[string]extraAnimation, len(src.items))
-	for _, it := range src.items {
-		byName[it.Name] = it
-	}
-
-	missing := false
-	root := RawMenu{ID: "menu:root", Label: ""}
-	submenus := make([]RawMenu, 0, len(src.groups))
-	claimed := map[string]bool{}
-
-	appendItem := func(menu *RawMenu, item RawMenuItem) bool {
-		if len(menu.Items) >= maxMenuItems {
-			return false
-		}
-		item.Slot = len(menu.Items)
-		menu.Items = append(menu.Items, item)
-		return true
-	}
-
-	for gi, group := range src.groups {
-		if len(submenus)+1 >= maxMenus {
-			break
-		}
-		sub := RawMenu{ID: "menu:classify." + strconv.Itoa(gi), Label: group.Name}
-		for _, name := range group.Animations {
-			it, ok := byName[name]
-			if !ok {
-				appendItem(&sub, RawMenuItem{Label: name, Action: RawAction{Kind: "unsupported", Reason: CodeMissingClip}})
-				missing = true
-				continue
-			}
-			claimed[name] = true
-			item, ok2 := wheelItem(it, clipSet, m)
-			if !ok2 {
-				missing = true
-			}
-			if !appendItem(&sub, item) {
-				m.Diagnostics = append(m.Diagnostics, domain.Diagnostic{
-					Code: CodeMenuTruncated, ScopeID: sub.ID,
-					Message: "menu slots exceeded the first-release limit",
-				})
-				break
-			}
-		}
-		if len(sub.Items) == 0 {
-			continue
-		}
-		submenus = append(submenus, sub)
-		appendItem(&root, RawMenuItem{
-			Label:  group.Name,
-			Action: RawAction{Kind: "submenu", MenuID: sub.ID},
-		})
-	}
-
-	for _, it := range src.items {
-		if claimed[it.Name] {
-			continue
-		}
-		item, ok := wheelItem(it, clipSet, m)
-		if !ok {
-			missing = true
-		}
-		if !appendItem(&root, item) {
-			m.Diagnostics = append(m.Diagnostics, domain.Diagnostic{
-				Code: CodeMenuTruncated, ScopeID: root.ID,
-				Message: "menu slots exceeded the first-release limit",
-			})
-			break
-		}
-	}
-
-	m.Menus = append(m.Menus, root)
-	m.Menus = append(m.Menus, submenus...)
-	return missing
-}
-
-// wheelItem 把一个 extra animation 声明转成轮盘槽位。
-func wheelItem(it extraAnimation, clipSet map[string]bool, m *RawModel) (RawMenuItem, bool) {
-	label := it.Name
-	if label == "" {
-		label = it.Animation
-	}
-	if label == "" {
-		label = "unsupported"
-	}
-	if it.Animation != "" && clipSet[it.Animation] {
-		return RawMenuItem{Label: label, Action: RawAction{Kind: "play", ClipID: it.Animation}}, true
-	}
-	m.Diagnostics = append(m.Diagnostics, domain.Diagnostic{
-		Code:    CodeMissingClip,
-		ScopeID: "clip:" + it.Animation,
-		Message: "wheel slot references an animation that is not available",
-	})
-	return RawMenuItem{Label: label, Action: RawAction{Kind: "unsupported", Reason: CodeMissingClip}}, false
 }
 
 // sanitizeID 把任意名字收敛到 IR 允许的 ID 字符集与长度。

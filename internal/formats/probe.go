@@ -18,7 +18,8 @@ func ProbeSource(ctx context.Context, src BoundedSource, lim Limits) (FormatMatc
 		return FormatMatch{}, newError(ClassCorrupt, CodeUnreadableSnapshot, "nil source")
 	}
 	lim = lim.WithDefaults()
-	head, err := src.ReadHead(ctx, 8)
+	// 读满头部窗口：`.ysm` 的版本字节与受保护标记位都在前 16 字节内（见 ysm.go）。
+	head, err := src.ReadHead(ctx, YSMHeaderLen)
 	if err != nil {
 		return FormatMatch{}, err
 	}
@@ -31,13 +32,9 @@ func ProbeSource(ctx context.Context, src BoundedSource, lim Limits) (FormatMatc
 		baseFamily = FamilyPlainZip
 		structureEvidence = "zip_magic"
 	case isYSMMagic(head):
-		m := FormatMatch{
-			Family:     FamilyYSM,
-			Version:    ysmVersionFromMagic(head),
-			Confidence: 0.7,
-			Evidence:   []Evidence{{Code: "ysm_magic"}},
-		}
-		m.VersionBucket = versionBucket(m.Version)
+		// 家族/版本/分桶/受保护证据统一由 ProbeYSMHeader 给出，避免两处口径漂移。
+		h, _ := ProbeYSMHeader(head)
+		m := h.Match
 		if hint != "" {
 			m.Evidence = append(m.Evidence, Evidence{Code: "extension_hint", Detail: hint})
 		}

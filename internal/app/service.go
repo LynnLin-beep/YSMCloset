@@ -66,6 +66,11 @@ type Service interface {
 	SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expectedVersion int64) error
 
 	Audit(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error)
+
+	// ---- 预览绑定（原包 ↔ 明文预览源）----
+	CreateBinding(ctx context.Context, p domain.Principal, packageSourceID, plainSourceID domain.SourceID, packageVersion string) (*domain.PreviewBinding, error)
+	Bindings(ctx context.Context, p domain.Principal) ([]domain.PreviewBinding, error)
+	RevokeBinding(ctx context.Context, p domain.Principal, id string) error
 }
 
 // LoginResult 是登录成功的会话载荷。Token 只经 HttpOnly Cookie 下发。

@@ -72,7 +72,7 @@ func openFileContainer(ctx context.Context, p string, lim Limits) (Container, er
 		return nil, newError(ClassQuota, CodeArchiveTooLarge,
 			"archive is %d bytes (limit %d)", fi.Size(), lim.MaxArchiveBytes)
 	}
-	head, err := readHead(p, 8)
+	head, err := readHead(p, YSMHeaderLen)
 	if err != nil {
 		return nil, newError(ClassCorrupt, CodeUnreadableSnapshot, "cannot read snapshot header")
 	}
@@ -81,6 +81,11 @@ func openFileContainer(ctx context.Context, p string, lim Limits) (Container, er
 		return openZipContainer(ctx, p, lim)
 	case isYSMMagic(head):
 		// 设计稿 §5.2：没有经许可审核的读取接口时，.ysm 仅索引。
+		// 受保护容器另有硬约束：不尝试解密、不猜内容（只换更准确的说明文字）。
+		if h, ok := ProbeYSMHeader(head); ok && h.Protected {
+			return nil, newError(ClassUnsupported, CodeYSMDecodeUnsupported,
+				"protected ysm container is index-only; decryption is not attempted")
+		}
 		return nil, newError(ClassUnsupported, CodeYSMDecodeUnsupported,
 			"ysm container decode is index-only in this milestone")
 	default:
@@ -440,29 +445,16 @@ func isZipMagic(b []byte) bool {
 	return false
 }
 
-// isYSMMagic 报告是否 `.ysm` 自有魔数：`YSM` + 1 字节版本 + 0x00。
+// isYSMMagic 报告头部是否是 `.ysm` 容器：`YSM` + 版本字节 + 可选标记区（见 ysm.go）。
+//
+// 版本字节本身不参与判定：0、字母、上游新数字都仍是 `.ysm` 家族，
+// 只是版本未知（version_unknown），不当损坏。
 func isYSMMagic(b []byte) bool {
-	if len(b) < 5 {
-		return false
-	}
-	return b[0] == 'Y' && b[1] == 'S' && b[2] == 'M' && b[4] == 0x00 &&
-		(b[3] == 0 || (b[3] >= '0' && b[3] <= '9'))
+	_, ok := ysmMagicOffset(b)
+	return ok
 }
 
-// ysmVersionFromMagic 从魔数取版本；只有已验收的 1/2/3 视为已知版本。
-// 其他数字表示"上游新版本"——按未知处理，不当损坏（设计稿 §5.1 第 3 条）。
-func ysmVersionFromMagic(b []byte) string {
-	if len(b) < 4 {
-		return ""
-	}
-	switch b[3] {
-	case '1', '2', '3':
-		return string(b[3])
-	}
-	return ""
-}
-
-// versionBucket 把版本号映射到设计稿 §5.2 的分桶。
+// versionBucket 把版本号映射到设计稿 §5.2 的分桶（常量见 ysm_consts.go）。
 func versionBucket(version string) string {
 	major, ok := majorVersion(version)
 	if !ok {
@@ -470,15 +462,15 @@ func versionBucket(version string) string {
 	}
 	switch {
 	case major < 4:
-		return "<4"
+		return VersionBucketLT4
 	case major <= 15:
-		return "4-15"
+		return VersionBucket4To15
 	case major <= 25:
-		return "16-25"
+		return VersionBucket16To25
 	case major <= 31:
-		return "26-31"
+		return VersionBucket26To31
 	default:
-		return ">=32"
+		return VersionBucketGE32
 	}
 }
 

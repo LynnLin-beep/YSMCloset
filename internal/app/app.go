@@ -95,6 +95,7 @@ type Deps struct {
 	Catalog    CatalogEditor
 	Planner    QueryPlanner
 	Hasher     PasswordHasher
+	Bindings   BindingRepo
 	Preview    PreviewStore
 	Scanner    Scanner
 	Queue      JobQueue
@@ -111,6 +112,7 @@ type App struct {
 	authorizer Authorizer
 	catalog    CatalogEditor
 	planner    QueryPlanner
+	bindings   BindingRepo
 	hasher     PasswordHasher
 	preview    PreviewStore
 	scanner    Scanner
@@ -165,6 +167,7 @@ func New(d Deps) (*App, error) {
 		authorizer: d.Authorizer,
 		catalog:    d.Catalog,
 		planner:    d.Planner,
+		bindings:   d.Bindings,
 		hasher:     d.Hasher,
 		preview:    d.Preview,
 		scanner:    d.Scanner,

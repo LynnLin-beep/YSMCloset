@@ -602,6 +602,54 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/AuditEvent' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /admin/bindings:
+    get:
+      tags: [admin]
+      summary: 预览绑定列表（含已失效）
+      responses:
+        '200':
+          description: 绑定
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PreviewBinding' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [admin]
+      summary: 把不可解码原包绑定到明文预览源（锁定内容摘要；原包变化即失效）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [packageSourceId, plainSourceId]
+              additionalProperties: false
+              properties:
+                packageSourceId: { type: string }
+                plainSourceId: { type: string }
+                packageVersion: { type: string, maxLength: 64 }
+      responses:
+        '201':
+          description: 已建立
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PreviewBinding' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /admin/bindings/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [admin]
+      summary: 主动失效绑定
+      responses:
+        '204': { description: 已失效 }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 components:
   securitySchemes:
     sessionCookie:
@@ -917,6 +965,20 @@ components:
         tagId: { type: string }
         affectedCount: { type: integer }
         visibleToCaller: { type: integer }
+    PreviewBinding:
+      type: object
+      required: [id, packageSourceId, plainSourceId, packageDigest, createdAt]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        packageSourceId: { type: string }
+        plainSourceId: { type: string }
+        packageDigest: { type: string, description: "绑定生效所需的原包摘要；与实际不符即视为失效" }
+        packageVersion: { type: string }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        invalidatedAt: { type: string, format: date-time }
+        invalidReason: { type: string, description: "如 PACKAGE_DIGEST_CHANGED / REVOKED_BY_ADMIN" }
     AuditEvent:
       type: object
       required: [id, action, objectType, objectId, at]

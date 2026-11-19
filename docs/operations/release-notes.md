@@ -121,3 +121,51 @@ PATCH /admin/roots/{id}      {"trusted": true}
 见 `docs/operations/runbook.md`：loopback 默认监听、数据目录禁止 SMB/NFS、
 初始管理员用 `ymm user-init` 生成一次性口令、反代需精确配置可信 Origin、
 **可信根=操作员担保**（不是沙箱），变更可在 `GET /admin/audit` 的 `root.trust` 事件里追溯。
+
+---
+
+# M3 增量（2026-11-19）
+
+本节只记录 M3 相对上一版新增/变化的部分；未在此提到的结论仍以前文为准。
+
+## 8. M3 新增能力
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| 现代清单（`manifest.json`）轮盘 | 已实现 | `extra_animation` / `extra_animation_classify` / `extra_animation_buttons` 三处联合解析 |
+| 配置按钮（`setting`） | 已实现 | `bool` 与**有界** `number`；缺 `key`→`MISSING_SETTING_KEY`，数值缺边界→`INVALID_SETTING_BOUNDS`，类型未知→`UNSUPPORTED_SETTING_TYPE`；只改预览局部状态，不播动画 |
+| 子菜单嵌套 | 已实现 | 分组可引用其它分组；深度上限 3（根为 0），超限 `MENU_DEPTH_EXCEEDED`，成环 `MENU_CYCLE` |
+| `#return`（`back`） | 已实现 | 子菜单内生成 `back`；根菜单出现时丢弃并记 `RETURN_AT_ROOT` |
+| `.ysm` 版本分桶 | 已实现（探测） | `<4` / `4-15` / `16-25` / `26-31` / `>=32` / `version_unknown`，见 `docs/compat/format-matrix.md` |
+| 受保护容器 | 已实现（仅索引） | 命中标记位 → `PROTECTED_PACKAGE`，静态/轮盘一律 `unavailable`，**不解密、不猜内容、不判损坏** |
+| 作者预览绑定 | 已实现 | 把不可解码原包绑定到明文预览源，锁定原包摘要；原包内容变化自动失效（`PACKAGE_DIGEST_CHANGED`），可手工撤销（`REVOKED_BY_ADMIN`） |
+| 查看器配置/返回交互 | 已实现（构建+单测） | 状态机支持 setting/back/深度上限；UI 有开关/数字输入/面包屑；真机未验证 |
+
+## 9. M3 验收（已执行）
+
+| 验收项 | 结果 | 方式 |
+|---|---|---|
+| 子菜单、返回、配置可用（服务端口径） | 通过 | 真实链路扫描→解码→发布→审核→IR：根菜单含 `submenu`/`setting`/`play`/`unsupported`，子菜单含 `back`，深度 ≤3 |
+| 配置动作是局部状态 | 通过 | `setting` 必须带 `settingId` 且不得携带 `clipId` |
+| 各桶有样本或明确 `no fixture` | 通过 | `docs/compat/format-matrix.md`：全部合成样本；真实 `.ysm` 标 `no fixture` |
+| 受保护/未知版本按仅索引验收 | 通过 | 三个容器（受保护/未知版本/仅魔数）均 `indexed=ok`、静态与轮盘 `unavailable`、无 `PROTECTED_PACKAGE` 以外的损坏判定 |
+| 受保护容器批准后预览仍 404 | 通过 | 可见可检索，`PREVIEW_UNAVAILABLE`，不 500 |
+| 绑定生命周期 | 通过 | 建立(201)→重复(412)→自绑(422)→列表/审计→原包变更自动失效→手工撤销幂等 204→不存在 404 |
+| 路由与 OpenAPI 一致 | 通过 | 37 个操作双向比对 |
+| 前端构建与单测 | 通过 | `pnpm -C web build` + 53 个测试（含轮盘 19） |
+
+## 10. M3 未验证 / 已知限制
+
+1. **所有 `.ysm` 结论都只对合成字节流成立**：仓库里没有任何真实 `.ysm` 资产，
+   `docs/compat/format-matrix.md` 把真实样本列标为 `no fixture`。不要把「某桶被识别」
+   读成「该版本的真实文件可识别」。
+2. **`.ysm` 头部约定是本工具的口径**（魔数 + 版本字节 + 标记位），不代表官方格式；
+   误判方向是「更少承诺」（只索引、不解密）。
+3. **非魔数桶（4–15 / 16–25 / 26–31 / ≥32）只能靠清单 `format_version` 识别**，
+   魔数只认 1/2/3。
+4. **仍无沙箱**：`CLONE_NEWUSER` 在本机被拒，不可信解码继续关闭；
+   `.ysm` 解码（即使是明文容器）也在关闭范围内。
+5. **预览绑定不替代审核**：绑定只登记「哪个明文源可作该原包的预览来源」；
+   预览源仍需自身可见性通过、自身经审核；绑定不提升原包的静态/轮盘能力。
+6. **查看器真机未验证**：配置控件与面包屑只有构建与状态机单测，没有浏览器/读屏实测。
+7. **控制器 / MoLang / 音频仍不支持**，口径见 `docs/compat/preview-subsets.md`。

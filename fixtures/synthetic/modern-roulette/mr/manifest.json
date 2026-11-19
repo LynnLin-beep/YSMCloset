@@ -1,0 +1,23 @@
+{
+  "format_version": "2.0.0",
+  "textures": [
+    { "id": "texture", "path": "texture.png" }
+  ],
+  "extra_animation": [
+    { "name": "挥手", "animation": "animation.ymm_synthetic_modern.wave" },
+    { "name": "坐下", "animation": "animation.ymm_synthetic_modern.sit" },
+    { "name": "返回", "animation": "#return" },
+    { "name": "回到根", "animation": "#return" },
+    { "name": "挥手二", "animation": "animation.ymm_synthetic_modern.wave" },
+    { "name": "打招呼", "animation": "animation.ymm_synthetic_modern.idle" }
+  ],
+  "extra_animation_classify": [
+    { "name": "动作", "animations": ["挥手", "挥手二"] },
+    { "name": "更多", "animations": ["动作", "坐下", "返回"] }
+  ],
+  "extra_animation_buttons": [
+    { "name": "阴影", "key": "shadow", "value_type": "bool" },
+    { "name": "缩放", "key": "scale", "value_type": "number", "min": 0.5, "max": 2.0 },
+    { "name": "倾斜", "key": "tilt", "value_type": "number", "min": 0.2 }
+  ]
+}

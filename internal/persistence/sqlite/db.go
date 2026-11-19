@@ -296,3 +296,9 @@ func idArgs[T ~string](ids []T) []any {
 
 // errNotFound 报告是否为 sql.ErrNoRows。
 func errNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+// Bindings 返回绑定仓储。
+//
+// 绑定是独立小表且只在管理用例里使用，因此不挂到 app.Tx 上（避免强迫所有
+// 测试桩实现它）；调用方拿 *DB 直接用即可。
+func (db *DB) Bindings() app.BindingRepo { return &bindingRepo{q: db.sql} }
