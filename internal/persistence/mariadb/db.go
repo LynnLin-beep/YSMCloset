@@ -1,0 +1,366 @@
+// Package mariadb 是 app.Store / app.Tx / app.BindingRepo 的 MariaDB 适配器：
+// 迁移、仓储、可见性 SQL 与词元检索。
+//
+// 与 sqlite 适配器（internal/persistence/sqlite，保留但将弃用）逐条等价，差异只出现在
+// 方言层，集中在下面这份清单里：
+//
+//  1. 连接：go-sql-driver/mysql（纯 Go），unix socket DSN。连接池允许并发
+//     （SetMaxOpenConns(16)），不再需要 sqlite 的单写连接。
+//  2. RowsAffected 语义：驱动开启 ClientFoundRows，使 UPDATE 返回「匹配行数」
+//     而不是「改变行数」——否则「把 enabled 设成当前值」这类同值 UPDATE 会被
+//     误判成 ErrNotFound（sqlite 返回的也是匹配行数）。副作用是
+//     INSERT ... ON DUPLICATE KEY UPDATE 无法再用 affected rows 区分插入/已存在，
+//     因此需要该判定的三处（Jobs.Enqueue、Models.Create、Tags.AddAlias）改为
+//     「普通 INSERT + 捕获 1062」后回查既有行。
+//  3. 字符集/排序：表级 utf8mb4 + utf8mb4_bin（大小写敏感、二进制比较）。归一仍由
+//     internal/textnorm 统一完成，数据库不做第二套归一。
+//  4. 检索：MariaDB 没有 FTS5，也不用 FULLTEXT/ngram（InnoDB 全文不支持 MySQL 的
+//     WITH PARSER ngram）。改为词元表 model_terms（见 terms.go）。
+//  5. 作业去重：没有部分唯一索引，用 PERSISTENT 生成列 dedupe_active + UNIQUE。
+//  6. 长文本唯一键：root.path / sources.rel_path 用 SHA2 生成列承载 UNIQUE。
+//  7. ON CONFLICT DO NOTHING → INSERT ... ON DUPLICATE KEY UPDATE <pk>=<pk>
+//     （不用 INSERT IGNORE：它会吞掉其它错误）。
+//  8. 时间戳仍是 UTC 微秒整数（BIGINT），micro/fromMicro 语义与 sqlite 相同。
+//  9. WithTx 仍禁止嵌套（尽早暴露「事务里再开事务」的 bug），但允许连接池并发。
+//
+// 事务隔离沿用 InnoDB 默认 REPEATABLE READ，不改全局隔离级别；Claim 与入队去重
+// 回查使用锁定读（FOR UPDATE [SKIP LOCKED]），因为快照读可能看不到并发事务刚提交的行。
+package mariadb
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+)
+
+const (
+	// pingTimeout 是 Open 内建连接的上限。
+	pingTimeout = 5 * time.Second
+	// migrateTimeout 是 Open 内迁移的上限（DDL 可能包含建索引，比 ping 宽）。
+	migrateTimeout = 60 * time.Second
+	// maxOpenConns 允许并发事务；租约与去重靠行锁/CAS 而不是单连接串行化。
+	maxOpenConns = 16
+	maxIdleConns = 16
+)
+
+// DB 实现 app.Store。*DB 可直接传给 internal/app 组合根。
+type DB struct {
+	sql *sql.DB
+}
+
+var _ app.Store = (*DB)(nil)
+
+// Open 打开 DSN 指向的数据库（库必须已存在）、应用挂起的迁移，返回可用的 *DB。
+//
+// DSN 形如 "ymm:ymm@unix(/path/mysqld.sock)/ymm?parseTime=false&loc=UTC&multiStatements=true"。
+// 连接参数会被规范化：ClientFoundRows 强制开启（见包注释第 2 条），
+// 连接排序规则缺省为 utf8mb4_bin。
+func Open(dsn string) (*DB, error) {
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("mariadb: empty DSN")
+	}
+	cfg, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: parse DSN: %w", err)
+	}
+	cfg.ClientFoundRows = true
+	if cfg.Collation == "" || cfg.Collation != "utf8mb4_bin" {
+		cfg.Collation = "utf8mb4_bin"
+	}
+	if cfg.Loc == nil {
+		cfg.Loc = time.UTC
+	}
+	pool, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: open: %w", err)
+	}
+	pool.SetMaxOpenConns(maxOpenConns)
+	pool.SetMaxIdleConns(maxIdleConns)
+
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	if err := pool.PingContext(ctx); err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("mariadb: ping: %w", err)
+	}
+
+	mctx, mcancel := context.WithTimeout(context.Background(), migrateTimeout)
+	defer mcancel()
+	if err := applyMigrations(mctx, pool, time.Now().UTC()); err != nil {
+		_ = pool.Close()
+		return nil, err
+	}
+	return &DB{sql: pool}, nil
+}
+
+// Close 释放底层连接池。
+func (db *DB) Close() error {
+	if db == nil || db.sql == nil {
+		return nil
+	}
+	return db.sql.Close()
+}
+
+// Ping 检查数据库可达（启动自检与 readiness 探针使用）。
+func (db *DB) Ping(ctx context.Context) error {
+	if db == nil || db.sql == nil {
+		return fmt.Errorf("mariadb: not open")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return db.sql.PingContext(ctx)
+}
+
+// Stats 暴露连接池统计。
+func (db *DB) Stats() sql.DBStats { return db.sql.Stats() }
+
+type txCtxKey struct{}
+
+// WithTx 在单个事务中执行 fn；fn 返回错误则回滚。
+//
+// 与 sqlite 版一致：嵌套调用直接返回错误而不是死锁——事务里再开事务会把
+// 「读判定与写同快照」这一约束悄悄破坏掉。
+func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Value(txCtxKey{}) != nil {
+		return fmt.Errorf("mariadb: WithTx must not be nested")
+	}
+	sqlTx, err := db.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("mariadb: begin: %w", err)
+	}
+	t := &tx{q: sqlTx, sqlTx: sqlTx}
+	defer func() {
+		// fn 内 panic 时也保证事务回滚、连接归还。
+		if p := recover(); p != nil {
+			_ = sqlTx.Rollback()
+			panic(p)
+		}
+	}()
+	if err := fn(context.WithValue(ctx, txCtxKey{}, t), t); err != nil {
+		_ = sqlTx.Rollback()
+		return err
+	}
+	if err := sqlTx.Commit(); err != nil {
+		_ = sqlTx.Rollback()
+		return fmt.Errorf("mariadb: commit: %w", err)
+	}
+	return nil
+}
+
+// querier 是 *sql.Tx 的最小子集，仓储只依赖它，保证始终在事务内执行。
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// tx 实现 app.Tx：同一事务内共享 *sql.Tx，保证读判定与写入同快照。
+type tx struct {
+	q     querier
+	sqlTx *sql.Tx
+
+	identities *identityRepo
+	sessions   *sessionRepo
+	models     *modelRepo
+	revisions  *revisionRepo
+	tags       *tagRepo
+	policies   *policyRepo
+	roots      *rootRepo
+	sources    *sourceRepo
+	jobs       *jobRepo
+	artifacts  *artifactRepo
+	audit      *auditRepo
+	settings   *settingsRepo
+}
+
+var _ app.Tx = (*tx)(nil)
+
+func (t *tx) Identities() app.IdentityRepo { return &identityRepo{q: t.q} }
+func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
+func (t *tx) Models() app.ModelRepo        { return &modelRepo{q: t.q} }
+func (t *tx) Revisions() app.RevisionRepo  { return &revisionRepo{q: t.q} }
+func (t *tx) Tags() app.TagRepo            { return &tagRepo{q: t.q} }
+func (t *tx) Policies() app.PolicyRepo     { return &policyRepo{q: t.q} }
+func (t *tx) Roots() app.RootRepo          { return &rootRepo{q: t.q} }
+func (t *tx) Sources() app.SourceRepo      { return &sourceRepo{q: t.q} }
+func (t *tx) Jobs() app.JobRepo            { return &jobRepo{q: t.q} }
+func (t *tx) Artifacts() app.ArtifactRepo  { return &artifactRepo{q: t.q} }
+func (t *tx) Audit() app.AuditRepo         { return &auditRepo{q: t.q} }
+func (t *tx) Settings() app.SettingsRepo   { return &settingsRepo{q: t.q} }
+
+// querierOf 取出事务内部的 querier，供同包辅助函数（词元重算等）复用同一事务。
+func querierOf(t app.Tx) (querier, error) {
+	mtx, ok := t.(*tx)
+	if !ok || mtx == nil || mtx.q == nil {
+		return nil, fmt.Errorf("mariadb: ReindexModel requires a transaction from this adapter")
+	}
+	return mtx.q, nil
+}
+
+// Bindings 返回绑定仓储。
+//
+// 绑定是独立小表且只在管理用例里使用，因此不挂到 app.Tx 上（与 sqlite 版同形，
+// 避免强迫所有测试桩实现它）；调用方拿 *DB 直接用即可。
+func (db *DB) Bindings() app.BindingRepo { return &bindingRepo{q: db.sql} }
+
+// ReindexModel 在给定事务内重算一个模型的检索词元。
+//
+// 用途：标签改名/合并后重算（本包内部已接线）、以及跨适配器等价性测试里重建索引。
+// tx 必须是本适配器产生的事务（WithTx 回调里拿到的那个）。
+func ReindexModel(ctx context.Context, tx app.Tx, id domain.ModelID) error {
+	q, err := querierOf(tx)
+	if err != nil {
+		return err
+	}
+	return recomputeTerms(ctx, q, id)
+}
+
+// ReindexAll 重算全部模型的检索词元，返回处理的模型数。
+//
+// 不走外部 Tx：按批（reindexBatch）各开一个短事务，避免大目录下单个事务持锁过久。
+// 主要给运维与跨适配器等价性测试用（灌数据后重建索引）。
+func (db *DB) ReindexAll(ctx context.Context) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	total := 0
+	after := domain.ModelID("")
+	for {
+		var batch []domain.ModelID
+		rows, err := db.sql.QueryContext(ctx,
+			`SELECT id FROM models WHERE id > ? ORDER BY id ASC LIMIT ?`, string(after), reindexBatch)
+		if err != nil {
+			return total, fmt.Errorf("mariadb: reindex scan: %w", err)
+		}
+		for rows.Next() {
+			var id domain.ModelID
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return total, fmt.Errorf("mariadb: reindex scan: %w", err)
+			}
+			batch = append(batch, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return total, fmt.Errorf("mariadb: reindex scan: %w", err)
+		}
+		rows.Close()
+		if len(batch) == 0 {
+			return total, nil
+		}
+		err = db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			for _, id := range batch {
+				if err := ReindexModel(ctx, tx, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return total, err
+		}
+		total += len(batch)
+		after = batch[len(batch)-1]
+	}
+}
+
+// ---- 时间戳与参数辅助 -------------------------------------------------------
+
+// micro 是 UTC 微秒整数编码（与 sqlite 适配器一致）。
+func micro(t time.Time) int64 { return domain.Time(t).UnixMicro() }
+
+// fromMicro 是 micro 的逆运算。
+func fromMicro(v int64) time.Time { return time.UnixMicro(v).UTC() }
+
+// microPtr 把可选时间转为可绑定的 NULL/整数。
+func microPtr(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return micro(*t)
+}
+
+// timeFromNull 把可空整数列转为可选时间。
+func timeFromNull(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := fromMicro(v.Int64)
+	return &t
+}
+
+// placeholders 生成 "?,?,?" 片段；n==0 返回空串。
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+// idArgs 把类型化 ID 切片转成绑定参数。
+func idArgs[T ~string](ids []T) []any {
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = string(id)
+	}
+	return out
+}
+
+// escapeLike 转义 LIKE 通配符（MariaDB 里反斜杠本身也是字符串转义，SQL 侧统一写
+// ESCAPE '\\'，即一个反斜杠）。
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// normalizeLimit 统一分页上限：非正数取默认值，过大则封顶，避免无界查询。
+func normalizeLimit(limit int) int {
+	const (
+		defaultLimit = 50
+		maxLimit     = 500
+	)
+	if limit <= 0 {
+		return defaultLimit
+	}
+	if limit > maxLimit {
+		return maxLimit
+	}
+	return limit
+}
+
+// ---- 错误映射 ---------------------------------------------------------------
+
+// errNotFound 报告是否为 sql.ErrNoRows。
+func errNotFound(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+// mysqlErrCode 取出驱动错误的数字码（非驱动错误返回 0）。
+func mysqlErrCode(err error) uint16 {
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		return me.Number
+	}
+	return 0
+}
+
+// isDuplicateKey 报告是否唯一键冲突（ER_DUP_ENTRY / ER_DUP_ENTRY_WITH_KEY_NAME）。
+func isDuplicateKey(err error) bool {
+	switch mysqlErrCode(err) {
+	case 1062, 1586:
+		return true
+	}
+	return false
+}
+
+// scanner 是 *sql.Row / *sql.Rows 的公共最小接口。
+type scanner interface{ Scan(dest ...any) error }

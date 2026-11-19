@@ -8,9 +8,30 @@ on:
 permissions:
   contents: read
 
+# 存储后端是 MariaDB（见 docs/adr/0001-storage-mariadb.md）：
+# Go 测试需要一个真实数据库实例，用 service container 提供。
+env:
+  YMM_DB_DSN: 'ymm:ymm@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true'
+  YMM_DB_ADMIN_DSN: 'root@tcp(127.0.0.1:3306)/?multiStatements=true'
+
 jobs:
   go:
     runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: '1'
+          MARIADB_DATABASE: ymm
+          MARIADB_USER: ymm
+          MARIADB_PASSWORD: ymm
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mariadb-admin ping -h 127.0.0.1 -u root"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -23,7 +44,7 @@ jobs:
           if [ -n "$out" ]; then echo "unformatted:"; echo "$out"; exit 1; fi
       - name: vet
         run: go vet ./...
-      - name: test
+      - name: test (含 -race 与 MariaDB)
         run: go test ./... -race -count=1
       - name: cross-compile
         run: |

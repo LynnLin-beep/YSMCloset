@@ -8,6 +8,7 @@
 package tools
 
 import (
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/santhosh-tekuri/jsonschema/v6"
 	_ "golang.org/x/crypto/argon2"
 	_ "golang.org/x/text/cases"

@@ -29,6 +29,7 @@ type env struct {
 	rt      *wire.Runtime
 	srv     *httptest.Server
 	dataDir string
+	dsn     string
 }
 
 // newEnv 组装运行时并启动测试服务器。
@@ -36,7 +37,8 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	rt, err := wire.Build(wire.Options{DataDir: dataDir, Logger: logger})
+	dsn := createTestDatabase(t)
+	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: dataDir, Logger: logger})
 	if err != nil {
 		t.Fatalf("wire.Build: %v", err)
 	}
@@ -51,7 +53,7 @@ func newEnv(t *testing.T) *env {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	return &env{t: t, rt: rt, srv: srv, dataDir: dataDir}
+	return &env{t: t, rt: rt, srv: srv, dataDir: dataDir, dsn: dsn}
 }
 
 // resp 是解析后的 HTTP 响应。

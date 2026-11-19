@@ -169,3 +169,61 @@ PATCH /admin/roots/{id}      {"trusted": true}
    预览源仍需自身可见性通过、自身经审核；绑定不提升原包的静态/轮盘能力。
 6. **查看器真机未验证**：配置控件与面包屑只有构建与状态机单测，没有浏览器/读屏实测。
 7. **控制器 / MoLang / 音频仍不支持**，口径见 `docs/compat/preview-subsets.md`。
+
+---
+
+# 存储后端变更：MariaDB（2026-11-20）
+
+## 11. 变更内容
+
+按用户要求，存储后端由 SQLite 改为 **MariaDB 10.11（InnoDB）**。
+决策与后果见 [`docs/adr/0001-storage-mariadb.md`](../adr/0001-storage-mariadb.md)。要点：
+
+| 方面 | 旧（SQLite） | 新（MariaDB） |
+|---|---|---|
+| 驱动 | `modernc.org/sqlite` | `github.com/go-sql-driver/mysql` v1.10.2 |
+| 部署 | 单文件、零运维 | 需数据库实例与账号（`--db-dsn` / `YMM_DB_DSN`，**必填**） |
+| 并发 | 连接池 1（单写） | 连接池 16（InnoDB REPEATABLE READ） |
+| 检索 | FTS5 前缀 + CJK `LIKE` | `model_terms` 词元表：ASCII 整词前缀 + CJK 二元组 |
+| 作业去重 | 部分唯一索引 | 生成列 `dedupe_active` + 唯一索引 |
+| 备份 | `VACUUM INTO` | `mariadb-dump --single-transaction` |
+| 迁移 | 内嵌 SQL（SQLite 语法） | 内嵌 SQL（MariaDB 语法，代码内逐条切分执行） |
+
+## 12. 新增与修改的代码
+
+- 新增适配器 `internal/persistence/mariadb`（19 个实现文件 + 10 个测试文件）：
+  与 SQLite 版实现**同一组**端口（`app.Store` / `app.Tx` / `app.BindingRepo`），
+  `internal/app`、`internal/domain`、HTTP 契约未改动。
+- `internal/wire`：`Options.DSN` 必填；`Runtime.DB` 类型改为 `*mariadb.DB`。
+- `cmd/ymm`：`serve/scan/user-init/doctor` 增加 `--db-dsn`；`backup/restore` 改为
+  `mariadb-dump` / 客户端导入，恢复前默认先 dump 一份现场。
+- `scripts/bootstrap-mariadb.sh`：从 Debian 镜像取 16 个 `.deb` 解压到 `.toolchain/mariadb`
+  （15MB，无需 root、不写系统目录）；`scripts/mariadb.sh` 提供 start/stop/status/initdb/sql/dsn/testdb。
+
+## 13. 迁移的正确性证据
+
+1. **跨适配器等价性测试** `tests/parity`：同一批数据（5 个模型、2 个受限标签、3 条审计）
+   分别灌入 SQLite 与 MariaDB，跑同一组操作（8 个关键词/分面组合、3 个联想前缀、待审列表、
+   可见集计数、`row_version` 412、`Publish` 代次 CAS、作业去重与租约、审计顺序），
+   断言两者快照**完全一致**。
+2. **独立期望值测试** `TestScenarioHasExpectedSemantics`：不依赖实现，直接断言设计稿语义
+   （4 个已发布模型可见、`mik` 前缀命中 1、CJK/单字命中、分面自忽略、`412` 等），
+   防止「两个后端都算错成一样」的假通过。
+3. **验收套件**：17 个端到端用例全部迁到 MariaDB（每个测试一个独立库 + 独立 GRANT + 用完 DROP）。
+4. **备份恢复演练** `scripts/backup-restore-drill.sh`：备份 → 写入额外数据 → 恢复 →
+   计数回到备份时点，并保留恢复前现场。
+5. **真实服务链路**：`ymm serve --db-dsn …` → 登录 → 建根 → 扫描 → ingest → 待审 →
+   批准 → IR 预览，全部走 MariaDB（含 `model_terms` 落库）。
+
+## 14. 已知限制与风险
+
+1. **SQLite 适配器暂时保留**（`internal/persistence/sqlite`，含 38 个测试）但已不被 `wire` 使用，
+   标注为弃用。删除属破坏性变更，需另行确认；保留期内两套 SQL 可能漂移，靠 `tests/parity` 兜住语义。
+2. **没有数据迁移工具**：从旧 SQLite 库导入 MariaDB 的 `ymm migrate-from-sqlite` 尚未实现。
+   当前若已有 SQLite 生产数据，需要人工导出/导入（列与表名有差异，见 ADR §后果）。
+3. **词元检索的已知偏差**：模型含「一二」「二三」两个词时查询「一二三」会误命中
+   （二元组跨词拼接），已在代码注释与 `TestKnownDeviationCrossWordBigram` 中钉住。
+4. **连接串必填**：不再有隐式默认值；`ymm` 任何子命令缺 `--db-dsn`/`YMM_DB_DSN` 都会直接报错。
+5. **备份依赖客户端工具**：需要 `mariadb-dump` 与 `mariadb`（或用 `YMM_MARIADB_DUMP` /
+   `YMM_MARIADB_CLIENT` 指定路径），仓库自带版本在 `.toolchain/mariadb/root/usr/bin`。
+6. **MariaDB 版本口径**：本机实测 10.11.18；`utf8mb4_bin` 是硬要求（归一在应用层做）。

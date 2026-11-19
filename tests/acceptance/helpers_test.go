@@ -84,9 +84,9 @@ func (e *env) seedAdmin(t *testing.T) domain.UserID {
 // countRows 用独立只读连接计数（WAL 允许并发读；不占用服务的单写连接）。
 func countRows(t *testing.T, e *env, query string) int {
 	t.Helper()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(e.dataDir, "ymm.db")+"?mode=ro&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("mysql", e.dsn)
 	if err != nil {
-		t.Fatalf("open readonly db: %v", err)
+		t.Fatalf("open db: %v", err)
 	}
 	defer db.Close()
 	var n int

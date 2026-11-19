@@ -5,15 +5,14 @@
 //	serve      启动 Web 服务（同源 API + 前端）
 //	scan       对某个根目录立即执行一次对账（不入队）
 //	doctor     打印工具链、数据库、沙箱与迁移状态
-//	backup     用 SQLite 一致性快照备份数据库
-//	restore    从备份恢复（恢复后需重新对账源目录）
+//	backup     用 mariadb-dump 做一致性逻辑备份（MariaDB）
+//	restore    从备份恢复（默认先备份现场；恢复后需重新对账源目录）
 //	user-init  创建初始管理员并打印一次性口令
 package main
 
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -35,7 +34,7 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/httpapi"
 	"github.com/ysm-model-manager/ymm/internal/identity"
 	"github.com/ysm-model-manager/ymm/internal/jobs"
-	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
+	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
 	"github.com/ysm-model-manager/ymm/internal/platform"
 	"github.com/ysm-model-manager/ymm/internal/scanner"
 	"github.com/ysm-model-manager/ymm/internal/wire"
@@ -101,6 +100,7 @@ func usage() {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
 	addr := fs.String("addr", "127.0.0.1:8080", "监听地址（默认仅 loopback）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（不得位于 SMB/NFS）")
 	webDir := fs.String("web-dir", "web/dist", "前端静态目录（不存在时只提供 API）")
@@ -116,7 +116,11 @@ func runServe(args []string) error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logger.Info("starting ymm", "version", version, "dataDir", *dataDir, "addr", *addr)
 
-	rt, err := wire.Build(wire.Options{DataDir: *dataDir, Logger: logger, EnableJobLoop: *enableLoop})
+	dsn, err := resolveDSN(*dbDSN)
+	if err != nil {
+		return err
+	}
+	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: *dataDir, Logger: logger, EnableJobLoop: *enableLoop})
 	if err != nil {
 		return err
 	}
@@ -217,7 +221,7 @@ func spaHandler(dir string) http.Handler {
 }
 
 // sessionJanitor 周期清理过期会话（设计稿 §4.2：会话存期限，过期即失效）。
-func sessionJanitor(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
+func sessionJanitor(ctx context.Context, db *mariadb.DB, log *slog.Logger) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -246,6 +250,7 @@ func sessionJanitor(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
 
 func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	rootPath := fs.String("root", "", "要扫描的根目录绝对路径（须已在数据库中登记）")
 	if err := fs.Parse(args); err != nil {
@@ -254,7 +259,11 @@ func runScan(args []string) error {
 	if *rootPath == "" {
 		return errors.New("--root 必填")
 	}
-	rt, err := wire.Build(wire.Options{DataDir: *dataDir})
+	dsn, err := resolveDSN(*dbDSN)
+	if err != nil {
+		return err
+	}
+	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: *dataDir})
 	if err != nil {
 		return err
 	}
@@ -273,7 +282,7 @@ func runScan(args []string) error {
 	return nil
 }
 
-func findRootByPath(db *sqlite.DB, path string) (domain.RootID, error) {
+func findRootByPath(db *mariadb.DB, path string) (domain.RootID, error) {
 	var id domain.RootID
 	err := db.WithTx(context.Background(), func(ctx context.Context, tx app.Tx) error {
 		roots, err := tx.Roots().List(ctx)
@@ -295,6 +304,7 @@ func findRootByPath(db *sqlite.DB, path string) (domain.RootID, error) {
 
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	asJSON := fs.Bool("json", false, "以 JSON 输出")
 	if err := fs.Parse(args); err != nil {
@@ -309,39 +319,49 @@ func runDoctor(args []string) error {
 		"decodeAllowed":   decodeAllowed,
 		"decodeReason":    decodeReason,
 		"dataDir":         *dataDir,
-		"databasePath":    wire.DBPath(*dataDir),
 		"cacheRoot":       wire.CacheRoot(*dataDir),
 		"tlsVerified":     false,
 		"windowsVerified": false, // 平台口径：本环境只能验收 Linux
 	}
-	if _, err := os.Stat(wire.DBPath(*dataDir)); err == nil {
-		db, err := sql.Open("sqlite", "file:"+wire.DBPath(*dataDir)+"?_pragma=busy_timeout(5000)")
+
+	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
+	dsn, dsnErr := resolveDSN(*dbDSN)
+	if dsnErr != nil {
+		report["database"] = "not configured: " + dsnErr.Error()
+	} else {
+		db, err := openDB(dsn)
 		if err != nil {
 			report["database"] = "open failed: " + err.Error()
 		} else {
 			defer db.Close()
-			// 只读统计：用独立连接执行裸查询，避免把诊断逻辑塞进事务端口。
-			for name, q := range map[string]string{
-				"migrations":   "SELECT COUNT(*) FROM schema_migrations",
-				"models":       "SELECT COUNT(*) FROM models",
-				"revisions":    "SELECT COUNT(*) FROM model_revisions",
-				"jobs":         "SELECT COUNT(*) FROM jobs",
-				"users":        "SELECT COUNT(*) FROM users",
-				"policyEpoch":  "SELECT value FROM settings WHERE key='policy_epoch'",
-				"catalogEpoch": "SELECT value FROM settings WHERE key='catalog_epoch'",
-			} {
-				var n int64
-				if err := db.QueryRow(q).Scan(&n); err == nil {
-					report[name] = n
-				} else {
-					report[name] = "n/a"
+			var ver string
+			if err := db.QueryRow("SELECT VERSION()").Scan(&ver); err != nil {
+				report["database"] = "query failed: " + err.Error()
+			} else {
+				report["database"] = "ok"
+				report["dbVersion"] = ver
+				// 只读统计：裸查询，避免把诊断逻辑塞进事务端口。
+				for name, q := range map[string]string{
+					"migrations":   "SELECT COUNT(*) FROM schema_migrations",
+					"models":       "SELECT COUNT(*) FROM models",
+					"revisions":    "SELECT COUNT(*) FROM model_revisions",
+					"jobs":         "SELECT COUNT(*) FROM jobs",
+					"users":        "SELECT COUNT(*) FROM users",
+					"bindings":     "SELECT COUNT(*) FROM preview_bindings",
+					"policyEpoch":  "SELECT value FROM settings WHERE setting_key='policy_epoch'",
+					"catalogEpoch": "SELECT value FROM settings WHERE setting_key='catalog_epoch'",
+				} {
+					var n int64
+					if err := db.QueryRow(q).Scan(&n); err == nil {
+						report[name] = n
+					} else {
+						report[name] = "n/a"
+					}
 				}
 			}
-			report["database"] = "ok"
 		}
-	} else {
-		report["database"] = "not initialized"
 	}
+
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
 		fmt.Println(string(out))
@@ -355,76 +375,11 @@ func runDoctor(args []string) error {
 
 // ---- backup / restore ----
 
-func runBackup(args []string) error {
-	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
-	out := fs.String("out", "", "备份输出文件路径（.db）")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *out == "" {
-		return errors.New("--out 必填")
-	}
-	if err := os.MkdirAll(filepath.Dir(*out), 0o750); err != nil {
-		return err
-	}
-	// VACUUM INTO 生成一致性快照，不需要停服（SQLite 单写者下最简可靠做法）。
-	db, err := sql.Open("sqlite", "file:"+wire.DBPath(*dataDir)+"?_pragma=busy_timeout(5000)")
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	if _, err := db.Exec(`VACUUM INTO ?`, *out); err != nil {
-		return fmt.Errorf("备份失败: %w", err)
-	}
-	fi, err := os.Stat(*out)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("已备份到 %s (%d 字节)\n", *out, fi.Size())
-	return nil
-}
-
-func runRestore(args []string) error {
-	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
-	in := fs.String("in", "", "备份文件路径")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *in == "" {
-		return errors.New("--in 必填")
-	}
-	if _, err := os.Stat(*in); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(*dataDir, 0o750); err != nil {
-		return err
-	}
-	target := wire.DBPath(*dataDir)
-	// 恢复前先备份现场，避免误操作不可逆。
-	if _, err := os.Stat(target); err == nil {
-		prev := target + ".pre-restore." + time.Now().UTC().Format("20060102T150405")
-		if err := copyFile(target, prev); err != nil {
-			return err
-		}
-		fmt.Printf("已保存恢复前现场: %s\n", prev)
-	}
-	// 清掉 WAL/SHM，避免旧日志回放到新文件。
-	_ = os.Remove(target + "-wal")
-	_ = os.Remove(target + "-shm")
-	if err := copyFile(*in, target); err != nil {
-		return err
-	}
-	fmt.Printf("已从 %s 恢复到 %s\n", *in, target)
-	fmt.Println("后续要求：重新对账源目录、失效旧会话、重新校验授权绑定（见 docs/operations/runbook.md）")
-	return nil
-}
-
 // ---- user-init ----
 
 func runUserInit(args []string) error {
 	fs := flag.NewFlagSet("user-init", flag.ExitOnError)
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	username := fs.String("username", "admin", "管理员用户名")
 	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/edititor/viewer）")
@@ -432,10 +387,11 @@ func runUserInit(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *dataDir == "" {
-		return errors.New("--data-dir 必填")
+	dsn, err := resolveDSN(*dbDSN)
+	if err != nil {
+		return err
 	}
-	rt, err := wire.Build(wire.Options{DataDir: *dataDir})
+	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: *dataDir})
 	if err != nil {
 		return err
 	}
@@ -541,3 +497,69 @@ func sortedKeys(m map[string]any) []string {
 
 // 说明：jobs 包类型仅出现在 Runtime.Queue 字段上，这里不直接引用。
 var _ = jobs.DefaultLease
+
+// ---- backup / restore（MariaDB）----
+
+func runBackup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	out := fs.String("out", "", "备份输出文件路径（.sql）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" {
+		return errors.New("--out 必填")
+	}
+	dsn, err := resolveDSN(*dbDSN)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(*out), 0o750); err != nil {
+		return err
+	}
+	// mariadb-dump --single-transaction：不锁表的一致性逻辑备份（InnoDB）。
+	if err := dumpDatabase(dsn, *out); err != nil {
+		return fmt.Errorf("备份失败: %w", err)
+	}
+	fi, err := os.Stat(*out)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已备份到 %s (%d 字节)\n", *out, fi.Size())
+	fmt.Println("提醒：备份不含预览缓存与源模型资产（前者可重建，后者请另行备份）")
+	return nil
+}
+
+func runRestore(args []string) error {
+	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	in := fs.String("in", "", "备份文件路径（.sql）")
+	skipBackup := fs.Bool("skip-pre-backup", false, "恢复前不做现场备份（默认会先 dump 一份）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *in == "" {
+		return errors.New("--in 必填")
+	}
+	if _, err := os.Stat(*in); err != nil {
+		return err
+	}
+	dsn, err := resolveDSN(*dbDSN)
+	if err != nil {
+		return err
+	}
+	// 恢复前先备份现场：数据库恢复不可逆，这一步不能省。
+	if !*skipBackup {
+		prev := strings.TrimSuffix(*in, filepath.Ext(*in)) + ".pre-restore." + time.Now().UTC().Format("20060102T150405") + ".sql"
+		if err := dumpDatabase(dsn, prev); err != nil {
+			return fmt.Errorf("恢复前备份失败（可用 --skip-pre-backup 跳过）: %w", err)
+		}
+		fmt.Printf("已保存恢复前现场: %s\n", prev)
+	}
+	if err := importSQL(dsn, *in); err != nil {
+		return err
+	}
+	fmt.Printf("已从 %s 恢复\n", *in)
+	fmt.Println("后续要求：重新对账源目录、失效旧会话、重新校验授权绑定（见 docs/operations/runbook.md）")
+	return nil
+}

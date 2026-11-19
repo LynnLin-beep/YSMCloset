@@ -92,3 +92,76 @@ curl -b cookie -X PATCH /api/v1/admin/roots/<rootId> \
 - 撤销可信（`trusted:false`）后，**新**扫描/ingest 立即回到 index-only；
   已发布的预览记录不会被自动删除——如需收回，请下架模型或删除对应版本。
 - 不要把公共下载目录、未审核的社区合集直接标记为可信。
+
+---
+
+# 存储后端：MariaDB（2026-11-20 起）
+
+存储已从 SQLite 迁到 MariaDB，见 `docs/adr/0001-storage-mariadb.md`。
+**部署前提变了**：需要一个可用的 MariaDB 实例与账号；不再是「一个文件就是全部状态」。
+
+## 7. 数据库准备
+
+```bash
+# 本仓库自带的开发/测试实例（无需 root、不写系统目录）
+scripts/bootstrap-mariadb.sh      # 首次：下载 16 个 .deb 并解压到 .toolchain/mariadb
+scripts/mariadb.sh start
+scripts/mariadb.sh initdb         # 建库 ymm + 账号 ymm/ymm（幂等）
+scripts/mariadb.sh dsn            # 打印 Go 用的 DSN
+```
+
+生产环境用自己的 MariaDB（10.11+）：
+
+```sql
+CREATE DATABASE ymm CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE USER 'ymm'@'%' IDENTIFIED BY '<强口令>';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON ymm.* TO 'ymm'@'%';
+```
+
+要点：
+
+- **必须 `utf8mb4_bin`**：归一由应用层做（NFKC + casefold），数据库层不要再做大小写/重音折叠。
+- 字符集在库级固定；客户端 DSN 也声明 `charset=utf8mb4&collation=utf8mb4_bin`。
+- 迁移在服务启动时自动执行（`schema_migrations` 表），需要建表权限。
+- 数据库连接串通过 `--db-dsn` 或 `YMM_DB_DSN` 提供；**没有**隐式默认值。
+
+## 8. 启动与健康检查
+
+```bash
+bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm \
+  --db-dsn "$YMM_DB_DSN"
+curl -s localhost:8080/healthz          # 只返回最小状态
+bin/ymm doctor --db-dsn "$YMM_DB_DSN"   # 沙箱能力、数据库连通性、表计数
+```
+
+- `--data-dir` 现在只保存**预览缓存**（IR/贴图），不再有数据库文件。
+- 预览缓存可重建；数据库才是权威状态，**必须**纳入备份。
+
+## 9. 备份与恢复
+
+```bash
+# 备份（一致性快照，不锁表）
+bin/ymm backup --db-dsn "$YMM_DB_DSN" --out /backup/ymm-$(date +%F).sql
+
+# 恢复（先停服；恢复后重新对账源目录）
+bin/ymm restore --db-dsn "$YMM_DB_DSN" --in /backup/ymm-2026-11-20.sql
+```
+
+实现用 `mariadb-dump --single-transaction`（见 `cmd/ymm/dbadmin.go`）：
+
+- 需要 `mariadb-dump` 与 `mariadb` 客户端在 PATH，或用 `YMM_MARIADB_DUMP` / `YMM_MARIADB_CLIENT` 指定；
+- 备份**不含**预览缓存与源模型资产（前者可重建，后者由运维另行备份）；
+- 恢复后必须：重新对账源目录、失效旧会话、重新校验授权绑定（同 SQLite 时代的要求）。
+
+演练：`scripts/backup-restore-drill.sh`（会自行拉起本机 MariaDB 并建临时库）。
+
+## 10. 与服务端的差异（务必注意）
+
+| 方面 | SQLite（旧） | MariaDB（现） |
+|---|---|---|
+| 部署 | 单文件、零运维 | 需数据库实例与账号 |
+| 写入 | 单连接串行，`MaxOpenConns(1)` | 多连接并发（InnoDB RR） |
+| 检索 | FTS5 前缀 + CJK LIKE | `model_terms` 词元表（ASCII 词前缀 + CJK 二元组） |
+| 备份 | `VACUUM INTO` | `mariadb-dump --single-transaction` |
+| 单实例约束 | 数据库不可放 SMB/NFS | 不再是本项目的约束，交给数据库运维 |
+| 任务去重 | 部分唯一索引 | 生成列 + 唯一索引 |

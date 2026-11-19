@@ -21,7 +21,7 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/identity"
 	"github.com/ysm-model-manager/ymm/internal/ingest"
 	"github.com/ysm-model-manager/ymm/internal/jobs"
-	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
+	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
 	"github.com/ysm-model-manager/ymm/internal/platform"
 	"github.com/ysm-model-manager/ymm/internal/policy"
 	"github.com/ysm-model-manager/ymm/internal/preview"
@@ -31,7 +31,12 @@ import (
 
 // Options 是运行时组装参数。
 type Options struct {
-	// DataDir 保存数据库与私有预览缓存；不得位于 SMB/NFS。
+	// DSN 是 MariaDB 连接串（必填）。
+	//
+	// 没有默认值：不做隐式回退，避免生产环境误连到开发库。
+	// 本机可用 `scripts/mariadb.sh dsn` 生成。
+	DSN string
+	// DataDir 保存私有预览缓存（IR / 贴图）。数据库不再放这里（见 ADR 0001）。
 	DataDir string
 	// Logger 可为 nil（默认 slog.Default）。
 	Logger *slog.Logger
@@ -45,7 +50,7 @@ type Options struct {
 
 // Runtime 是组装完成的对象图。
 type Runtime struct {
-	DB      *sqlite.DB
+	DB      *mariadb.DB
 	App     *app.App
 	Queue   *jobs.Queue
 	Scanner *scanner.Scanner
@@ -68,10 +73,13 @@ func CacheRoot(dataDir string) string { return filepath.Join(dataDir, "cache") }
 
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
+	if opts.DSN == "" {
+		return nil, errors.New("wire: DSN is required (MariaDB；见 ADR 0001 与 scripts/mariadb.sh dsn)")
+	}
 	if opts.DataDir == "" {
 		return nil, errors.New("wire: DataDir is required")
 	}
-	// 统一转绝对路径：SQLite DSN 与 worker 的 outputDir 都要求绝对路径，
+	// 统一转绝对路径：worker 的 outputDir 要求绝对路径，
 	// 否则解码会在 WORKER_PATH_ESCAPE 处失败（实测过）。
 	absDataDir, err := filepath.Abs(opts.DataDir)
 	if err != nil {
@@ -98,7 +106,7 @@ func Build(opts Options) (*Runtime, error) {
 		return nil, fmt.Errorf("wire: create cache dir: %w", err)
 	}
 
-	db, err := sqlite.Open(DBPath(opts.DataDir))
+	db, err := mariadb.Open(opts.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("wire: open database: %w", err)
 	}

@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 # 本地 CI：与 .github/workflows/ci.yml 等价，可在无网络以外的环境完整执行。
 # 用法：scripts/ci.sh [--quick]
+#
+# 存储后端是 MariaDB（docs/adr/0001-storage-mariadb.md），因此本地 CI 会先确保
+# 本机实例在跑并注入 YMM_DB_DSN / YMM_DB_ADMIN_DSN；CI 环境由 service container 提供。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 . scripts/env.sh
 
+if [ -z "${YMM_DB_DSN:-}" ]; then
+  . scripts/ci-local-mariadb.sh
+fi
+
 QUICK=0
 [ "${1:-}" = "--quick" ] && QUICK=1
 
 step() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
+
+
+
 
 step "gofmt"
 unformatted="$(gofmt -l ./cmd ./internal ./tests 2>/dev/null || true)"

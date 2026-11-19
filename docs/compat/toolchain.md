@@ -117,3 +117,41 @@ cgo: C compiler "gcc" not found
 - 镜像 sha256 未经官方源交叉核对。
 
 
+
+## 实测 5：MariaDB 运行时（存储后端）
+
+存储已从 SQLite 迁到 MariaDB（见 `docs/adr/0001-storage-mariadb.md`）。本机实测：
+
+```
+$ scripts/mariadb.sh status
+mariadb: running 10.11.18-MariaDB-0+deb12u1
+$ scripts/mariadb.sh sql -e "SELECT @@version, @@collation_server, @@innodb_default_row_format"
+10.11.18-MariaDB-0+deb12u1   utf8mb4_bin   Dynamic
+```
+
+### 为什么不是官方 375MB 二进制 tarball
+
+`archive.mariadb.org` 在本机只有 ~40KB/s（10 分钟仅 24MB）。改用 **Debian 包解压**方案：
+
+```
+scripts/bootstrap-mariadb.sh   # 从 mirrors.aliyun.com/debian (bookworm) 取 16 个 .deb
+```
+
+| 项 | 值 |
+|---|---|
+| 服务端 | `mariadb-server-core 10.11.18-0+deb12u1`（mariadbd） |
+| 客户端 | `mariadb-client-core` + `mariadb-client`（含 `mariadb-dump`，备份用） |
+| 运行库 | libaio1 / libnuma1 / libpcre2-8-0 / liburing2 / libedit2 / libncurses6 / libtinfo6 / libmariadb3 / libcrypt1 / libssl3 |
+| 安装位置 | `.toolchain/mariadb/root`（**不写系统目录**，不需要 root） |
+| 数据目录 | `.toolchain/mariadb/data`（InnoDB） |
+| 连接 | 仅 unix socket + `--skip-networking`，不监听 TCP |
+| 下载量 | 约 15 MB（对比 tarball 375 MB） |
+
+### 已知与本机相关的坑（都已处理）
+
+1. `mariadb-admin` **不在** `mariadb-client-core` 里 → 启停脚本改用 pid 文件 + `SELECT 1` + `SQL SHUTDOWN`。
+2. MariaDB 把 `libncurses.so.6` 放在 `/lib/x86_64-linux-gnu`（不是 `/usr/lib`），
+   所以 `LD_LIBRARY_PATH` 必须同时包含两个目录，否则客户端报 "cannot open shared object file"。
+3. 内核 `io_uring` 被禁用（`kernel.io_uring_disabled=2`）→ InnoDB 自动回退 libaio，日志里有警告，属正常。
+4. MariaDB 的 InnoDB 全文索引**不支持** MySQL 的 `WITH PARSER ngram`；
+   CJK 检索改由应用侧词元表实现（`model_terms`），见 ADR 0001。
