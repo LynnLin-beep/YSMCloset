@@ -15,3 +15,9 @@ node_modules/
 web/dist/
 # editor / OS noise
 .DS_Store
+
+# 编译产物（不要提交二进制）
+/ymm
+/ymm.exe
+/ymm-worker
+/ymm-worker.exe
