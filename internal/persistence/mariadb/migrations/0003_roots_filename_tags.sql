@@ -1,0 +1,14 @@
+-- 0003_roots_filename_tags.sql — 逐根开启「文件名 ↔ 自定义标签」同步（ADR 0002）
+--
+-- 背景：ADR 0002 把源目录从「只读快照」改成「受控可写」——开启的根下，管理器会把
+-- 自定义标签（custom）写回文件名（os.Rename），也会从文件名读词元生成标签。
+--
+-- 约束：
+--   * 默认 0（关闭）：写用户文件是破坏性操作，不能因为升级就默认打开。
+--   * 只影响显式开启的根；未开启的根仍然只读（可读文件名建议标签，但绝不改名）。
+--   * 既有行在 ALTER 后自动取默认值 0，历史数据行为不变。
+--
+-- 写法说明：本迁移器逐条执行语句且 DDL 会隐式提交（正文与版本记录不可能同事务），
+-- 因此用 MariaDB 支持的 ADD COLUMN IF NOT EXISTS 让「ALTER 成功但版本记录失败」的
+-- 重跑仍然收敛；语句之间没有依赖，可独立重放。
+ALTER TABLE roots ADD COLUMN IF NOT EXISTS filename_tags TINYINT(1) NOT NULL DEFAULT 0;

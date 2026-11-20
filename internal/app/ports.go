@@ -143,6 +143,9 @@ type RootRepo interface {
 	SetEnabled(ctx context.Context, id domain.RootID, enabled bool) error
 	// SetTrusted 设置根目录的可信标记；置 true 即允许无沙箱解码该根内容（需写审计）。
 	SetTrusted(ctx context.Context, id domain.RootID, trusted bool) error
+	// SetFilenameTags 开启/关闭该根的「文件名 ↔ 自定义标签」双向同步（见 ADR 0002）。
+	// 开启后本管理器会重命名该根下的源文件，必须写审计。
+	SetFilenameTags(ctx context.Context, id domain.RootID, enabled bool) error
 }
 
 // SourceRepo 是来源登记与对账状态。
@@ -155,6 +158,11 @@ type SourceRepo interface {
 	// MarkMissingNotSeen 只在本轮完整对账成功后调用：把 scan_generation 落后的来源标为 missing。
 	MarkMissingNotSeen(ctx context.Context, rootID domain.RootID, scanGeneration int64, now time.Time) (int64, error)
 	SetStatus(ctx context.Context, id domain.SourceID, status domain.SourceStatus, now time.Time) error
+	// Rename 更新来源的相对路径（文件名同步改名后调用）。
+	//
+	// 冲突（同根下新路径已存在）返回 domain.ErrPreconditionFailed，调用方负责把文件改回去；
+	// 实现不得顺带改 ID / CreatedAt（模型与标签必须跟随原记录）。
+	Rename(ctx context.Context, id domain.SourceID, newRelPath string, now time.Time) error
 }
 
 // JobRepo 是持久队列。租约为 compare-and-set 语义。

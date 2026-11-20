@@ -98,8 +98,13 @@ type Root struct {
 	//
 	// 只有 trusted 根允许在沙箱不可用时解码；false 时保持 index-only（fail-closed）。
 	// 变更必须经管理员接口并写审计。
-	Trusted   bool      `json:"trusted"`
-	CreatedAt time.Time `json:"createdAt"`
+	Trusted bool `json:"trusted"`
+	// FilenameTags 表示该根参与「文件名 ↔ 自定义标签」双向同步（见 ADR 0002）。
+	//
+	// 默认 false：开启后本管理器会**重命名**该根下的源文件，属于破坏性写操作，
+	// 必须由管理员显式开启。
+	FilenameTags bool      `json:"filenameTags"`
+	CreatedAt    time.Time `json:"createdAt"`
 }
 
 // Source 是根目录下的一个候选模型来源。(RootID, RelPath) 唯一。

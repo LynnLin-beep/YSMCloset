@@ -10,35 +10,39 @@ import (
 // rootRepo 是管理员配置的可信根目录。
 type rootRepo struct{ q querier }
 
-const rootColumns = `id, path, label, enabled, trusted, created_at`
+const rootColumns = `id, path, label, enabled, trusted, filename_tags, created_at`
 
 func scanRoot(s scanner) (*domain.Root, error) {
 	var (
-		r                domain.Root
-		enabled, trusted int
-		created          int64
+		r                              domain.Root
+		enabled, trusted, filenameTags int
+		created                        int64
 	)
-	if err := s.Scan(&r.ID, &r.Path, &r.Label, &enabled, &trusted, &created); err != nil {
+	if err := s.Scan(&r.ID, &r.Path, &r.Label, &enabled, &trusted, &filenameTags, &created); err != nil {
 		return nil, err
 	}
 	r.Enabled = enabled != 0
 	r.Trusted = trusted != 0
+	r.FilenameTags = filenameTags != 0
 	r.CreatedAt = fromMicro(created)
 	return &r, nil
 }
 
 // Create 登记根目录；路径唯一。
 func (r *rootRepo) Create(ctx context.Context, root domain.Root) error {
-	enabled, trusted := 0, 0
+	enabled, trusted, filenameTags := 0, 0, 0
 	if root.Enabled {
 		enabled = 1
 	}
 	if root.Trusted {
 		trusted = 1
 	}
+	if root.FilenameTags {
+		filenameTags = 1
+	}
 	_, err := r.q.ExecContext(ctx,
-		`INSERT INTO roots (`+rootColumns+`) VALUES (?, ?, ?, ?, ?, ?)`,
-		root.ID, root.Path, root.Label, enabled, trusted, micro(root.CreatedAt))
+		`INSERT INTO roots (`+rootColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		root.ID, root.Path, root.Label, enabled, trusted, filenameTags, micro(root.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("sqlite: create root %q: %w", root.Path, err)
 	}
@@ -87,6 +91,25 @@ func (r *rootRepo) SetEnabled(ctx context.Context, id domain.RootID, enabled boo
 	res, err := r.q.ExecContext(ctx, `UPDATE roots SET enabled = ? WHERE id = ?`, v, id)
 	if err != nil {
 		return fmt.Errorf("sqlite: set root enabled: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// SetFilenameTags 开启/关闭该根的「文件名 ↔ 自定义标签」双向同步（ADR 0002）。
+//
+// 开启意味着本管理器会重命名该根下的源文件，属于破坏性写操作：
+// 变更必须由应用层写审计（app.SetFilenameTags），仓储只负责持久化。
+func (r *rootRepo) SetFilenameTags(ctx context.Context, id domain.RootID, enabled bool) error {
+	v := 0
+	if enabled {
+		v = 1
+	}
+	res, err := r.q.ExecContext(ctx, `UPDATE roots SET filename_tags = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: set root filename tags: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound

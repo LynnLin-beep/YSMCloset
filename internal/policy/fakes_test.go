@@ -300,3 +300,16 @@ func publishedModel(tx *fakeTx, sourceID domain.SourceID) *domain.Model {
 func tag(id domain.TagID) domain.Tag {
 	return domain.Tag{ID: id, Type: domain.TagCustom, Name: string(id), Canonical: string(id)}
 }
+
+// Rename 更新假仓储里的相对路径（接口补齐用；policy 测试不涉及改名）。
+func (r *fakeSourceRepo) Rename(ctx context.Context, id domain.SourceID, newRelPath string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	src, ok := r.sources[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	src.RelPath = newRelPath
+	r.sources[id] = src
+	return nil
+}

@@ -41,6 +41,12 @@ type Service interface {
 	CreateRoot(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
 	// SetRootTrusted 变更根目录可信标记（管理员，写审计）。
 	SetRootTrusted(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
+
+	// ---- 文件名 ↔ 自定义标签同步（ADR 0002）----
+	// SetRootFilenameTags 开启/关闭某根的文件名同步（会重命名用户文件，需管理员 + 审计）。
+	SetRootFilenameTags(ctx context.Context, p domain.Principal, rootID domain.RootID, enabled bool) error
+	// SyncFilenames 执行一次整根同步；apply=false 为预演。
+	SyncFilenames(ctx context.Context, p domain.Principal, rootID domain.RootID, apply bool) (*domain.FilenameSyncReport, error)
 	Roots(ctx context.Context, p domain.Principal) ([]domain.Root, error)
 	RequestScan(ctx context.Context, p domain.Principal, rootID domain.RootID) (*ScanAccepted, error)
 	Job(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error)

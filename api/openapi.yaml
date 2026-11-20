@@ -650,6 +650,30 @@ paths:
         '204': { description: 已失效 }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /admin/roots/{id}/filename-sync:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [admin]
+      summary: 执行一次文件名 ↔ 自定义标签同步（默认预演；apply=true 才改文件）
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                apply: { type: boolean, default: false, description: "true 时才会重命名源文件；默认只报告" }
+      responses:
+        '200':
+          description: 同步报告（逐条，含跳过原因）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FilenameSyncReport' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
 components:
   securitySchemes:
     sessionCookie:
@@ -965,6 +989,40 @@ components:
         tagId: { type: string }
         affectedCount: { type: integer }
         visibleToCaller: { type: integer }
+    FilenameSyncReport:
+      type: object
+      required: [rootId, apply, scanned, tagged, renamed, skipped, entries]
+      additionalProperties: false
+      properties:
+        rootId: { type: string }
+        apply: { type: boolean }
+        scanned: { type: integer }
+        tagged: { type: integer }
+        renamed: { type: integer }
+        skipped: { type: integer }
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/FilenameSyncEntry' }
+        diagnostics:
+          type: array
+          items: { $ref: '#/components/schemas/Diagnostic' }
+    FilenameSyncEntry:
+      type: object
+      required: [sourceId, oldRelPath, renamed, reason]
+      additionalProperties: false
+      properties:
+        sourceId: { type: string }
+        modelId: { type: string }
+        oldRelPath: { type: string }
+        newRelPath: { type: string }
+        createdTags: { type: array, items: { type: string } }
+        attachedTags: { type: array, items: { type: string } }
+        detachedTags: { type: array, items: { type: string } }
+        renamed: { type: boolean }
+        reason:
+          type: string
+          enum: [UNCHANGED, TAGGED, RENAMED, DISABLED, NO_MODEL, INVALID_NAME, TOO_MANY_TOKENS, TARGET_EXISTS, WRITE_DENIED, RENAME_FAILED, PERSIST_FAILED]
+        detail: { type: string }
     PreviewBinding:
       type: object
       required: [id, packageSourceId, plainSourceId, packageDigest, createdAt]

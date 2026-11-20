@@ -372,3 +372,56 @@ scripts/upgrade-rollback-drill.sh    # 旧形态升库 → 校验 → 幂等 →
 | 7 | `pnpm -C web build` 在干净检出上会因 `ERR_PNPM_IGNORED_BUILDS` 失败 | 发布脚本/镜像构建中断 | `build-release.sh` 自动回退到显式 `tsc`+`vite`；Dockerfile 用显式调用 |
 | 8 | `ymm migrate-to-sqlite` 有实现但没在 `cmd/ymm/main.go` 分派 | 后端回退路径不可用（`未知子命令`，退出码 2） | 未修，见 deployment.md §7 |
 | 9 | systemd 的 `RestrictNamespaces=yes` 会连带关掉沙箱解码 | 未标记可信的根退回“只索引”，容易被误报成预览故障 | 单元文件已注明；要沙箱解码改 `RestrictNamespaces=~user`（未验证） |
+
+---
+
+## 19. 文件名 ↔ 自定义标签同步（ADR 0002）
+
+这个功能会**重命名源目录里的文件**，因此默认关闭、默认只预演。
+
+### 开启
+
+```bash
+# 1) 逐根开启（会重命名该根下的源文件）
+curl -b cookie -X PATCH /api/v1/admin/roots/<rootId> \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
+  -d '{"filenameTags":true}'
+```
+
+### 执行一次同步（先预演）
+
+```bash
+# 预演：只报告，不改文件也不改库
+bin/ymm tags-sync --db-dsn "$YMM_DB_DSN" --data-dir /var/lib/ymm --root /srv/models
+
+# 确认无误后应用
+bin/ymm tags-sync --db-dsn "$YMM_DB_DSN" --data-dir /var/lib/ymm --root /srv/models --apply
+```
+
+也可以用 HTTP（默认同样是预演）：
+
+```bash
+curl -b cookie -X POST /api/v1/admin/roots/<rootId>/filename-sync \
+  -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF" \
+  -d '{"apply":false}'
+```
+
+### 语义（务必看）
+
+| 情况 | 行为 |
+|---|---|
+| 文件名 `aa_bb.ysm` | 给模型补 custom 标签 `aa`、`bb`（已存在的跳过） |
+| 文件名 `bb_aa.ysm` | 首次同步会规范成 `aa_bb.ysm`（词元升序），之后稳定 |
+| 给模型加标签 `cc` | 源文件重命名为 `aa_bb_cc.ysm`（同目录内） |
+| 移除标签 `cc` | 文件名改回 `aa_bb.ysm` |
+| 目标名已存在 | 拒绝覆盖，报告 `TARGET_EXISTS`；标签变更仍生效 |
+| 模型没有 custom 标签 | 文件名保持不动（不会只剩扩展名） |
+| 根未开启同步 | 报告 `DISABLED`，不改任何东西 |
+
+### 运维注意
+
+- **改名会改变源目录内容**：源目录的备份策略必须覆盖这一点（不能假设"只读"）。
+- 同名冲突按文件系统规则判定；大小写不敏感文件系统（Windows/macOS）上 `AA` 与 `aa` 视为同名。
+- 单实例假设：两个实例同时开同一根会互相抢着改名。
+- 审计里查 `source.rename` 可追溯每一次改名。
+- 受限标签（rating 等）**不参与**文件名同步：它们只在库里。

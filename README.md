@@ -47,7 +47,8 @@ bin/ymm serve --sqlite .data/ymm.db --data-dir .data
 | `ymm backup --out x.sql` | 一致性逻辑备份（MariaDB）或 `VACUUM INTO`（SQLite） |
 | `ymm restore --in x.sql` | 恢复（默认先备份现场） |
 | `ymm user-init` | 创建初始管理员（一次性口令） |
-| `ymm migrate-from-sqlite --from old.db` | 把旧 SQLite 数据搬到 MariaDB（含词元回填与校验） |
+| `ymm tags-sync --root <路径> [--apply]` | 文件名 ↔ 自定义标签同步（默认预演；会重命名源文件，需先开启该根） |
+
 
 所有命令都需要存储后端：`--db-dsn` / `YMM_DB_DSN`，或 `--sqlite` / `YMM_SQLITE_PATH`。
 

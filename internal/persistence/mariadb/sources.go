@@ -155,3 +155,35 @@ func (r *sourceRepo) SetStatus(ctx context.Context, id domain.SourceID, status d
 	}
 	return nil
 }
+
+// Rename 更新来源的相对路径（文件名同步改名后调用，ADR 0002）。
+//
+// 只写 rel_path 与 updated_at：ID / created_at / generation / digest 必须原样保留，
+// 否则模型、标签与审核记录会跟着错位（ADR 0002 §决策 4 的反面）。
+//
+// 方言说明：rel_path_hash 是 STORED 生成列，改 rel_path 时由 MariaDB 自动重算，
+// 因此唯一键 uk_sources_root_path(root_id, rel_path_hash) 会在同一条 UPDATE 上生效——
+// 不需要（也不能）显式写生成列。
+//
+// 单条 UPDATE 即可表达三种结果：
+//   - 0 行匹配（ClientFoundRows 下即「匹配」行数为 0）→ 来源不存在，返回 domain.ErrNotFound；
+//   - 撞唯一键（1062/1586）→ 同根下目标路径已被另一来源占用，返回
+//     domain.ErrPreconditionFailed（不是 500：调用方据此把文件改回去）；
+//   - 目标与当前路径相同 → 匹配 1 行、无冲突，天然幂等，视为成功。
+//
+// 失败时该行不会留下部分写入，原路径保持不变。
+func (r *sourceRepo) Rename(ctx context.Context, id domain.SourceID, newRelPath string, now time.Time) error {
+	res, err := r.q.ExecContext(ctx,
+		`UPDATE sources SET rel_path = ?, updated_at = ? WHERE id = ?`,
+		newRelPath, micro(now), id)
+	if err != nil {
+		if isDuplicateKey(err) {
+			return domain.ErrPreconditionFailed
+		}
+		return fmt.Errorf("mariadb: rename source: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}

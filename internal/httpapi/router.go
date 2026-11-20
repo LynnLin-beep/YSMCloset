@@ -50,6 +50,7 @@ var routeSpecs = []routeSpec{
 	{method: http.MethodGet, path: "/admin/roots", bind: func(s *server) http.HandlerFunc { return s.roots }},
 	{method: http.MethodPost, path: "/admin/roots", bind: func(s *server) http.HandlerFunc { return s.createRoot }},
 	{method: http.MethodPatch, path: "/admin/roots/{id}", bind: func(s *server) http.HandlerFunc { return s.patchRoot }},
+	{method: http.MethodPost, path: "/admin/roots/{id}/filename-sync", bind: func(s *server) http.HandlerFunc { return s.filenameSync }},
 	{method: http.MethodPost, path: "/admin/roots/{id}/scans", bind: func(s *server) http.HandlerFunc { return s.requestScan }},
 	{method: http.MethodGet, path: "/admin/jobs/{id}", bind: func(s *server) http.HandlerFunc { return s.jobStatus }},
 	{method: http.MethodGet, path: "/admin/jobs/{id}/events", bind: func(s *server) http.HandlerFunc { return s.jobEvents }},

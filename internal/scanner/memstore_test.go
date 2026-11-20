@@ -290,3 +290,40 @@ func (r *stubRoots) SetTrusted(ctx context.Context, id domain.RootID, trusted bo
 	r.store.roots[id] = root
 	return nil
 }
+
+// SetFilenameTags 更新内存中的文件名同步开关（测试 stub）。
+func (r *stubRoots) SetFilenameTags(ctx context.Context, id domain.RootID, enabled bool) error {
+	root, ok := r.store.roots[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	root.FilenameTags = enabled
+	r.store.roots[id] = root
+	return nil
+}
+
+// Rename 更新内存中的相对路径（测试 stub）；同根冲突返回 ErrPreconditionFailed。
+func (r *stubSources) Rename(ctx context.Context, id domain.SourceID, newRelPath string, now time.Time) error {
+	var (
+		found domain.Source
+		key   string
+	)
+	for k, v := range r.store.sources {
+		if v.ID == id {
+			found, key = v, k
+			break
+		}
+	}
+	if key == "" {
+		return domain.ErrNotFound
+	}
+	newKey := sourceKey(found.RootID, newRelPath)
+	if _, exists := r.store.sources[newKey]; exists {
+		return domain.ErrPreconditionFailed
+	}
+	delete(r.store.sources, key)
+	found.RelPath = newRelPath
+	found.UpdatedAt = now
+	r.store.sources[newKey] = found
+	return nil
+}

@@ -67,6 +67,8 @@ func main() {
 		err = runUserInit(args)
 	case "migrate-from-sqlite":
 		err = runMigrateFromSQLite(args)
+	case "tags-sync":
+		err = runTagsSync(args)
 	case "migrate-to-sqlite":
 		err = runMigrateToSQLite(args)
 	case "-h", "--help", "help":
@@ -97,6 +99,7 @@ func usage() {
   user-init  创建初始管理员（打印一次性口令）
   migrate-from-sqlite  SQLite → MariaDB（支持 --checkpoint 续跑、--since 追加审计）
   migrate-to-sqlite    MariaDB → SQLite（回滚路径）
+  tags-sync            文件名 ↔ 自定义标签同步（默认预演，--apply 才改文件）
 
 `)
 }

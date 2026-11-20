@@ -552,15 +552,17 @@ func (s *server) mergeTags(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// rootTrustBody 是 PATCH /admin/roots/{id} 的请求体。
-type rootTrustBody struct {
-	Trusted *bool `json:"trusted"`
+// rootSettingsBody 是 PATCH /admin/roots/{id} 的请求体。
+//
+// 两个字段都可选，但至少要给一个；同时给两个就都改（各写一条审计）。
+type rootSettingsBody struct {
+	Trusted      *bool `json:"trusted"`
+	FilenameTags *bool `json:"filenameTags"`
 }
 
-// patchRoot 处理 PATCH /admin/roots/{id}：变更根目录可信标记（管理员）。
+// patchRoot 处理 PATCH /admin/roots/{id}：变更根目录的可信标记与文件名同步开关（管理员）。
 //
-// 置 trusted=true 意味着允许在沙箱不可用时解码该根内容，属安全相关授权：
-// 用例层会写审计，前端与会话无法绕过。
+// 两件事都是安全/破坏性相关的授权，用例层都会写审计，前端与会话无法绕过。
 func (s *server) patchRoot(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principal(w, r)
 	if !ok {
@@ -571,18 +573,26 @@ func (s *server) patchRoot(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, domain.ErrNotFound)
 		return
 	}
-	var body rootTrustBody
+	var body rootSettingsBody
 	if err := s.decodeBody(w, r, &body); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if body.Trusted == nil {
+	if body.Trusted == nil && body.FilenameTags == nil {
 		s.fail(w, r, invalid("trusted", "REQUIRED"))
 		return
 	}
-	if err := s.svc.SetRootTrusted(r.Context(), *p, id, *body.Trusted); err != nil {
-		s.fail(w, r, err)
-		return
+	if body.Trusted != nil {
+		if err := s.svc.SetRootTrusted(r.Context(), *p, id, *body.Trusted); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	if body.FilenameTags != nil {
+		if err := s.svc.SetRootFilenameTags(r.Context(), *p, id, *body.FilenameTags); err != nil {
+			s.fail(w, r, err)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

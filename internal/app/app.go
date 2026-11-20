@@ -87,38 +87,40 @@ func DefaultConfig() Config {
 
 // Deps 是组装依赖。除 Preview/Scanner/Queue 可暂缺外，其余为必需。
 type Deps struct {
-	Store      Store
-	Clock      Clock
-	IDs        IDGen
-	Auth       Authenticator
-	Authorizer Authorizer
-	Catalog    CatalogEditor
-	Planner    QueryPlanner
-	Hasher     PasswordHasher
-	Bindings   BindingRepo
-	Preview    PreviewStore
-	Scanner    Scanner
-	Queue      JobQueue
-	Config     Config
-	Logger     *slog.Logger
+	Store        Store
+	Clock        Clock
+	IDs          IDGen
+	Auth         Authenticator
+	Authorizer   Authorizer
+	Catalog      CatalogEditor
+	Planner      QueryPlanner
+	Hasher       PasswordHasher
+	Bindings     BindingRepo
+	FilenameSync FilenameSyncer
+	Preview      PreviewStore
+	Scanner      Scanner
+	Queue        JobQueue
+	Config       Config
+	Logger       *slog.Logger
 }
 
 // App 实现 Service。所有用例自行完成授权判定（设计稿 §4.2）。
 type App struct {
-	store      Store
-	clock      Clock
-	ids        IDGen
-	auth       Authenticator
-	authorizer Authorizer
-	catalog    CatalogEditor
-	planner    QueryPlanner
-	bindings   BindingRepo
-	hasher     PasswordHasher
-	preview    PreviewStore
-	scanner    Scanner
-	queue      JobQueue
-	cfg        Config
-	log        *slog.Logger
+	store        Store
+	clock        Clock
+	ids          IDGen
+	auth         Authenticator
+	authorizer   Authorizer
+	catalog      CatalogEditor
+	planner      QueryPlanner
+	bindings     BindingRepo
+	filenameSync FilenameSyncer
+	hasher       PasswordHasher
+	preview      PreviewStore
+	scanner      Scanner
+	queue        JobQueue
+	cfg          Config
+	log          *slog.Logger
 }
 
 // 编译期断言：App 必须实现 Service。
@@ -160,20 +162,21 @@ func New(d Deps) (*App, error) {
 		d.Logger = slog.Default()
 	}
 	return &App{
-		store:      d.Store,
-		clock:      d.Clock,
-		ids:        d.IDs,
-		auth:       d.Auth,
-		authorizer: d.Authorizer,
-		catalog:    d.Catalog,
-		planner:    d.Planner,
-		bindings:   d.Bindings,
-		hasher:     d.Hasher,
-		preview:    d.Preview,
-		scanner:    d.Scanner,
-		queue:      d.Queue,
-		cfg:        d.Config,
-		log:        d.Logger,
+		store:        d.Store,
+		clock:        d.Clock,
+		ids:          d.IDs,
+		auth:         d.Auth,
+		authorizer:   d.Authorizer,
+		catalog:      d.Catalog,
+		planner:      d.Planner,
+		bindings:     d.Bindings,
+		filenameSync: d.FilenameSync,
+		hasher:       d.Hasher,
+		preview:      d.Preview,
+		scanner:      d.Scanner,
+		queue:        d.Queue,
+		cfg:          d.Config,
+		log:          d.Logger,
 	}, nil
 }
 
@@ -191,4 +194,14 @@ func (a *App) audit(ctx context.Context, tx Tx, p domain.Principal, action, obje
 		Detail:      detail,
 		At:          domain.Time(a.clock.Now()),
 	})
+}
+
+// FilenameSyncer 是「文件名 ↔ 自定义标签」同步端口（由 internal/scanner 实现）。
+//
+// 放在 app 侧是为了让用例层可以：
+//   - 提供管理员触发的整根同步（SyncRoot）；
+//   - 在标签变更后自动重命名该模型的源文件（SyncModel）。
+type FilenameSyncer interface {
+	SyncRoot(ctx context.Context, rootID domain.RootID, apply bool) (domain.FilenameSyncReport, error)
+	SyncModel(ctx context.Context, modelID domain.ModelID) (domain.FilenameSyncEntry, error)
 }

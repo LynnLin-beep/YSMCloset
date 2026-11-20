@@ -195,19 +195,20 @@ func Build(opts Options) (*Runtime, error) {
 	cat := catalog.New(catalog.Deps{Clock: clock, Visibility: catalogVisibility{eval: evaluator}})
 
 	application, err := app.New(app.Deps{
-		Store:      store,
-		Clock:      clock,
-		IDs:        ids,
-		Auth:       authenticator,
-		Authorizer: authorizer{eval: evaluator},
-		Catalog:    cat,
-		Planner:    planner{parser: search.NewParser(), codec: search.NewCodec()},
-		Preview:    &previewStore{root: cacheRoot},
-		Scanner:    scannerAdapter{inner: sc},
-		Queue:      queueAdapter{inner: queue},
-		Hasher:     hasher,
-		Bindings:   db.Bindings(),
-		Logger:     log,
+		Store:        store,
+		Clock:        clock,
+		IDs:          ids,
+		Auth:         authenticator,
+		Authorizer:   authorizer{eval: evaluator},
+		Catalog:      cat,
+		Planner:      planner{parser: search.NewParser(), codec: search.NewCodec()},
+		Preview:      &previewStore{root: cacheRoot},
+		Scanner:      scannerAdapter{inner: sc},
+		Queue:        queueAdapter{inner: queue},
+		Hasher:       hasher,
+		Bindings:     db.Bindings(),
+		FilenameSync: filenameSyncAdapter{inner: sc},
+		Logger:       log,
 	})
 	if err != nil {
 		_ = db.Close()
@@ -509,4 +510,15 @@ func openStore(opts Options) (Store, error) {
 	default:
 		return nil, errors.New("wire: 需要存储后端：设置 DSN（MariaDB）或 SQLitePath（SQLite 备选）")
 	}
+}
+
+// filenameSyncAdapter 把 scanner 的文件名同步能力接到 app.FilenameSyncer 端口。
+type filenameSyncAdapter struct{ inner *scanner.Scanner }
+
+func (a filenameSyncAdapter) SyncRoot(ctx context.Context, rootID domain.RootID, apply bool) (domain.FilenameSyncReport, error) {
+	return a.inner.SyncFilenames(ctx, rootID, apply)
+}
+
+func (a filenameSyncAdapter) SyncModel(ctx context.Context, modelID domain.ModelID) (domain.FilenameSyncEntry, error) {
+	return a.inner.SyncModel(ctx, modelID)
 }

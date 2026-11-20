@@ -1,0 +1,400 @@
+package scanner
+
+// 文件名 ↔ 自定义标签双向同步（ADR 0002）。
+//
+// 与对账共用**同一条按根互斥锁**：否则对账可能看到「旧路径消失 + 新路径出现」，
+// 把它当成删除 + 新增，导致模型 ID 变化、标签与审核记录错位。
+//
+// 顺序固定为「先文件、后数据库」：数据库更新失败时把文件改回原名，
+// 避免出现「文件改了但库没改」的悬空状态。
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/filenametags"
+	"github.com/ysm-model-manager/ymm/internal/textnorm"
+)
+
+// FileNameSyncPolicy 返回本包使用的同步策略。
+//
+// 只同步 custom 标签（ADR 0002 §2）：author/work/character/rating 有语义约束，
+// 塞进文件名会把语义搅乱。
+func FileNameSyncPolicy() filenametags.Policy { return filenametags.DefaultPolicy() }
+
+// SyncFilenames 对某个根做一次文件名 ↔ 标签同步。
+//
+// apply=false 时是**预演**：只读、不做任何写入，报告里照样给出「将会创建/附加/改名」。
+func (s *Scanner) SyncFilenames(ctx context.Context, rootID domain.RootID, apply bool) (domain.FilenameSyncReport, error) {
+	release, err := s.locks.acquire(ctx, rootID)
+	if err != nil {
+		return domain.FilenameSyncReport{}, err
+	}
+	defer release()
+
+	report := domain.FilenameSyncReport{RootID: rootID, Apply: apply, Entries: []domain.FilenameSyncEntry{}}
+
+	var (
+		root    *domain.Root
+		sources []domain.Source
+	)
+	if err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		r, err := tx.Roots().Get(ctx, rootID)
+		if err != nil {
+			return err
+		}
+		root = r
+		srcs, err := tx.Sources().ListByRoot(ctx, rootID)
+		if err != nil {
+			return err
+		}
+		sources = srcs
+		return nil
+	}); err != nil {
+		return report, err
+	}
+
+	if !root.FilenameTags {
+		report.Diagnostics = append(report.Diagnostics, domain.Diagnostic{
+			Code:    string(domain.FilenameSyncDisabled),
+			Message: "该根未开启文件名同步（roots.filename_tags=0）；如需启用请由管理员开启",
+		})
+		return report, nil
+	}
+	if st, statErr := os.Stat(root.Path); statErr != nil || !st.IsDir() {
+		report.Diagnostics = append(report.Diagnostics, domain.Diagnostic{
+			Code:    string(domain.FilenameSyncWriteDenied),
+			Message: "根目录不可访问",
+		})
+		return report, nil
+	}
+
+	policy := FileNameSyncPolicy()
+	for _, src := range sources {
+		if src.Status == domain.SourceMissing {
+			// 已缺失的来源不参与同步：改名一个不存在的文件没有意义。
+			continue
+		}
+		report.Scanned++
+		entry, err := s.syncOne(ctx, root, src, policy, apply, true)
+		if err != nil {
+			return report, err
+		}
+		report.Entries = append(report.Entries, entry)
+		switch entry.Reason {
+		case domain.FilenameSyncTagged:
+			report.Tagged++
+		case domain.FilenameSyncRenamed:
+			report.Renamed++
+		case domain.FilenameSyncUnchanged:
+			// 既未补标签也未改名：不计入 Skipped，也不计入动作数。
+		default:
+			report.Skipped++
+		}
+	}
+	return report, nil
+}
+
+// syncOne 处理单个来源。
+func (s *Scanner) syncOne(ctx context.Context, root *domain.Root, src domain.Source, policy filenametags.Policy, apply bool, fromFilename bool) (domain.FilenameSyncEntry, error) {
+	entry := domain.FilenameSyncEntry{SourceID: src.ID, OldRelPath: src.RelPath, Reason: domain.FilenameSyncUnchanged}
+
+	base := path.Base(src.RelPath)
+	name, err := filenametags.Parse(policy, base)
+	if err != nil {
+		entry.Reason = domain.FilenameSyncInvalidName
+		entry.Detail = err.Error()
+		return entry, nil
+	}
+
+	// 1) 读模型与现有标签（只读事务）。
+	var (
+		model *domain.Model
+		tags  []domain.Tag
+	)
+	if err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		m, err := tx.Models().BySource(ctx, src.ID)
+		if err != nil {
+			return err
+		}
+		model = m
+		t, err := tx.Models().TagsForModel(ctx, m.ID)
+		if err != nil {
+			return err
+		}
+		tags = t
+		return nil
+	}); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			entry.Reason = domain.FilenameSyncNoModel
+			entry.Detail = "来源尚未 ingest，先完成一次扫描/解析"
+			return entry, nil
+		}
+		return entry, err
+	}
+	entry.ModelID = model.ID
+
+	// 2) 文件名 → 标签（**只**在整根扫描方向执行）。
+	//
+	// 标签变更触发的同步（SyncModel）绝不能走这一步：否则"移除 cc"会先被
+	// 文件名里的 cc 加回来，文件永远改不回 aa_bb（实测自锁）。
+	if fromFilename {
+		created, attached, attachErr := s.attachFilenameTags(ctx, model.ID, name.Stems, tags, policy, apply)
+		if attachErr != nil {
+			return entry, attachErr
+		}
+		entry.CreatedTags = created
+		entry.AttachedTags = attached
+		if len(created) > 0 || len(attached) > 0 {
+			entry.Reason = domain.FilenameSyncTagged
+			// 附加后重新读标签，保证下一步的"应有词元"包含刚加的。
+			if err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				t, err := tx.Models().TagsForModel(ctx, model.ID)
+				if err != nil {
+					return err
+				}
+				tags = t
+				return nil
+			}); err != nil {
+				return entry, err
+			}
+		}
+	}
+	// 3) 标签 → 文件名：按当前 custom 标签重算应有词元，必要时改名。
+	desired := filenametags.DesiredTokens(policy, tags)
+	if len(desired) == 0 {
+		// 没有自定义标签时不把文件名掏空（否则会把 aa_bb.ysm 变成 .ysm）。
+		return entry, nil
+	}
+	target := joinName(desired, name.Ext)
+	if target == base {
+		return entry, nil
+	}
+	entry.NewRelPath = path.Join(path.Dir(src.RelPath), target)
+	if path.Dir(src.RelPath) == "." {
+		entry.NewRelPath = target
+	}
+
+	if !apply {
+		entry.Reason = domain.FilenameSyncRenamed
+		entry.Detail = "预演：未改文件"
+		return entry, nil
+	}
+
+	if err := s.renameSource(ctx, root, src, model, entry.OldRelPath, entry.NewRelPath); err != nil {
+		var reasonErr *fileNameSyncError
+		if errors.As(err, &reasonErr) {
+			entry.Reason = reasonErr.reason
+			entry.Detail = reasonErr.Error()
+			entry.NewRelPath = ""
+			return entry, nil
+		}
+		return entry, err
+	}
+	entry.Renamed = true
+	entry.Reason = domain.FilenameSyncRenamed
+	return entry, nil
+}
+
+// attachFilenameTags 为文件名词元准备并附加 custom 标签。
+//
+// 返回新建的标签规范名与本次新附加的标签规范名（都已排序）。
+func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID, stems []string, existing []domain.Tag, policy filenametags.Policy, apply bool) (created, attached []string, err error) {
+	if len(stems) == 0 {
+		return nil, nil, nil
+	}
+	have := map[string]bool{}
+	for _, t := range existing {
+		if t.Type == domain.TagCustom {
+			have[textnorm.Normalize(t.Canonical)] = true
+		}
+	}
+
+	tokenSet := map[string]bool{}
+	for _, stem := range stems {
+		canonical, convErr := filenametags.TokenFromTagName(policy, stem)
+		if convErr != nil {
+			// 不合规的词元不参与同步（ADR §3），由调用方报告。
+			continue
+		}
+		key := textnorm.Normalize(canonical)
+		if tokenSet[key] {
+			continue
+		}
+		tokenSet[key] = true
+		if have[key] {
+			continue
+		}
+		attached = append(attached, canonical)
+	}
+	sort.Strings(attached)
+	if len(attached) == 0 {
+		return nil, nil, nil
+	}
+	if !apply {
+		// 预演：不创建/不附加，直接报告"将会"。
+		return nil, attached, nil
+	}
+
+	err = s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		ids := make([]domain.TagID, 0, len(attached))
+		for _, name := range attached {
+			canonical := textnorm.Normalize(name)
+			tag, getErr := tx.Tags().ByCanonical(ctx, domain.TagCustom, canonical)
+			if getErr != nil {
+				if !errors.Is(getErr, domain.ErrNotFound) {
+					return getErr
+				}
+				newTag := domain.Tag{
+					ID:        domain.TagID(s.ids.NewID("tag")),
+					Type:      domain.TagCustom,
+					Name:      name,
+					Canonical: canonical,
+				}
+				if createErr := tx.Tags().Create(ctx, newTag); createErr != nil {
+					return createErr
+				}
+				created = append(created, canonical)
+				ids = append(ids, newTag.ID)
+				continue
+			}
+			ids = append(ids, tag.ID)
+		}
+		m, getErr := tx.Models().Get(ctx, modelID)
+		if getErr != nil {
+			return getErr
+		}
+		_, patchErr := tx.Models().PatchMetadata(ctx, modelID, m.RowVersion, domain.MetadataPatch{AddTags: ids}, domain.Time(s.clock.Now()))
+		return patchErr
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(created)
+	return created, attached, nil
+}
+
+// fileNameSyncError 携带"预期内的失败原因"（冲突/不可写等），由 syncOne 转成报告条目。
+type fileNameSyncError struct {
+	reason domain.FilenameSyncReason
+	msg    string
+}
+
+func (e *fileNameSyncError) Error() string { return e.msg }
+
+// renameSource 执行「改文件 → 改数据库 → 审计」，失败时把文件改回去。
+func (s *Scanner) renameSource(ctx context.Context, root *domain.Root, src domain.Source, model *domain.Model, oldRel, newRel string) error {
+	oldAbs := filepath.Join(root.Path, filepath.FromSlash(oldRel))
+	newAbs := filepath.Join(root.Path, filepath.FromSlash(newRel))
+
+	// 目标已存在（含大小写不敏感冲突）→ 拒绝，绝不覆盖。
+	if _, err := os.Stat(newAbs); err == nil {
+		return &fileNameSyncError{reason: domain.FilenameSyncTargetExists, msg: "目标文件名已存在，拒绝覆盖"}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return &fileNameSyncError{reason: domain.FilenameSyncWriteDenied, msg: "无法检查目标路径: " + err.Error()}
+	}
+	// 同目录内改名；不跨目录（跨目录属于移动，不在本功能范围）。
+	if path.Dir(oldRel) != path.Dir(newRel) {
+		return &fileNameSyncError{reason: domain.FilenameSyncRenameFailed, msg: "目标与源不在同一目录"}
+	}
+
+	if err := os.Rename(oldAbs, newAbs); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return &fileNameSyncError{reason: domain.FilenameSyncWriteDenied, msg: "根目录不可写: " + err.Error()}
+		}
+		return &fileNameSyncError{reason: domain.FilenameSyncRenameFailed, msg: "改文件名失败: " + err.Error()}
+	}
+
+	now := domain.Time(s.clock.Now())
+	persistErr := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Sources().Rename(ctx, src.ID, newRel, now); err != nil {
+			return err
+		}
+		// 重新读模型：上一步"补标签"已经把 row_version 推进过，
+		// 用进入本函数时读到的版本会必然 412（这里踩过）。
+		fresh, err := tx.Models().Get(ctx, model.ID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Models().PatchMetadata(ctx, fresh.ID, fresh.RowVersion, domain.MetadataPatch{
+			DisplayName: strPtr(path.Base(newRel)),
+		}, now); err != nil {
+			return err
+		}
+		return tx.Audit().Append(ctx, domain.AuditEvent{
+			ID:         domain.AuditEventID(s.ids.NewID("aud")),
+			Action:     "source.rename",
+			ObjectType: "source",
+			ObjectID:   string(src.ID),
+			Detail:     oldRel + " → " + newRel,
+			At:         now,
+		})
+	})
+	if persistErr != nil {
+		// 回滚文件：宁可保持"什么都没发生"，也不要留下库/文件不一致。
+		if rbErr := os.Rename(newAbs, oldAbs); rbErr != nil {
+			return fmt.Errorf("scanner: 数据库更新失败(%v)，且回滚文件名也失败(%v)：请人工检查 %s", persistErr, rbErr, newAbs)
+		}
+		if errors.Is(persistErr, domain.ErrPreconditionFailed) {
+			return &fileNameSyncError{reason: domain.FilenameSyncTargetExists, msg: "数据库里同路径已存在（并发改名？），已回滚文件名"}
+		}
+		return &fileNameSyncError{reason: domain.FilenameSyncPersistFailed, msg: persistErr.Error()}
+	}
+	return nil
+}
+
+// joinName 把词元与扩展名拼回文件名。
+func joinName(tokens []string, ext string) string {
+	return strings.Join(tokens, FileNameSyncPolicy().Separator) + ext
+}
+
+func strPtr(s string) *string { return &s }
+
+// SyncModel 对单个模型做一次「标签 → 文件名」同步（供标签变更后自动改名）。
+//
+// 只在模型所属根开启 filename_tags 时动作；未开启时返回 Unchanged（不是错误）。
+func (s *Scanner) SyncModel(ctx context.Context, modelID domain.ModelID) (domain.FilenameSyncEntry, error) {
+	var (
+		root *domain.Root
+		src  *domain.Source
+	)
+	if err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		m, err := tx.Models().Get(ctx, modelID)
+		if err != nil {
+			return err
+		}
+		s0, err := tx.Sources().Get(ctx, m.SourceID)
+		if err != nil {
+			return err
+		}
+		r, err := tx.Roots().Get(ctx, s0.RootID)
+		if err != nil {
+			return err
+		}
+		root, src = r, s0
+		return nil
+	}); err != nil {
+		return domain.FilenameSyncEntry{ModelID: modelID, Reason: domain.FilenameSyncNoModel}, err
+	}
+	if !root.FilenameTags {
+		return domain.FilenameSyncEntry{ModelID: modelID, Reason: domain.FilenameSyncDisabled, OldRelPath: src.RelPath}, nil
+	}
+
+	release, err := s.locks.acquire(ctx, root.ID)
+	if err != nil {
+		return domain.FilenameSyncEntry{}, err
+	}
+	defer release()
+	// 标签变更路径只做"标签 → 文件名"。
+	// 若这里也做"文件名 → 标签"，刚摘掉的标签会被（尚未改名的）文件名立刻加回来，
+	// 形成自锁：移除 cc → 同步先看到文件名里的 cc 又加回 → 永远改不回 aa_bb。
+	return s.syncOne(ctx, root, *src, FileNameSyncPolicy(), true, false)
+}

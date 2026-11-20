@@ -132,6 +132,10 @@ func (a *App) PatchModel(ctx context.Context, p domain.Principal, id domain.Mode
 	if err != nil {
 		return nil, err
 	}
+	// 标签变了：若该根开启了文件名同步，按标签重命名源文件（失败不影响已提交的标签）。
+	if len(patch.AddTags) > 0 || len(patch.RemoveTags) > 0 {
+		a.syncModelFilename(ctx, id)
+	}
 	return out, nil
 }
 
@@ -151,6 +155,12 @@ func (a *App) BulkTag(ctx context.Context, p domain.Principal, req BulkTagReques
 	})
 	if err != nil {
 		return nil, err
+	}
+	// 批量打了标签：逐个尝试文件名同步（同一根是否开启由同步层判断）。
+	if len(req.AddTags) > 0 || len(req.RemoveTags) > 0 {
+		for _, item := range req.Items {
+			a.syncModelFilename(ctx, item.ModelID)
+		}
 	}
 	return out, nil
 }

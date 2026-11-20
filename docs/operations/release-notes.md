@@ -304,3 +304,52 @@ BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
   **不是 CDC**）；
 - 修掉两个会静默丢数据的 bug：迁移丢 `roots.trusted`；MySQL 驱动把文本读成 `[]byte`
   导致 SQLite 里落成 BLOB、主键约束失效。
+
+---
+
+# 文件名 ↔ 自定义标签双向同步（2026-11-21）
+
+## 19. 新能力
+
+用户要求：扫描文件名自动补标签；给模型加标签后自动重命名源文件。
+这**覆盖**了设计稿"源目录只读"的原则，决策与边界见
+[`docs/adr/0002-filename-tag-sync.md`](../adr/0002-filename-tag-sync.md)。
+
+| 方向 | 触发 | 行为 |
+|---|---|---|
+| 文件名 → 标签 | `ymm tags-sync`（整根扫描） | `aa_bb.ysm` → 补 custom 标签 `aa`、`bb`；已存在的跳过 |
+| 标签 → 文件名 | 模型标签变更（PATCH / 批量打标） | 加 `cc` → `aa_bb.ysm` 改名成 `aa_bb_cc.ysm`；移除则改回 |
+
+安全边界：
+
+- **逐根 opt-in**（`roots.filename_tags`，默认 0）：未开启的根绝不改名；
+- **默认预演**：CLI 必须 `--apply`、HTTP 必须 `apply=true` 才动文件；
+- 目标名已存在 → 拒绝覆盖并报告 `TARGET_EXISTS`；
+- 数据库更新失败 → **把文件改回原名**，不留"文件改了库没改"的悬空状态；
+- 改名写审计 `source.rename`（old → new），开关写 `root.filename_tags`；
+- 受限标签（年龄分级等）不参与，只同步 custom。
+
+## 20. 实现与证据
+
+- 新增 `internal/filenametags`（解析/构建/策略，80 条纯逻辑用例 + 幂等网格）；
+- 持久层：`roots.filename_tags` 列（MariaDB 0003 / SQLite 0005）+ `Sources.Rename`
+  （冲突 → `ErrPreconditionFailed`，不改 ID/CreatedAt）；
+- `internal/scanner/filenames.go`：与对账共用按根锁；先改文件、再改库、失败回滚文件；
+- 应用层：`SetRootFilenameTags` / `SyncFilenames` 用例 + 标签变更后自动改名钩子；
+- CLI `ymm tags-sync`（默认预演）、HTTP `POST /admin/roots/{id}/filename-sync`、
+  `PATCH /admin/roots/{id}` 支持 `filenameTags`；
+- 验收（`tests/acceptance`，真文件 + 真 HTTP + 真改名）：
+  - 预演不写库不改文件 → 应用后补标签并把 `bb_aa` 规范成 `aa_bb` → 二次同步零改动；
+  - 加 `cc` → 目录改名 `aa_bb_cc`、显示名跟随、审计可查；移除 `cc` → 改回 `aa_bb`；
+  - 目标名冲突 → 拒绝并报告，文件保持不变；
+  - 根未开启 → `DISABLED`、文件不变；
+  - CLI 实测：`zz_yy`（预演显示 TAGGED）→ `--apply` 后目录变成 `yy_zz`。
+
+## 21. 已知限制
+
+1. **首次同步会规范化词元顺序**（`zz_yy` → `yy_zz`），可能改动用户原来的词序；
+2. 模型没有任何 custom 标签时，文件名保持不动（不会只剩扩展名）；
+3. 改名只在同目录内；跨目录移动、按标签分目录归档不在本次范围；
+4. 不做大小写不敏感文件系统的压力测试（仅按小写规范化比较冲突）；
+5. Web 管理界面尚未提供"开关 + 同步"按钮，目前用 CLI 或 HTTP（`/admin/roots/{id}/filename-sync`）；
+6. 两个实例同时开同一根会互相抢着改名（与设计稿"单实例持有源目录"的限制一致）。
