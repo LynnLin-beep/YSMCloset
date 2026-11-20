@@ -8,11 +8,8 @@ package parity
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math/rand"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -20,13 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-sql-driver/mysql"
-
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
 	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
 	"github.com/ysm-model-manager/ymm/internal/search"
+	"github.com/ysm-model-manager/ymm/tests/testdb"
 )
 
 // backend 是一个已打开、已迁移、空的存储实现。
@@ -56,55 +52,15 @@ func openSQLite(t *testing.T) app.Store {
 
 func openMariaDB(t *testing.T) app.Store {
 	t.Helper()
-	admin := os.Getenv("YMM_DB_ADMIN_DSN")
-	base := os.Getenv("YMM_DB_DSN")
-	if admin == "" || base == "" {
-		t.Fatalf("需要 MariaDB：先跑 scripts/mariadb.sh start && scripts/mariadb.sh initdb，并设置 YMM_DB_DSN / YMM_DB_ADMIN_DSN")
-	}
-	name := fmt.Sprintf("ymm_parity_%d", rand.Int63())
-	adminDB, err := sql.Open("mysql", admin)
-	if err != nil {
-		t.Fatalf("admin open: %v", err)
-	}
-	defer adminDB.Close()
-	if _, err := adminDB.Exec("CREATE DATABASE `" + name + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"); err != nil {
-		t.Fatalf("create parity db: %v", err)
-	}
-	// 普通用户默认没有新库权限：必须显式授权（unix socket 下服务端看到的 host 是 localhost）。
-	user := mysqlUser(t, base)
-	if _, err := adminDB.Exec("GRANT ALL PRIVILEGES ON `" + name + "`.* TO `" + user + "`@'localhost'"); err != nil {
-		t.Fatalf("grant parity db to %s: %v", user, err)
-	}
-	dsn := replaceDBName(base, name)
-	db, err := mariadb.Open(dsn)
+	db, err := mariadb.Open(testdb.Create(t))
 	if err != nil {
 		t.Fatalf("mariadb open: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = db.Close()
-		cleanupDB, cerr := sql.Open("mysql", admin)
-		if cerr == nil {
-			_, _ = cleanupDB.Exec("DROP DATABASE IF EXISTS `" + name + "`")
-			_ = cleanupDB.Close()
-		}
-	})
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
 // replaceDBName 把 DSN 里的库名替换成 name。
-func replaceDBName(dsn, name string) string {
-	// 形如 user:pass@unix(/sock)/dbname?params 或 .../dbname
-	slash := strings.LastIndex(dsn, "/")
-	if slash < 0 {
-		return dsn
-	}
-	head := dsn[:slash+1]
-	rest := dsn[slash+1:]
-	if i := strings.Index(rest, "?"); i >= 0 {
-		return head + name + rest[i:]
-	}
-	return head + name
-}
 
 // snapshot 是可比较的行为快照。
 type snapshot struct {
@@ -599,17 +555,6 @@ func containsErr(err, target error) bool {
 }
 
 // mysqlUser 从 DSN 里取出用户名（GRANT 语句需要它）。
-func mysqlUser(t *testing.T, dsn string) string {
-	t.Helper()
-	cfg, err := mysql.ParseDSN(dsn)
-	if err != nil {
-		t.Fatalf("parse base DSN: %v", err)
-	}
-	if cfg.User == "" {
-		t.Fatal("YMM_DB_DSN 里没有用户名")
-	}
-	return cfg.User
-}
 
 // TestScenarioHasExpectedSemantics 用**独立于实现**的期望值锚定语义，
 // 防止「两个后端都算错成一样」的假通过（等价性本身不能证明正确性）。

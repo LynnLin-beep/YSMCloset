@@ -57,3 +57,25 @@
 2. `internal/persistence/mariadb` 与 SQLite 版**语义对等**，用跨适配器一致性测试锁定（同数据、同查询、同结果集）。
 3. `internal/wire` 切换到 MariaDB；SQLite 适配器保留一个版本周期并标注弃用，之后删除（需另行确认）。
 4. 旧 SQLite 数据迁移工具（表→表 + 词元回填）放在 `cmd/ymm migrate-from-sqlite`（后续里程碑，未在本 ADR 一次性完成）。
+
+## 补充决定（2026-11-20，用户确认）
+
+1. **SQLite 保留为可配置的备选后端**，不是"待删除的遗留代码"：
+   `wire.Options` 同时接受 `DSN`（MariaDB，默认）与 `SQLitePath`（备选），
+   选择规则集中在 `wire.openStore`：
+   - 显式 `--db-dsn` / `--sqlite` 优先于环境变量；
+   - 两个显式参数互斥（同时给是配置错误，不做"悄悄选一个"）；
+   - 都没有则报错，不做隐式默认。
+   用途：单文件部署、离线环境、以及 `tests/parity` 的参照实现。
+
+2. **提供 `ymm migrate-from-sqlite`**（`internal/migrate`）：
+   - 显式列映射（`groups`→`user_groups`、`settings.key`→`setting_key`）；
+   - 迁移中用 `SET FOREIGN_KEY_CHECKS=0` 处理 `models ↔ model_revisions` 的互相引用，
+     提交后用孤儿检查证明完整性；
+   - 迁移后 `ReindexAll` 回填 `model_terms`（词元是新概念，不搬就没有检索）；
+   - **默认不迁移会话**（避免旧实例的登录态继续有效），`--include-sessions` 可显式开启；
+   - 校验：逐表计数 + 孤儿检查 + 模型词元齐备，任一不符即失败；
+   - `--dry-run` 只统计，`--force` 才允许写非空目标。
+
+3. 两套 SQL 的长期漂移风险由 `tests/parity`（同数据同操作、快照全等）与
+   `TestScenarioHasExpectedSemantics`（独立期望值）共同兜住。

@@ -34,7 +34,6 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/httpapi"
 	"github.com/ysm-model-manager/ymm/internal/identity"
 	"github.com/ysm-model-manager/ymm/internal/jobs"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
 	"github.com/ysm-model-manager/ymm/internal/platform"
 	"github.com/ysm-model-manager/ymm/internal/scanner"
 	"github.com/ysm-model-manager/ymm/internal/wire"
@@ -66,6 +65,8 @@ func main() {
 		err = runRestore(args)
 	case "user-init":
 		err = runUserInit(args)
+	case "migrate-from-sqlite":
+		err = runMigrateFromSQLite(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -101,6 +102,7 @@ func usage() {
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	addr := fs.String("addr", "127.0.0.1:8080", "监听地址（默认仅 loopback）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（不得位于 SMB/NFS）")
 	webDir := fs.String("web-dir", "web/dist", "前端静态目录（不存在时只提供 API）")
@@ -116,11 +118,11 @@ func runServe(args []string) error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logger.Info("starting ymm", "version", version, "dataDir", *dataDir, "addr", *addr)
 
-	dsn, err := resolveDSN(*dbDSN)
+	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
 		return err
 	}
-	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: *dataDir, Logger: logger, EnableJobLoop: *enableLoop})
+	rt, err := wire.Build(wire.Options{DSN: dsn, SQLitePath: sqlitePath, DataDir: *dataDir, Logger: logger, EnableJobLoop: *enableLoop})
 	if err != nil {
 		return err
 	}
@@ -221,7 +223,7 @@ func spaHandler(dir string) http.Handler {
 }
 
 // sessionJanitor 周期清理过期会话（设计稿 §4.2：会话存期限，过期即失效）。
-func sessionJanitor(ctx context.Context, db *mariadb.DB, log *slog.Logger) {
+func sessionJanitor(ctx context.Context, db app.Store, log *slog.Logger) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -251,6 +253,7 @@ func sessionJanitor(ctx context.Context, db *mariadb.DB, log *slog.Logger) {
 func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
 	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	rootPath := fs.String("root", "", "要扫描的根目录绝对路径（须已在数据库中登记）")
 	if err := fs.Parse(args); err != nil {
@@ -259,11 +262,11 @@ func runScan(args []string) error {
 	if *rootPath == "" {
 		return errors.New("--root 必填")
 	}
-	dsn, err := resolveDSN(*dbDSN)
+	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
 		return err
 	}
-	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: *dataDir})
+	rt, err := wire.Build(wire.Options{DSN: dsn, SQLitePath: sqlitePath, DataDir: *dataDir})
 	if err != nil {
 		return err
 	}
@@ -282,7 +285,7 @@ func runScan(args []string) error {
 	return nil
 }
 
-func findRootByPath(db *mariadb.DB, path string) (domain.RootID, error) {
+func findRootByPath(db app.Store, path string) (domain.RootID, error) {
 	var id domain.RootID
 	err := db.WithTx(context.Background(), func(ctx context.Context, tx app.Tx) error {
 		roots, err := tx.Roots().List(ctx)
@@ -305,6 +308,7 @@ func findRootByPath(db *mariadb.DB, path string) (domain.RootID, error) {
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	asJSON := fs.Bool("json", false, "以 JSON 输出")
 	if err := fs.Parse(args); err != nil {
@@ -325,43 +329,7 @@ func runDoctor(args []string) error {
 	}
 
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
-	dsn, dsnErr := resolveDSN(*dbDSN)
-	if dsnErr != nil {
-		report["database"] = "not configured: " + dsnErr.Error()
-	} else {
-		db, err := openDB(dsn)
-		if err != nil {
-			report["database"] = "open failed: " + err.Error()
-		} else {
-			defer db.Close()
-			var ver string
-			if err := db.QueryRow("SELECT VERSION()").Scan(&ver); err != nil {
-				report["database"] = "query failed: " + err.Error()
-			} else {
-				report["database"] = "ok"
-				report["dbVersion"] = ver
-				// 只读统计：裸查询，避免把诊断逻辑塞进事务端口。
-				for name, q := range map[string]string{
-					"migrations":   "SELECT COUNT(*) FROM schema_migrations",
-					"models":       "SELECT COUNT(*) FROM models",
-					"revisions":    "SELECT COUNT(*) FROM model_revisions",
-					"jobs":         "SELECT COUNT(*) FROM jobs",
-					"users":        "SELECT COUNT(*) FROM users",
-					"bindings":     "SELECT COUNT(*) FROM preview_bindings",
-					"policyEpoch":  "SELECT value FROM settings WHERE setting_key='policy_epoch'",
-					"catalogEpoch": "SELECT value FROM settings WHERE setting_key='catalog_epoch'",
-				} {
-					var n int64
-					if err := db.QueryRow(q).Scan(&n); err == nil {
-						report[name] = n
-					} else {
-						report[name] = "n/a"
-					}
-				}
-			}
-		}
-	}
-
+	doctorDB(report, *dbDSN, *sqliteFlag)
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
 		fmt.Println(string(out))
@@ -380,6 +348,7 @@ func runDoctor(args []string) error {
 func runUserInit(args []string) error {
 	fs := flag.NewFlagSet("user-init", flag.ExitOnError)
 	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	username := fs.String("username", "admin", "管理员用户名")
 	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/edititor/viewer）")
@@ -387,11 +356,11 @@ func runUserInit(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	dsn, err := resolveDSN(*dbDSN)
+	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
 		return err
 	}
-	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: *dataDir})
+	rt, err := wire.Build(wire.Options{DSN: dsn, SQLitePath: sqlitePath, DataDir: *dataDir})
 	if err != nil {
 		return err
 	}
@@ -503,6 +472,7 @@ var _ = jobs.DefaultLease
 func runBackup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
 	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	out := fs.String("out", "", "备份输出文件路径（.sql）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -510,7 +480,7 @@ func runBackup(args []string) error {
 	if *out == "" {
 		return errors.New("--out 必填")
 	}
-	dsn, err := resolveDSN(*dbDSN)
+	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
 		return err
 	}
@@ -518,7 +488,13 @@ func runBackup(args []string) error {
 		return err
 	}
 	// mariadb-dump --single-transaction：不锁表的一致性逻辑备份（InnoDB）。
-	if err := dumpDatabase(dsn, *out); err != nil {
+	var backupErr error
+	if dsn != "" {
+		backupErr = dumpDatabase(dsn, *out)
+	} else {
+		backupErr = backupSQLite(sqlitePath, *out)
+	}
+	if backupErr != nil {
 		return fmt.Errorf("备份失败: %w", err)
 	}
 	fi, err := os.Stat(*out)
@@ -533,6 +509,7 @@ func runBackup(args []string) error {
 func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	in := fs.String("in", "", "备份文件路径（.sql）")
 	skipBackup := fs.Bool("skip-pre-backup", false, "恢复前不做现场备份（默认会先 dump 一份）")
 	if err := fs.Parse(args); err != nil {
@@ -544,20 +521,32 @@ func runRestore(args []string) error {
 	if _, err := os.Stat(*in); err != nil {
 		return err
 	}
-	dsn, err := resolveDSN(*dbDSN)
+	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
 		return err
 	}
 	// 恢复前先备份现场：数据库恢复不可逆，这一步不能省。
 	if !*skipBackup {
 		prev := strings.TrimSuffix(*in, filepath.Ext(*in)) + ".pre-restore." + time.Now().UTC().Format("20060102T150405") + ".sql"
-		if err := dumpDatabase(dsn, prev); err != nil {
+		var prevErr error
+		if dsn != "" {
+			prevErr = dumpDatabase(dsn, prev)
+		} else {
+			prevErr = backupSQLite(sqlitePath, prev)
+		}
+		if prevErr != nil {
 			return fmt.Errorf("恢复前备份失败（可用 --skip-pre-backup 跳过）: %w", err)
 		}
 		fmt.Printf("已保存恢复前现场: %s\n", prev)
 	}
-	if err := importSQL(dsn, *in); err != nil {
-		return err
+	if dsn != "" {
+		if err := importSQL(dsn, *in); err != nil {
+			return err
+		}
+	} else {
+		if err := restoreSQLite(sqlitePath, *in); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("已从 %s 恢复\n", *in)
 	fmt.Println("后续要求：重新对账源目录、失效旧会话、重新校验授权绑定（见 docs/operations/runbook.md）")

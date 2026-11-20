@@ -21,6 +21,7 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/httpapi"
 	"github.com/ysm-model-manager/ymm/internal/identity"
 	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysm-model-manager/ymm/tests/testdb"
 )
 
 // env 是一个进程内的完整服务：真实 SQLite、真实适配器、httptest 服务器、真实作业循环。
@@ -37,7 +38,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	dsn := createTestDatabase(t)
+	dsn := testdb.Create(t)
 	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: dataDir, Logger: logger})
 	if err != nil {
 		t.Fatalf("wire.Build: %v", err)

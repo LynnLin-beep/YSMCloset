@@ -22,6 +22,7 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/ingest"
 	"github.com/ysm-model-manager/ymm/internal/jobs"
 	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
+	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
 	"github.com/ysm-model-manager/ymm/internal/platform"
 	"github.com/ysm-model-manager/ymm/internal/policy"
 	"github.com/ysm-model-manager/ymm/internal/preview"
@@ -30,13 +31,17 @@ import (
 )
 
 // Options 是运行时组装参数。
+// Options 是运行时组装参数。
+//
+// 后端选择：DSN 非空 → MariaDB（默认，见 ADR 0001）；否则 SQLitePath 非空 → SQLite（备选）。
+// 两者都为空直接报错：不做隐式回退，避免误连到意料之外的库。
 type Options struct {
-	// DSN 是 MariaDB 连接串（必填）。
-	//
-	// 没有默认值：不做隐式回退，避免生产环境误连到开发库。
-	// 本机可用 `scripts/mariadb.sh dsn` 生成。
+	// DSN 是 MariaDB 连接串（本机可用 `scripts/mariadb.sh dsn` 生成）。
 	DSN string
-	// DataDir 保存私有预览缓存（IR / 贴图）。数据库不再放这里（见 ADR 0001）。
+	// SQLitePath 是 SQLite 备选后端的数据库文件路径（仅当 DSN 为空时生效）。
+	// 用途：单文件部署、离线环境，以及 tests/parity 的参照实现。
+	SQLitePath string
+	// DataDir 保存私有预览缓存（IR / 贴图）。
 	DataDir string
 	// Logger 可为 nil（默认 slog.Default）。
 	Logger *slog.Logger
@@ -48,9 +53,40 @@ type Options struct {
 	EnableJobLoop bool
 }
 
+// Backend 是存储后端标识。
+type Backend string
+
+const (
+	// BackendMariaDB 是默认后端。
+	BackendMariaDB Backend = "mariadb"
+	// BackendSQLite 是可选备选后端。
+	BackendSQLite Backend = "sqlite"
+)
+
+// Backend 报告按当前参数会选哪个后端（未配置时返回空串）。
+func (o Options) Backend() Backend {
+	switch {
+	case strings.TrimSpace(o.DSN) != "":
+		return BackendMariaDB
+	case strings.TrimSpace(o.SQLitePath) != "":
+		return BackendSQLite
+	default:
+		return ""
+	}
+}
+
+// Store 是运行时持有的数据库句柄；两种后端都满足。
+//
+// 收敛成接口而不是具体类型的原因：后端可配置，而 cmd 只关心 Close 与 Bindings。
+type Store interface {
+	app.Store
+	Close() error
+	Bindings() app.BindingRepo
+}
+
 // Runtime 是组装完成的对象图。
 type Runtime struct {
-	DB      *mariadb.DB
+	DB      Store
 	App     *app.App
 	Queue   *jobs.Queue
 	Scanner *scanner.Scanner
@@ -73,8 +109,8 @@ func CacheRoot(dataDir string) string { return filepath.Join(dataDir, "cache") }
 
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
-	if opts.DSN == "" {
-		return nil, errors.New("wire: DSN is required (MariaDB；见 ADR 0001 与 scripts/mariadb.sh dsn)")
+	if opts.Backend() == "" {
+		return nil, errors.New("wire: 需要存储后端：设置 DSN（MariaDB）或 SQLitePath（SQLite 备选）")
 	}
 	if opts.DataDir == "" {
 		return nil, errors.New("wire: DataDir is required")
@@ -106,9 +142,9 @@ func Build(opts Options) (*Runtime, error) {
 		return nil, fmt.Errorf("wire: create cache dir: %w", err)
 	}
 
-	db, err := mariadb.Open(opts.DSN)
+	db, err := openStore(opts)
 	if err != nil {
-		return nil, fmt.Errorf("wire: open database: %w", err)
+		return nil, err
 	}
 	store := app.Store(db)
 
@@ -435,4 +471,26 @@ func workerPath() string {
 		return p
 	}
 	return ""
+}
+
+// openStore 按 Options 选择并打开存储后端。
+//
+// 选择规则集中在这里，避免「每个调用点各判断一次」导致后端不一致。
+func openStore(opts Options) (Store, error) {
+	switch opts.Backend() {
+	case BackendMariaDB:
+		db, err := mariadb.Open(opts.DSN)
+		if err != nil {
+			return nil, fmt.Errorf("wire: open mariadb: %w", err)
+		}
+		return db, nil
+	case BackendSQLite:
+		db, err := sqlite.Open(opts.SQLitePath)
+		if err != nil {
+			return nil, fmt.Errorf("wire: open sqlite: %w", err)
+		}
+		return db, nil
+	default:
+		return nil, errors.New("wire: 需要存储后端：设置 DSN（MariaDB）或 SQLitePath（SQLite 备选）")
+	}
 }

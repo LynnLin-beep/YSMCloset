@@ -165,3 +165,47 @@ bin/ymm restore --db-dsn "$YMM_DB_DSN" --in /backup/ymm-2026-11-20.sql
 | 备份 | `VACUUM INTO` | `mariadb-dump --single-transaction` |
 | 单实例约束 | 数据库不可放 SMB/NFS | 不再是本项目的约束，交给数据库运维 |
 | 任务去重 | 部分唯一索引 | 生成列 + 唯一索引 |
+
+## 11. 选择存储后端（MariaDB 默认 / SQLite 备选）
+
+```bash
+# 默认：MariaDB
+bin/ymm serve --db-dsn "$YMM_DB_DSN" --data-dir /var/lib/ymm
+
+# 备选：SQLite 单文件（小规模、离线、单机演示）
+bin/ymm serve --sqlite /var/lib/ymm/ymm.db --data-dir /var/lib/ymm
+```
+
+规则（`cmd/ymm/dbadmin.go: storageArgs`）：
+
+- 显式 `--db-dsn` / `--sqlite` 优先于环境变量 `YMM_DB_DSN` / `YMM_SQLITE_PATH`；
+- 两个显式参数**互斥**，同时给会直接报错；
+- 都不给则报错，没有隐式默认值。
+
+`ymm doctor` 会打印 `dbBackend` 与 `dbVersion`，便于确认连的是哪个库。
+
+## 12. 从旧 SQLite 库迁移到 MariaDB
+
+```bash
+# 1) 干跑：只统计源库行数
+bin/ymm migrate-from-sqlite --from /backup/ymm.db \
+  --db-dsn "$YMM_DB_DSN" --dry-run
+
+# 2) 真跑（目标库必须为空；非空需 --force）
+bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN"
+
+# 3) 如确需保留旧登录态（默认不迁移会话）
+bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --include-sessions
+```
+
+迁移做的事：
+
+1. 按外键顺序逐表搬运（`SET FOREIGN_KEY_CHECKS=0` 处理 models↔revisions 的循环引用）；
+2. 回填 `model_terms` 词元索引（不搬就不能检索）；
+3. 校验：逐表计数一致、无外键孤儿、模型词元齐备——任一不符即失败退出。
+
+注意：
+
+- **会话默认不迁移**：旧实例的登录态搬过去等于继续授权；用户需重新登录。
+- 迁移**不搬预览缓存**（在 `--data-dir` 下，可重建）。
+- 迁移完成后旧 SQLite 文件**不要删**，保留一个版本周期作为回滚点。

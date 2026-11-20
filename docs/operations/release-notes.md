@@ -227,3 +227,20 @@ PATCH /admin/roots/{id}      {"trusted": true}
 5. **备份依赖客户端工具**：需要 `mariadb-dump` 与 `mariadb`（或用 `YMM_MARIADB_DUMP` /
    `YMM_MARIADB_CLIENT` 指定路径），仓库自带版本在 `.toolchain/mariadb/root/usr/bin`。
 6. **MariaDB 版本口径**：本机实测 10.11.18；`utf8mb4_bin` 是硬要求（归一在应用层做）。
+
+## 15. 后端可选与旧数据迁移（2026-11-20 追加）
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| 后端可选 | 已实现 | `--db-dsn`（MariaDB，默认）或 `--sqlite`（备选）；显式参数优先于环境变量；两者互斥 |
+| `ymm doctor` 后端识别 | 已实现 | 打印 `dbBackend`（mariadb/sqlite）与 `dbVersion` |
+| `ymm migrate-from-sqlite` | 已实现 | 表→表映射 + 词元回填 + 校验；`--dry-run` / `--force` / `--include-sessions` |
+| 迁移测试 | 通过 | 3 个用例：主链路、非空目标拒绝、dry-run 不写库 |
+
+迁移工具的关键取舍（详见 ADR 0001 补充决定）：
+**默认不迁移会话**（旧登录态继续有效等于越权），**迁移后必须重建词元索引**，
+**校验失败即整批失败**（不静默"成功"）。
+
+仍未提供：
+- 反向迁移（MariaDB → SQLite）——当前没有需求，且两套 schema 语义不完全对等；
+- 增量/在线迁移（现在是离线一次性搬，大库需停机窗口）。

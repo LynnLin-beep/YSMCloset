@@ -12,17 +12,20 @@ import (
 	"errors"
 	"fmt"
 	_ "github.com/go-sql-driver/mysql"
+	_ "modernc.org/sqlite"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
 	// defaultDSNFromEnv 的键名；与 scripts/mariadb.sh dsn 输出一致。
-	envDBDSN   = "YMM_DB_DSN"
-	envDumpBin = "YMM_MARIADB_DUMP"
-	envClient  = "YMM_MARIADB_CLIENT"
+	envDBDSN      = "YMM_DB_DSN"
+	envDumpBin    = "YMM_MARIADB_DUMP"
+	envClient     = "YMM_MARIADB_CLIENT"
+	envSQLitePath = "YMM_SQLITE_PATH"
 	// repoMariaDBNPrefix 是本仓库自带的 MariaDB（scripts/bootstrap-mariadb.sh 安装）。
 	repoMariaDBRoot = ".toolchain/mariadb/root"
 )
@@ -217,3 +220,155 @@ func openDB(dsn string) (*sql.DB, error) {
 	db.SetMaxOpenConns(2)
 	return db, nil
 }
+
+// storageArgs 归一化存储后端参数：DSN（MariaDB）优先，其次 SQLite 路径。
+//
+// 两者都没给就报错并给出可操作提示——不做隐式默认，避免误连到意料之外的库。
+func storageArgs(dsnFlag, sqliteFlag string) (dsn, sqlitePath string, err error) {
+	dsn = strings.TrimSpace(dsnFlag)
+	sqlitePath = strings.TrimSpace(sqliteFlag)
+
+	// 显式参数优先于环境变量：用户打了 --sqlite 就不该被 YMM_DB_DSN 抢走。
+	// 两个显式参数互斥——同时给两个后端属于配置错误，不做"悄悄选一个"。
+	if dsn != "" && sqlitePath != "" {
+		return "", "", errors.New("不能同时指定 --db-dsn 与 --sqlite（二选一）")
+	}
+	if dsn != "" || sqlitePath != "" {
+		return dsn, sqlitePath, nil
+	}
+	// 环境变量：MariaDB 优先，其次 SQLite。
+	if v := strings.TrimSpace(os.Getenv(envDBDSN)); v != "" {
+		return v, "", nil
+	}
+	if v := strings.TrimSpace(os.Getenv(envSQLitePath)); v != "" {
+		return "", v, nil
+	}
+	return "", "", fmt.Errorf(
+		"需要存储后端：--db-dsn / %s（MariaDB）或 --sqlite / %s（SQLite 备选）",
+		envDBDSN, envSQLitePath)
+}
+
+// ---- SQLite 备选后端的备份/恢复 ----
+//
+// 两种后端共用同一组命令，但底层机制不同：
+//   - MariaDB：mariadb-dump 逻辑备份 / 客户端导入
+//   - SQLite ：VACUUM INTO 生成一致性快照 / 文件拷贝（需先清 WAL/SHM）
+
+// backupSQLite 用 VACUUM INTO 生成一致性快照。
+func backupSQLite(dbPath, outPath string) error {
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err := db.Exec(`VACUUM INTO ?`, outPath); err != nil {
+		return fmt.Errorf("VACUUM INTO 失败: %w", err)
+	}
+	return nil
+}
+
+// restoreSQLite 用备份文件覆盖数据库文件（先清 WAL/SHM，避免旧日志回放）。
+func restoreSQLite(dbPath, inPath string) error {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o750); err != nil {
+		return err
+	}
+	if _, err := os.Stat(dbPath); err == nil {
+		prev := dbPath + ".pre-restore." + time.Now().UTC().Format("20060102T150405")
+		if err := copyFile(dbPath, prev); err != nil {
+			return err
+		}
+		fmt.Printf("已保存恢复前现场: %s\n", prev)
+	}
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	return copyFile(inPath, dbPath)
+}
+
+// doctorDB 往 report 里填数据库诊断（两种后端都支持）。
+func doctorDB(report map[string]any, dsnFlag, sqliteFlag string) {
+	dsn, sqlitePath, err := storageArgs(dsnFlag, sqliteFlag)
+	if err != nil {
+		report["database"] = "not configured: " + err.Error()
+		return
+	}
+	if dsn != "" {
+		report["dbBackend"] = "mariadb"
+		doctorMariaDB(report, dsn)
+		return
+	}
+	report["dbBackend"] = "sqlite"
+	doctorSQLite(report, sqlitePath)
+}
+
+func doctorMariaDB(report map[string]any, dsn string) {
+	db, err := openDB(dsn)
+	if err != nil {
+		report["database"] = "open failed: " + err.Error()
+		return
+	}
+	defer db.Close()
+	var ver string
+	if err := db.QueryRow("SELECT VERSION()").Scan(&ver); err != nil {
+		report["database"] = "query failed: " + err.Error()
+		return
+	}
+	report["database"] = "ok"
+	report["dbVersion"] = ver
+	for name, q := range map[string]string{
+		"migrations":   "SELECT COUNT(*) FROM schema_migrations",
+		"models":       "SELECT COUNT(*) FROM models",
+		"revisions":    "SELECT COUNT(*) FROM model_revisions",
+		"jobs":         "SELECT COUNT(*) FROM jobs",
+		"users":        "SELECT COUNT(*) FROM users",
+		"bindings":     "SELECT COUNT(*) FROM preview_bindings",
+		"policyEpoch":  "SELECT value FROM settings WHERE setting_key='policy_epoch'",
+		"catalogEpoch": "SELECT value FROM settings WHERE setting_key='catalog_epoch'",
+	} {
+		var n int64
+		if err := db.QueryRow(q).Scan(&n); err == nil {
+			report[name] = n
+		} else {
+			report[name] = "n/a"
+		}
+	}
+}
+
+func doctorSQLite(report map[string]any, path string) {
+	if _, err := os.Stat(path); err != nil {
+		report["database"] = "not initialized: " + err.Error()
+		return
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		report["database"] = "open failed: " + err.Error()
+		return
+	}
+	defer db.Close()
+	var ver string
+	if err := db.QueryRow("SELECT sqlite_version()").Scan(&ver); err != nil {
+		report["database"] = "query failed: " + err.Error()
+		return
+	}
+	report["database"] = "ok"
+	report["dbVersion"] = "sqlite " + ver
+	for name, q := range map[string]string{
+		"migrations":   "SELECT COUNT(*) FROM schema_migrations",
+		"models":       "SELECT COUNT(*) FROM models",
+		"revisions":    "SELECT COUNT(*) FROM model_revisions",
+		"jobs":         "SELECT COUNT(*) FROM jobs",
+		"users":        "SELECT COUNT(*) FROM users",
+		"bindings":     "SELECT COUNT(*) FROM preview_bindings",
+		"policyEpoch":  "SELECT value FROM settings WHERE key='policy_epoch'",
+		"catalogEpoch": "SELECT value FROM settings WHERE key='catalog_epoch'",
+	} {
+		var n int64
+		if err := db.QueryRow(q).Scan(&n); err == nil {
+			report[name] = n
+		} else {
+			report[name] = "n/a"
+		}
+	}
+}
+
+// trimSpace 是 strings.TrimSpace 的本地别名，减少调用点噪声。
+func trimSpace(s string) string { return strings.TrimSpace(s) }
