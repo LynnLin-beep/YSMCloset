@@ -101,8 +101,8 @@ func usage() {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
-	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	addr := fs.String("addr", "127.0.0.1:8080", "监听地址（默认仅 loopback）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（不得位于 SMB/NFS）")
 	webDir := fs.String("web-dir", "web/dist", "前端静态目录（不存在时只提供 API）")
@@ -252,8 +252,8 @@ func sessionJanitor(ctx context.Context, db app.Store, log *slog.Logger) {
 
 func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
-	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	rootPath := fs.String("root", "", "要扫描的根目录绝对路径（须已在数据库中登记）")
 	if err := fs.Parse(args); err != nil {
@@ -307,8 +307,8 @@ func findRootByPath(db app.Store, path string) (domain.RootID, error) {
 
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
-	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	asJSON := fs.Bool("json", false, "以 JSON 输出")
 	if err := fs.Parse(args); err != nil {
@@ -347,8 +347,8 @@ func runDoctor(args []string) error {
 
 func runUserInit(args []string) error {
 	fs := flag.NewFlagSet("user-init", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
-	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	username := fs.String("username", "admin", "管理员用户名")
 	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/edititor/viewer）")
@@ -471,8 +471,8 @@ var _ = jobs.DefaultLease
 
 func runBackup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
-	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	out := fs.String("out", "", "备份输出文件路径（.sql）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -508,8 +508,8 @@ func runBackup(args []string) error {
 
 func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "MariaDB 连接串（默认取 YMM_DB_DSN）")
-	sqliteFlag := fs.String("sqlite", envOr(envSQLitePath, ""), "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	in := fs.String("in", "", "备份文件路径（.sql）")
 	skipBackup := fs.Bool("skip-pre-backup", false, "恢复前不做现场备份（默认会先 dump 一份）")
 	if err := fs.Parse(args); err != nil {
