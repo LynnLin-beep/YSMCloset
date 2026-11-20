@@ -62,8 +62,17 @@ if [ -f web/package.json ]; then
   else
     echo "pnpm 不可用，跳过 web 构建（CI 中必须执行）" >&2
   fi
-fi
 
+  # 浏览器真机验收：需要仓库内的 Chrome（scripts/install-chrome.sh）。
+  # 没装就明说"未执行"——它是目前唯一能证明 WebGL 渲染链路可用的证据，不能静默跳过。
+  step "浏览器 WebGL 验收"
+  if [ -x "$ROOT/.toolchain/chrome/ext/chrome-headless-shell-linux64/chrome-headless-shell" ]; then
+    bash scripts/verify-webgl.sh
+  else
+    echo "  未执行：未安装 Chrome（先跑 scripts/install-chrome.sh；CI 主机需自行提供浏览器）" >&2
+  fi
+
+fi
 step "契约漂移检查"
 go test ./internal/httpapi/... -run TestRoutesMatchOpenAPI -count=1 2>/dev/null || \
   echo "  （httpapi 尚未提供路由对齐测试，M1 结束前必须补齐）"

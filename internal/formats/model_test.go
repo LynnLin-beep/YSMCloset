@@ -100,8 +100,10 @@ func TestLoadModelSyntheticFixture(t *testing.T) {
 		t.Fatalf("textures = %d, want 1", len(m.Textures))
 	}
 	tex := m.Textures[0]
-	if tex.MediaType != "image/png" || tex.Width != 1 || tex.Height != 1 {
-		t.Fatalf("texture = %+v, want image/png 1x1", tex)
+	// 合成样本的贴图是 8x8 不透明 PNG（左半青、右半洋红）：
+	// 1x1 全透明贴图配合 cutout 材质会让整个网格被 alphaTest 丢弃，浏览器验收里 n	// 会渲染成"什么都没有"，所以样本必须有可见像素。
+	if tex.MediaType != "image/png" || tex.Width != 8 || tex.Height != 8 {
+		t.Fatalf("texture = %+v, want image/png 8x8", tex)
 	}
 	if tex.SHA256 == "" || tex.SizeBytes == 0 {
 		t.Fatalf("texture digest/size not computed: %+v", tex)

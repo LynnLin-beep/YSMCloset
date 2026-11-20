@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ymm webgl verify</title>
+    <style>
+      body { margin: 0; background: #0d1117; }
+      #viewer { width: 480px; height: 360px; display: block; }
+      #snapshot { width: 240px; height: 180px; display: block; }
+      #out { color: #e6edf3; font: 12px/1.5 monospace; white-space: pre; padding: 8px; }
+    </style>
+  </head>
+  <body>
+    <canvas id="viewer"></canvas>
+    <canvas id="snapshot" width="240" height="180"></canvas>
+    <pre id="out">pending</pre>
+    <script type="module" src="/src/verify/main.ts"></script>
+  </body>
+</html>

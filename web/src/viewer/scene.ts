@@ -68,6 +68,19 @@ export interface Viewer {
   listMaterials(): readonly MaterialView[];
   setMaterialResource(materialId: string, resourceId: string): void;
   getWarnings(): readonly string[];
+  /** 同步渲染一帧并读回像素（缩略图与自动化验收共用）。 */
+  captureFrame(): FrameCapture;
+}
+
+/** FrameCapture 是一帧的像素快照。 */
+export interface FrameCapture {
+  readonly width: number;
+  readonly height: number;
+  readonly pixels: Uint8Array;
+  /** 与背景色差异明显的像素数量（"模型确实被画出来"的判据）。 */
+  readonly colored: number;
+  /** 像素简单校验和，用于比较两帧是否不同。 */
+  readonly checksum: number;
 }
 
 interface Bones {
@@ -658,6 +671,36 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     setMaterialResource(materialId: string, resourceId: string): void {
       void assignTexture(materialId, resourceId);
     },
+  /**
+   * captureFrame 同步渲染一帧并读回像素。
+   *
+   * 存在理由：自动验收需要"确定性的一帧"（RAF 时机不可控），
+   * 而 WebGL 默认不保留绘制缓冲，事后 readPixels 会读到空帧。
+   * 这里先 render 再立刻 readPixels，保证读到的是刚画的那一帧。
+   * 将来的缩略图生成也会复用这条路径。
+   */
+  captureFrame(): FrameCapture {
+    renderFrame();
+    const gl = renderer.getContext();
+    const width = gl.drawingBufferWidth;
+    const height = gl.drawingBufferHeight;
+    const pixels = new Uint8Array(width * height * 4);
+    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    // 背景色是 0x0d1117；统计"非背景"像素，作为"模型真的画出来了"的判据。
+    const bg = { r: 0x0d, g: 0x11, b: 0x17 };
+    let colored = 0;
+    let checksum = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const dr = Math.abs(pixels[i]! - bg.r);
+      const dg = Math.abs(pixels[i + 1]! - bg.g);
+      const db = Math.abs(pixels[i + 2]! - bg.b);
+      if (dr + dg + db > 24) {
+        colored++;
+      }
+      checksum = (checksum * 31 + pixels[i]! + pixels[i + 1]! * 3 + pixels[i + 2]! * 7) >>> 0;
+    }
+    return { width, height, pixels, colored, checksum };
+  },
     getWarnings(): readonly string[] {
       return [...warnings];
     },
