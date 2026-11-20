@@ -10,6 +10,12 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
+// TestVisibleClauseRejectsEmptyGroupSetWithoutEmptyInList 锁定「无组主体」生成的谓词形状。
+//
+// 断言只看**语义不变量**，不锁 SQL 拼写：谓词必须引用 tag_policies（受限标签来源）、
+// 必须是取反形式（只有受限标签的模型会被排除）、且绝不能出现空 IN 列表（MariaDB 语法错误）。
+// 2026-11-20 性能基线把形状从 `NOT EXISTS(...)` 改成了 `m.id NOT IN (...)`
+// （不相关子查询，见 restrictedClause 的注释），语义未变，因此这里接受两种取反写法。
 func TestVisibleClauseRejectsEmptyGroupSetWithoutEmptyInList(t *testing.T) {
 	clause, args := visibleClause(domain.VisibilityFilter{UserID: "u"})
 	if len(args) != 0 {
@@ -18,7 +24,11 @@ func TestVisibleClauseRejectsEmptyGroupSetWithoutEmptyInList(t *testing.T) {
 	if strings.Contains(strings.Join(strings.Fields(clause), " "), "IN ()") {
 		t.Fatalf("clause has an empty IN list: %s", clause)
 	}
-	for _, want := range []string{"m.state = 'published'", "s.status = 'active'", "tag_policies", "NOT EXISTS"} {
+	flat := strings.Join(strings.Fields(clause), " ")
+	if !strings.Contains(flat, "NOT IN") && !strings.Contains(flat, "NOT EXISTS") {
+		t.Fatalf("clause is not a negated (default-deny) form: %s", clause)
+	}
+	for _, want := range []string{"m.state = 'published'", "s.status = 'active'", "tag_policies"} {
 		if !strings.Contains(clause, want) {
 			t.Fatalf("clause missing %q: %s", want, clause)
 		}

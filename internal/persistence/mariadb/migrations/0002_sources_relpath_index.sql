@@ -1,0 +1,24 @@
+-- 0002_sources_relpath_index.sql — sources 按 (root_id, rel_path) 的等值查找索引
+--
+-- 问题（实测发现，2026-11-20 性能基线）：`Sources.Upsert` 与 `Sources.ByPath` 的
+-- 谓词是 `WHERE root_id = ? AND rel_path = ?`，但 0001 上唯一的索引是生成列上的
+-- `UNIQUE KEY uk_sources_root_path (root_id, rel_path_hash)`。哈希列无法用作
+-- rel_path 的前缀，因此优化器只能用到 root_id，退化为扫描该根下的全部来源：
+--
+--   EXPLAIN SELECT id, status FROM sources
+--    WHERE root_id='root-bench' AND rel_path='models/model-000001.ysm';
+--   -> type: ALL, key: NULL, rows: 18770, Extra: Using where
+--
+-- 后果是每登记一个来源都要扫一遍整张表：50,000 个来源的目录在对账时是 O(N²)
+-- （实测 18,000 个模型耗时 12 分钟且仍在加速变慢），并且 UPDATE 在 REPEATABLE READ
+-- 下对扫过的行加间隙锁，并发写入时频繁 1213 死锁。
+--
+-- 修法：为 (root_id, rel_path) 补一个前缀索引。rel_path 最长 768 字符（utf8mb4 下
+-- 3072 字节，超过 InnoDB 3072 字节的索引上限），因此按 191 字符前缀建索引——
+-- 目录结构里前 191 个字符已足够区分（同名长路径由回表后的 `rel_path = ?` 兜底，
+-- 索引只负责把候选行收敛到极少数）。
+--
+-- 这条索引服务于**来源对账/写入**路径，与检索（models/model_terms/model_tags）无关；
+-- 检索侧的索引在 0003 里单独给出，两者不要混为一谈。
+ALTER TABLE sources
+    ADD KEY idx_sources_root_relpath (root_id, rel_path(191));

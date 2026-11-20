@@ -398,32 +398,6 @@ func (r *modelRepo) ListPending(ctx context.Context, vis domain.VisibilityFilter
 	return out, nil
 }
 
-// tagCounts 是分面/联想共用的计数辅助：把标签类型过滤后的计数结果转成 domain.FacetCount。
-func (r *modelRepo) tagCounts(ctx context.Context, query string, args []any, limit int) ([]domain.FacetCount, error) {
-	args = append(args, normalizeLimit(limit))
-	rows, err := r.q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("mariadb: tag counts: %w", err)
-	}
-	defer rows.Close()
-	out := []domain.FacetCount{}
-	for rows.Next() {
-		var (
-			c domain.FacetCount
-			n int
-		)
-		if err := rows.Scan(&c.TagID, &c.Type, &c.Name, &n); err != nil {
-			return nil, fmt.Errorf("mariadb: scan tag count: %w", err)
-		}
-		c.Count = n
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("mariadb: iterate tag counts: %w", err)
-	}
-	return out, nil
-}
-
 // validModelState 报告模型状态是否为已知值（domain 侧未提供该方法）。
 func validModelState(s domain.ModelState) bool {
 	switch s {
