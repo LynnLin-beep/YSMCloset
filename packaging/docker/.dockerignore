@@ -1,0 +1,46 @@
+# 构建上下文排除项（配合 packaging/docker/Dockerfile 使用）。
+#
+# 生效位置说明：按 Docker 规范，忽略文件只在**构建上下文根目录**生效（默认叫
+# `.dockerignore`）。本仓库的构建上下文是仓库根，所以这个文件要么：
+#   a) docker buildx build --ignorefile packaging/docker/.dockerignore -f packaging/docker/Dockerfile .
+#      （需要较新的 buildx），或
+#   b) cp packaging/docker/.dockerignore .dockerignore 后再 build（见 docs/operations/deployment.md），
+#   c) Docker Compose 用户：compose.yaml 里已经写了 build.dockerfile，同样受上述限制。
+# 本文件被放在 packaging/docker/ 下是因为写作用域限制（M4 shard 只能改 packaging/** 等），
+# 不是“这样就能自动生效”。
+#
+# 目标：镜像里只出现“构建需要的东西”，不把本机工具链、运行时数据、测试语料和
+# 任何可能的凭据带进镜像层。
+.git
+.gitignore
+.github
+
+# 本机工具链（Go/pnpm/MariaDB 二进制都在这里，单个目录可能上 GB）
+.toolchain/
+
+# 构建产物与本机运行时数据（数据库备份、预览缓存）
+bin/
+dist/
+.data/
+*.db
+*.db-wal
+*.db-shm
+
+# 前端依赖与产物：镜像内重新安装/重新构建，避免把宿主机的 node_modules 带进去
+web/node_modules/
+web/dist/
+
+# 测试与样本：构建不需要（其中可能含受限许可的模型样本，不应进入镜像）
+tests/
+fixtures/
+
+# 文档与编辑器噪声
+docs/
+*.md
+!README.md
+.DS_Store
+*.swp
+
+# 本机脚本产物
+*.log
+*.sql
