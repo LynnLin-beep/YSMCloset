@@ -80,6 +80,8 @@ type snapshot struct {
 	Jobs map[string]string `json:"jobs"`
 	// Audit 记录审计顺序（action:objectId）
 	Audit []string `json:"audit"`
+	// Roots 记录根目录关键开关（跨适配器必须一致：trusted / filenameTags）
+	Roots []string `json:"roots"`
 }
 
 // seed 写入一批固定数据，返回可复用的标识。
@@ -133,7 +135,7 @@ func seedAll(t *testing.T, store app.Store) seeded {
 			return err
 		}
 		// 根与来源
-		if err := tx.Roots().Create(ctx, domain.Root{ID: "root_1", Path: "/fixtures", Label: "f", Enabled: true, CreatedAt: base}); err != nil {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root_1", Path: "/fixtures", Label: "f", Enabled: true, Trusted: true, FilenameTags: true, CreatedAt: base}); err != nil {
 			return err
 		}
 		type modelSeed struct {
@@ -427,7 +429,20 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 		return tx.Jobs().Finish(ctx, "job_1", "owner-1", domain.JobSucceeded, "", now)
 	}) == nil)
 
-	// 审计顺序
+	// 根目录开关（trusted / filenameTags 跨适配器必须一致）
+	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		roots, err := tx.Roots().List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, r := range roots {
+			snap.Roots = append(snap.Roots, fmt.Sprintf("%s|enabled=%t|trusted=%t|filenameTags=%t", r.ID, r.Enabled, r.Trusted, r.FilenameTags))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("list roots: %v", err)
+	}
+
 	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 		events, err := tx.Audit().List(ctx, domain.AuditFilter{Limit: 10})
 		if err != nil {
@@ -494,6 +509,7 @@ func equalSnapshots(a, b snapshot) (bool, string) {
 		out["conflicts"] = s.Conflicts
 		out["jobs"] = s.Jobs
 		out["audit"] = s.Audit
+		out["roots"] = s.Roots
 		return out
 	}
 	am, bm := norm(a), norm(b)

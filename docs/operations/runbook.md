@@ -349,8 +349,9 @@ ymm restore --in /backup/ymm-pre-upgrade-2026-11-20.sql
 1. **没有 down 迁移**：回滚 = 恢复备份（`ymm restore` 会自动另存恢复前现场）。
 2. **旧二进制 + 新 schema 不会被检测**：程序只跳过自己认识的迁移版本，版本错配必须靠
    发布记录人工控制。
-3. **迁移是 create-only**：新版本要加列/改列必须新写 `internal/persistence/mariadb/migrations/NNNN_*.sql`，
-   并单独演练；已存在的表不会被补列。
+3. **迁移可建表/加索引/补列，但不可回退**：新版本要加列必须新写
+   `internal/persistence/mariadb/migrations/NNNN_*.sql`（alter 型写成 `ADD COLUMN IF NOT EXISTS` 以便重跑收敛），
+   并单独演练；升级/回滚演练会自动把新迁移算进去，并在旧库上验证补列后旧数据仍可读。
 
 演练（都跑在临时库里，不碰真实数据，可重复执行）：
 
@@ -366,7 +367,7 @@ scripts/upgrade-rollback-drill.sh    # 旧形态升库 → 校验 → 幂等 →
 | 1 | `--web-dir` 不存在时 `serve` panic（mux 路由冲突） | 镜像漏拷前端 / 路径写错 = 服务起不来 | 未修（`cmd/**` 不在 M4 写作用域）；systemd 单元与 Dockerfile 已加前置检查 |
 | 2 | `--open` 是空操作 | 桌面形态不会自动开浏览器 | 未修，发行说明已如实写 |
 | 3 | Windows 同目录找不到 worker（`workerPath()` 不补 `.exe`） | Windows 上预览会失败 | 未修；发行说明要求设 `YMM_WORKER_PATH` |
-| 4 | 迁移 create-only、无 down | 跨版本加列/回退都要靠新迁移与备份 | 未修，文档已写明 |
+| 4 | 迁移无 down（可建表/加索引/补列） | 回退只能靠备份恢复 | 未修，文档与演练均已写明 |
 | 5 | distroless 镜像无 `mariadb-dump` | 容器内 `ymm backup` 失败 | 已提供 `runtime-debian` target |
 | 6 | `.dockerignore` 只在上下文根生效 | 不排除会把 4.2 GB `.toolchain/` 送进构建上下文 | 已在 REVIEW.md 与 deployment.md 写明用法 |
 | 7 | `pnpm -C web build` 在干净检出上会因 `ERR_PNPM_IGNORED_BUILDS` 失败 | 发布脚本/镜像构建中断 | `build-release.sh` 自动回退到显式 `tsc`+`vite`；Dockerfile 用显式调用 |

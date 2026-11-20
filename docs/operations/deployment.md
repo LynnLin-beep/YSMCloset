@@ -53,7 +53,7 @@ ymm:<口令>@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&col
 | `<data-dir>/cache` | 预览缓存（IR/贴图），可重建 | 可写、可清空 |
 | `<data-dir>/cache/.staging` | 每次解码的暂存目录（worker 的 `TMPDIR`） | 可写 |
 | `<web-dir>` | 前端静态目录（`index.html` + `assets/`） | **必须存在**，见 §9「已知问题 1」 |
-| 源模型目录 | 扫描的根 | 运行账号**只读**；服务从不回写 |
+| 源模型目录 | 扫描的根 | 默认**只读**；仅当该根显式开启 `filenameTags` 时会被重命名（ADR 0002） |
 
 数据库不在 `<data-dir>` 里。**权威状态在 MariaDB**，`<data-dir>` 只有可重建的缓存。
 
@@ -338,8 +338,14 @@ ymm version
 | OCI | `docker compose pull`/`--build` → `docker compose up -d`（数据卷与数据库不动） |
 
 **替换后首次启动会自动应用未执行的迁移**（`schema_migrations` 里没有的版本）。
-迁移是 create-only 的（`CREATE TABLE IF NOT EXISTS` 等），**不会**修改已存在表的列——
-跨版本加列必须靠新写的 `NNNN_*.sql`（§9 问题 4）。
+迁移可以是 **create 型**（`CREATE TABLE IF NOT EXISTS`）或 **alter 型**（`ALTER TABLE … ADD COLUMN`）：
+
+- alter 型迁移会修改已存在的表（例如 `0003_roots_filename_tags.sql` 给 `roots` 补列），
+  既有行取 DDL 默认值（该列默认 0，行为不变）；
+- MariaDB 的 DDL 隐式提交，因此 alter 型迁移一律写 `ADD COLUMN IF NOT EXISTS`，
+  让「ALTER 成功但版本记录失败」的重跑收敛；SQLite 侧迁移与版本记录同事务提交，天然原子；
+- 升级/回滚演练（`scripts/upgrade-rollback-drill.sh`）会自动把新迁移算进已应用版本，
+  并在旧库上验证「列补齐 + 旧数据仍可读」。
 
 ### 6.3 升级后
 
@@ -463,19 +469,15 @@ panic: pattern "GET /" (registered at cmd/ymm/main.go:161) conflicts with patter
 查找必然失败；兜底是 `exec.LookPath("ymm-worker")`（按 `PATHEXT` 补全，要求目录在 `PATH` 里）。
 发行说明里要求设 `YMM_WORKER_PATH=C:\ymm\bin\ymm-worker.exe` 或把 bin 加入 `PATH`（`packaging/windows/README.md` §6）。
 
-### 问题 4：现有迁移只做「建」与「加索引」，不补列，也不可回退
+### 问题 4：迁移可建表/加索引/补列，但不可回退，且分批执行不是事务
 
-`0001_init.sql` 全是 `CREATE TABLE IF NOT EXISTS` / `ADD CONSTRAINT` 形式，`0002_sources_relpath_index.sql`
-是 `ALTER TABLE sources ADD KEY ...`。对**已存在**的表，`CREATE TABLE IF NOT EXISTS` 不会补列，
-所以“旧库升级”目前只在「缺表/缺约束/缺索引」这一档有效；真要加列/改列必须新写 `NNNN_*.sql` 并单独验证
-（且没有 down 迁移，回滚只能靠备份）。演练脚本的头部注释与本文件「问题 4」都写明了这个口径。
-
-两条额外的运维提醒：
-
-1. **大表上的 `ALTER ... ADD KEY` 没有显式 `ALGORITHM=INPLACE, LOCK=NONE`**。MariaDB 10.11 加二级索引
-   通常走 INPLACE，但**没有在 50k+ 行的生产规模上量过升级窗口**（本演练的库是几十行），
-   升级窗口请按“可能阻塞写入”预留时间，并在预发库上先跑一遍。
-2. 迁移失败后的现场**不会自动回滚**（DDL 隐式提交），只能靠备份恢复——这就是 §7 的口径。
+`0001_init.sql` 是 `CREATE TABLE IF NOT EXISTS` / `ADD CONSTRAINT`，`0002` 是 `ADD KEY`，
+`0003_roots_filename_tags.sql` 是**第一条 alter 型补列**迁移（`ADD COLUMN IF NOT EXISTS`）。
+- 补列对已存在表有效，既有行取 DDL 默认值（`filename_tags` 默认 0，行为不变）；
+- MariaDB DDL 隐式提交，所以 alter 型迁移必须写成可重跑的 `IF NOT EXISTS` 形式；
+- **没有 down 迁移**：回滚只能靠备份恢复（`ymm restore` 会先另存现场）；
+- 演练脚本会自动把新迁移计入「已应用版本」，并在旧库上验证补列后旧数据仍可读
+  （`scripts/upgrade-rollback-drill.sh` 第 5 步）。
 
 ### 问题 5：distroless 镜像里没有数据库客户端
 
