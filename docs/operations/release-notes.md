@@ -244,3 +244,63 @@ PATCH /admin/roots/{id}      {"trusted": true}
 仍未提供：
 - 反向迁移（MariaDB → SQLite）——当前没有需求，且两套 schema 语义不完全对等；
 - 增量/在线迁移（现在是离线一次性搬，大库需停机窗口）。
+
+---
+
+# 真实浏览器验收与 M4 增量（2026-11-20 追加）
+
+## 16. 浏览器 WebGL 验收：从「未验证」变为「已验收」
+
+之前所有预览相关的结论都缺最后一环：没有在真浏览器里渲染过。现在补上了：
+
+- `scripts/install-chrome.sh`：把 chrome-headless-shell 装进 `.toolchain/chrome`
+  （Debian 包解压方案补齐 20+ 运行库，无需 root）；
+- `web/verify.html` + `web/src/verify/main.ts`：加载后端真实产出的 ModelIR 与贴图，
+  用真实 WebGL2 渲染并做四项断言；
+- `web/scripts/verify-webgl.mjs`：puppeteer-core 驱动（复用上面的 Chrome，不下载浏览器），
+  等 `window.__verify` 就绪后取结果，并导出页面内 2D 快照作为人工复核图；
+- `web/src/viewer/scene.ts`：新增 `captureFrame()`（同步 render + readPixels），
+  为缩略图与自动化验收提供确定性路径。
+
+实测（本机 Linux x64，ANGLE + SwiftShader 软件渲染）：
+
+```
+WEBGL2:ok  RENDERER=ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)
+BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
+截图：docs/evidence/webgl-verify.png（可见渲染结果）
+```
+
+**顺带发现一个真问题**：合成样本原来的 1×1 贴图是全透明的，配合 `cutout` 材质
+会让所有片元被 alphaTest 丢弃——浏览器里什么都看不到，而单测只校验 IR 结构，
+完全发现不了。现已换成 8×8 不透明贴图，并用像素断言锁死。
+
+## 17. M4：打包、升级与回滚
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 发行包（tar.gz + zip + SHA256SUMS + VERSION.txt） | 已验收 | `scripts/build-release.sh` 真跑；解包后 `ymm version` 可用 |
+| 升级（0001 → 0002 真跨版本迁移） | 已验收 | `scripts/upgrade-rollback-drill.sh` 13 步全 PASS |
+| 回滚（= 备份恢复，没有 down 迁移） | 已验收 | 同上：破坏后恢复到备份点，逐表计数一致 |
+| systemd 单元 | **未验证** | 本机无 systemd；单元文件与文档标注复验命令 |
+| OCI 镜像 | **未验证** | 本机无 docker/podman；只做人工审查（`packaging/docker/REVIEW.md`） |
+| Windows 运行 | **未验证** | 只有交叉编译；`packaging/windows/README.md` 列了 10 条未验证项 |
+
+打包过程中发现并修掉的问题：
+
+1. **`--web-dir` 不存在时 `serve` 启动即 panic**（`GET /` 与 `/api/v1/` 路由冲突）——
+   已改为用不带方法的 `/` 注册并在处理器里判定，前端未构建时正常降级为 API-only。
+2. **Windows 同目录找不到 worker**：`workerPath()` 只 stat `ymm-worker`，不补 `.exe`，
+   表现为"服务能起、预览全部 404"——已同时尝试两个文件名并有测试锁定。
+3. `pnpm -C web build` 在干净检出上因遗留的 `allowBuilds: puppeteer` 占位退出 1——
+   已清空白名单（`puppeteer-core` 不需要安装脚本）并固定版本。
+4. 容器内 `ymm backup` 不可用：distroless 没有 `mariadb-dump`，已提供 `runtime-debian` target。
+5. 迁移不可回退且只做 create/add：升级窗口依赖备份恢复，已写进部署文档的硬约束。
+
+## 18. 迁移工具补齐（回滚与可恢复）
+
+- 新增 `ymm migrate-to-sqlite`（MariaDB → SQLite 回滚路径），校验含
+  「FTS 行数 == models 行数」（证明触发器把检索索引建起来了）；
+- 正向迁移支持 `--checkpoint`（按表提交、中断续跑）与 `--since`（仅 `audit_events` 增量追加，
+  **不是 CDC**）；
+- 修掉两个会静默丢数据的 bug：迁移丢 `roots.trusted`；MySQL 驱动把文本读成 `[]byte`
+  导致 SQLite 里落成 BLOB、主键约束失效。

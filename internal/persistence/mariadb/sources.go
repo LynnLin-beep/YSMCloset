@@ -83,50 +83,45 @@ func (r *sourceRepo) ListByRoot(ctx context.Context, rootID domain.RootID) ([]do
 //
 // 方言差异：MariaDB 没有「UPDATE 未匹配后 INSERT」的原子写法，因此在 INSERT 撞到
 // 唯一键（并发对账）时回退成一次 UPDATE，再按路径回读。
+// Upsert 按 (root_id, rel_path) 写入来源；返回持久化后的记录。
+//
+// 为什么是单条 INSERT … ON DUPLICATE KEY UPDATE 而不是「先 UPDATE 再 INSERT」：
+// 在 REPEATABLE READ 下，对**不存在的行**执行 UPDATE 会在索引区间上加间隙锁，
+// 多个 worker 并发登记同根目录的不同路径时极易 1213 死锁（性能基线实测必现）。
+//
+// 并发插入同一唯一索引区间仍可能死锁（insert-intention 锁冲突是 InnoDB 的预期行为），
+// 因此外面套了有界重试。
+//
+// 契约：不覆盖既有行的 id 与 created_at；**空状态表示"保留既有状态"**——
+// 所以插入分支用 pending，更新分支用调用方原样传入的值（空串时保留原值）。
 func (r *sourceRepo) Upsert(ctx context.Context, s domain.Source) (*domain.Source, error) {
 	if s.ID == "" {
 		return nil, fmt.Errorf("mariadb: source id is required")
 	}
-	res, err := r.q.ExecContext(ctx,
-		`UPDATE sources
-		 SET file_kind = ?, size_bytes = ?, mtime_ns = ?, content_digest = ?,
-		     generation = ?, status = COALESCE(NULLIF(?, ''), status), scan_generation = ?, updated_at = ?
-		 WHERE root_id = ? AND rel_path = ?`,
-		string(s.FileKind), s.SizeBytes, s.MTimeNS, s.ContentDigest,
-		s.Generation, string(s.Status), s.ScanGeneration, micro(s.UpdatedAt),
-		s.RootID, s.RelPath)
-	if err != nil {
-		return nil, fmt.Errorf("mariadb: upsert source (update): %w", err)
+	insertStatus := s.Status
+	if insertStatus == "" {
+		insertStatus = domain.SourcePending
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return nil, fmt.Errorf("mariadb: upsert source (update): %w", err)
-	}
-	if affected == 0 {
-		status := s.Status
-		if status == "" {
-			status = domain.SourcePending
-		}
-		_, err := r.q.ExecContext(ctx,
-			`INSERT INTO sources (`+sourceColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	err := retryOnDeadlock(ctx, 3, func() error {
+		_, execErr := r.q.ExecContext(ctx,
+			`INSERT INTO sources (`+sourceColumns+`)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON DUPLICATE KEY UPDATE
+			   file_kind = VALUES(file_kind),
+			   size_bytes = VALUES(size_bytes),
+			   mtime_ns = VALUES(mtime_ns),
+			   content_digest = VALUES(content_digest),
+			   generation = VALUES(generation),
+			   status = COALESCE(NULLIF(?, ''), status),
+			   scan_generation = VALUES(scan_generation),
+			   updated_at = VALUES(updated_at)`,
 			s.ID, s.RootID, s.RelPath, string(s.FileKind), s.SizeBytes, s.MTimeNS, s.ContentDigest,
-			s.Generation, string(status), s.ScanGeneration, micro(s.CreatedAt), micro(s.UpdatedAt))
-		if err != nil {
-			// 并发对账可能抢先插入同一路径：回退成更新，而不是把 1062 抛给上层。
-			if !isDuplicateKey(err) {
-				return nil, fmt.Errorf("mariadb: upsert source (insert): %w", err)
-			}
-			if _, err := r.q.ExecContext(ctx,
-				`UPDATE sources
-				 SET file_kind = ?, size_bytes = ?, mtime_ns = ?, content_digest = ?,
-				     generation = ?, status = COALESCE(NULLIF(?, ''), status), scan_generation = ?, updated_at = ?
-				 WHERE root_id = ? AND rel_path = ?`,
-				string(s.FileKind), s.SizeBytes, s.MTimeNS, s.ContentDigest,
-				s.Generation, string(s.Status), s.ScanGeneration, micro(s.UpdatedAt),
-				s.RootID, s.RelPath); err != nil {
-				return nil, fmt.Errorf("mariadb: upsert source (retry update): %w", err)
-			}
-		}
+			s.Generation, string(insertStatus), s.ScanGeneration, micro(s.CreatedAt), micro(s.UpdatedAt),
+			string(s.Status))
+		return execErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: upsert source: %w", err)
 	}
 	return r.ByPath(ctx, s.RootID, s.RelPath)
 }

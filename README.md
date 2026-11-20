@@ -74,16 +74,22 @@ tests/{acceptance,parity,migration}   端到端 / 跨后端等价 / 迁移
 依赖方向：`httpapi → app → {catalog,policy,search,jobs,preview,scanner}`；
 适配器实现在最外层；`internal/wire` 是唯一组装点。
 
-## 测试
+## 测试与验证
 
 ```bash
 . scripts/env.sh
 . scripts/ci-local-mariadb.sh      # 起库并导出 YMM_DB_DSN / YMM_DB_ADMIN_DSN
 go test ./... -count=1             # 全部（需要 MariaDB）
-scripts/ci.sh                      # 等价 CI：gofmt/vet/交叉编译/测试/web/契约对齐
+scripts/ci.sh                      # 等价 CI：gofmt/vet/交叉编译/测试/web/浏览器/契约对齐
 ```
 
-本机没有 gcc，`-race` 只能在 CI 主机跑（`scripts/ci.sh` 会探测并退化）。
+- **浏览器真机验收**：`scripts/install-chrome.sh`（一次性装 chrome-headless-shell）
+  之后 `scripts/verify-webgl.sh` 会用真实 WebGL2 渲染一份后端产出的 IR，
+  断言非背景像素、动画驱动、无加载警告，并落截图到 `docs/evidence/`。
+- **性能基线**：`scripts/perf-baseline.sh`（50k 模型 / 250k 标签关联，见
+  `docs/compat/perf-baseline.md`）。
+- **升级与回滚演练**：`scripts/upgrade-rollback-drill.sh`（真跨版本迁移 + 备份恢复）。
+- 本机没有 gcc，`-race` 只能在 CI 主机跑（`scripts/ci.sh` 会探测并退化）。
 
 ## 已知边界（详见 release notes）
 

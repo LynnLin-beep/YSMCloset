@@ -1,5 +1,10 @@
-allowBuilds:
-  puppeteer: set this to true or false
+# pnpm 的构建脚本白名单与最小发布期例外。
+#
+# 只允许确实需要安装期脚本的包；puppeteer-core **不需要**（它不下载浏览器，
+# 我们复用 scripts/install-chrome.sh 装好的 chrome-headless-shell）。
+# 之前这里留了 `puppeteer: set this to true or false` 的占位，会让干净检出上的
+# `pnpm add/build` 报 ERR_PNPM_IGNORED_BUILDS 并退出 1。
+allowBuilds: {}
 minimumReleaseAgeExclude:
   - '@vitest/mocker@5.1.1'
   - '@vitest/spy@5.1.1'

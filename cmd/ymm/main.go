@@ -67,6 +67,8 @@ func main() {
 		err = runUserInit(args)
 	case "migrate-from-sqlite":
 		err = runMigrateFromSQLite(args)
+	case "migrate-to-sqlite":
+		err = runMigrateToSQLite(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -85,7 +87,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `用法: ymm <serve|scan|doctor|backup|restore|user-init> [flags]
+	fmt.Fprint(os.Stderr, `用法: ymm <serve|scan|doctor|backup|restore|user-init|migrate-from-sqlite|migrate-to-sqlite> [flags]
 
   serve      启动 Web 服务（默认只监听 127.0.0.1）
   scan       对根目录执行一次对账
@@ -93,6 +95,8 @@ func usage() {
   backup     备份数据库（一致性快照）
   restore    从备份恢复
   user-init  创建初始管理员（打印一次性口令）
+  migrate-from-sqlite  SQLite → MariaDB（支持 --checkpoint 续跑、--since 追加审计）
+  migrate-to-sqlite    MariaDB → SQLite（回滚路径）
 
 `)
 }
@@ -154,16 +158,27 @@ func runServe(args []string) error {
 	mux := http.NewServeMux()
 	mux.Handle("/api/v1/", api)
 	mux.HandleFunc("/healthz", healthz)
+	// 注意：`GET /` 与 `/api/v1/` 在 Go 1.22 的 mux 里会 panic
+	// （前者方法更具体、路径更泛）。降级分支因此用不带方法的 `/` 注册，
+	// 并在处理器里自行判定路径与方法——「前端未构建」必须能降级，而不是启动即崩。
 	if fi, err := os.Stat(*webDir); err == nil && fi.IsDir() {
 		mux.Handle("/", spaHandler(*webDir))
 		logger.Info("serving web assets", "dir", *webDir)
 	} else {
-		mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		logger.Warn("web assets not found; serving API only",
+			"webDir", *webDir, "hint", "pnpm -C web build")
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/" {
 				http.NotFound(w, r)
 				return
 			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "private, no-store")
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"service": "ymm",
 				"version": version,

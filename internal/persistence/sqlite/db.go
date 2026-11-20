@@ -117,21 +117,23 @@ func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx
 		return fmt.Errorf("sqlite: begin: %w", err)
 	}
 	t := &tx{q: sqlTx, sqlTx: sqlTx}
+
+	// 只要没提交就回滚，无论以何种方式离开（返回、错误、panic、runtime.Goexit）。
+	// 旧写法只在 panic 分支回滚，t.Fatalf（Goexit）会让事务一直开着并占住连接。
+	committed := false
 	defer func() {
-		// fn 内 panic 时也保证连接归还，避免连接池被永久占满。
-		if p := recover(); p != nil {
+		if !committed {
 			_ = sqlTx.Rollback()
-			panic(p)
 		}
 	}()
+
 	if err := fn(context.WithValue(ctx, txCtxKey{}, t), t); err != nil {
-		_ = sqlTx.Rollback()
 		return err
 	}
 	if err := sqlTx.Commit(); err != nil {
-		_ = sqlTx.Rollback()
 		return fmt.Errorf("sqlite: commit: %w", err)
 	}
+	committed = true
 	return nil
 }
 

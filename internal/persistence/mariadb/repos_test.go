@@ -3,6 +3,8 @@ package mariadb
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -816,5 +818,74 @@ func TestPreviewBindings(t *testing.T) {
 	}
 	if err := bindings.Invalidate(ctx, "bind-missing", "ADMIN", testNow); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("invalidate missing err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestSourcesUpsertConcurrentWriters 锁定并发登记不出现 1213 死锁。
+//
+// 背景（2026-11-20 性能基线）：旧的「UPDATE 缺行 → INSERT」实现在 REPEATABLE READ 下
+// 会对索引区间加间隙锁，4 个写者并发登记同根目录的不同路径时必现
+// `Error 1213: Deadlock found`。改成单条 INSERT … ON DUPLICATE KEY UPDATE 后，
+// 每个写者只锁自己那一行。
+//
+// 断言：全部成功、每个路径恰好一行、没有重复 ID。
+func TestSourcesUpsertConcurrentWriters(t *testing.T) {
+	db := openTestDB(t)
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Roots().Create(ctx, domain.Root{ID: "root-c", Path: "/concurrent", CreatedAt: testNow})
+	}); err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+
+	const writers = 8
+	const perWriter = 12
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				rel := fmt.Sprintf("w%d/m%d", w, i)
+				err := db.WithTx(context.Background(), func(ctx context.Context, tx app.Tx) error {
+					_, err := tx.Sources().Upsert(ctx, domain.Source{
+						ID:     domain.SourceID(fmt.Sprintf("src-%d-%d", w, i)),
+						RootID: "root-c", RelPath: rel, FileKind: domain.FileDir,
+						SizeBytes: 1, Generation: 1, Status: domain.SourcePending,
+						ScanGeneration: 1, CreatedAt: testNow, UpdatedAt: testNow,
+					})
+					return err
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent upsert failed: %v", err)
+	}
+
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		list, err := tx.Sources().ListByRoot(ctx, "root-c")
+		if err != nil {
+			return err
+		}
+		if len(list) != writers*perWriter {
+			t.Fatalf("sources = %d, want %d", len(list), writers*perWriter)
+		}
+		seen := map[domain.SourceID]bool{}
+		for _, s := range list {
+			if seen[s.ID] {
+				t.Fatalf("duplicate source id %s", s.ID)
+			}
+			seen[s.ID] = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify: %v", err)
 	}
 }

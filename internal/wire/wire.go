@@ -461,8 +461,11 @@ func workerPath() string {
 	if v := strings.TrimSpace(os.Getenv("YMM_WORKER_PATH")); v != "" {
 		return v
 	}
-	if exe, err := os.Executable(); err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "ymm-worker")
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	for _, candidate := range workerCandidates(filepath.Dir(exe)) {
 		if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
 			return candidate
 		}
@@ -471,6 +474,19 @@ func workerPath() string {
 		return p
 	}
 	return ""
+}
+
+// workerCandidates 返回同目录下 worker 的候选文件名（按优先级）。
+//
+// Windows 上可执行文件必须带 .exe：只 stat "ymm-worker" 会永远失败，
+// 表现为「服务能起、预览全部 404」，很难定位。这里两个名字都试。
+func workerCandidates(dir string) []string {
+	names := []string{"ymm-worker", "ymm-worker.exe"}
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		out = append(out, filepath.Join(dir, name))
+	}
+	return out
 }
 
 // openStore 按 Options 选择并打开存储后端。

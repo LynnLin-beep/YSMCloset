@@ -141,21 +141,27 @@ func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx
 		return fmt.Errorf("mariadb: begin: %w", err)
 	}
 	t := &tx{q: sqlTx, sqlTx: sqlTx}
+
+	// 无论以何种方式离开（正常返回、返回错误、panic、runtime.Goexit），
+	// 只要没提交就必须回滚。
+	//
+	// 为什么不能只在 panic 分支回滚：测试里的 t.Fatalf 触发的是 runtime.Goexit，
+	// 不是 panic；旧写法会让事务一直开着，连接带着未提交事务回到池里，
+	// 持有元数据锁 → 之后任何 DROP/ALTER 都会无限等待（实测把测试套件卡死 5 分钟）。
+	committed := false
 	defer func() {
-		// fn 内 panic 时也保证事务回滚、连接归还。
-		if p := recover(); p != nil {
+		if !committed {
 			_ = sqlTx.Rollback()
-			panic(p)
 		}
 	}()
+
 	if err := fn(context.WithValue(ctx, txCtxKey{}, t), t); err != nil {
-		_ = sqlTx.Rollback()
 		return err
 	}
 	if err := sqlTx.Commit(); err != nil {
-		_ = sqlTx.Rollback()
 		return fmt.Errorf("mariadb: commit: %w", err)
 	}
+	committed = true
 	return nil
 }
 
@@ -364,3 +370,48 @@ func isDuplicateKey(err error) bool {
 
 // scanner 是 *sql.Row / *sql.Rows 的公共最小接口。
 type scanner interface{ Scan(dest ...any) error }
+
+// retryOnDeadlock 对 InnoDB 死锁（1213）与锁等待超时（1205）做有界重试。
+//
+// 为什么需要：并发 INSERT 到同一个唯一索引区间时，insert-intention 锁之间的
+// 死锁是 InnoDB 的**预期行为**（不是 bug），标准做法是由客户端重试整个事务/语句。
+// 实测：8 个写者并发登记同根目录的不同路径，单条 ODKU 仍可能 1213。
+//
+// 只对这两类错误重试，且最多 attempts 次：其它错误立即返回，避免把确定性失败
+// 变成慢速重试。
+func retryOnDeadlock(ctx context.Context, attempts int, fn func() error) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if !isDeadlock(err) {
+			return err
+		}
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(time.Duration(i+1) * 10 * time.Millisecond):
+			}
+		}
+	}
+	return err
+}
+
+// isDeadlock 判断是否为可重试的锁冲突。
+func isDeadlock(err error) bool {
+	if err == nil {
+		return false
+	}
+	var me *mysql.MySQLError
+	if errors.As(err, &me) {
+		return me.Number == 1213 || me.Number == 1205
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Error 1213") || strings.Contains(msg, "Error 1205") ||
+		strings.Contains(msg, "Deadlock found") || strings.Contains(msg, "Lock wait timeout")
+}

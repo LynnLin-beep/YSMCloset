@@ -31,7 +31,7 @@ importers:
         specifier: 7.13.0
         version: 7.13.0(typescript@5.9.3)
       puppeteer-core:
-        specifier: ^25.18.1
+        specifier: 25.18.1
         version: 25.18.1
       typescript:
         specifier: 5.9.3
