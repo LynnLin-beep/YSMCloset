@@ -23,6 +23,8 @@ func runMigrateFromSQLite(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "只统计源库行数，不写目标库")
 	force := fs.Bool("force", false, "允许写入非空目标库")
 	includeSessions := fs.Bool("include-sessions", false, "同时迁移会话（默认不迁移，用户需重新登录）")
+	checkpoint := fs.String("checkpoint", "", "进度文件：按表提交并支持中断后续跑（已完成的检查点会被拒绝）")
+	since := fs.String("since", "", "只搬运该时间（RFC3339）之后的 audit_events；其他表仍全量")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -47,6 +49,8 @@ func runMigrateFromSQLite(args []string) error {
 		DryRun:          *dryRun,
 		Force:           *force,
 		IncludeSessions: *includeSessions,
+		CheckpointPath:  *checkpoint,
+		Since:           *since,
 	})
 	if err != nil {
 		return err
