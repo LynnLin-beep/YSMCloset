@@ -187,13 +187,18 @@ paths:
         - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**；
         - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。
         HEAD 请求会与 GET 一样触发完整打包（Go 1.22+ 的 GET 路由同时匹配 HEAD），
-        这是已知代价，暂不做额外优化。
+        这是已知代价，暂不做额外优化；但 HEAD 只探活——它**不写** model.package_download 审计。
+        大小上限按**交付物**判定：估算计入每条目的 zip 结构开销（本地头 + 中央目录 + 两次名字），
+        条目数上限 10000，且在写入过程中与收尾时各复查一次落盘字节，绝不交付超限包。
       responses:
         '200':
           description: 源包字节流（单文件直传，或目录现场打包的 zip）
           headers:
             Content-Disposition:
-              description: 'attachment; filename="<safe name>"'
+              description: >-
+                附件头，RFC 6266 双写法：
+                `attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`。
+                中文模型名走 filename*（curl -OJ / 浏览器据此落成原名），旧客户端读 ASCII 兜底。
               schema: { type: string }
             X-Content-Type-Options:
               schema: { type: string, enum: [nosniff] }
@@ -230,7 +235,10 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '413':
-          description: 源包超过 YMM_PACKAGE_MAX_BYTES，code = PAYLOAD_TOO_LARGE
+          description: >-
+            源包（交付物）超过 YMM_PACKAGE_MAX_BYTES，code = PAYLOAD_TOO_LARGE。
+            文案是下载专用的 "package exceeds the configured size limit"，
+            与"请求体过大"区分（处置不同：换版本/调上限 vs 分页/缩小请求）。
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

@@ -32,7 +32,59 @@ const (
 	auditPackageDownload = "model.package_download"
 	// packageZipPrefix 让残留的临时文件一眼可辨：清理脚本按前缀兜底时不会误删别的文件。
 	packageZipPrefix = "pkg-"
+
+	// packageEntryOverhead 是 zip 每个条目的固定结构开销估算（字节）。
+	//
+	// zip 里每个条目有两份头：本地头 30 B + 中央目录项 46 B = 76 B，外加**两处各存一次**
+	// 条目名（所以估算里另有 2×len(name)）。60 字符的名字合计约 196 B，与实操经验值
+	// 每条目 ~200 B 一致；这里取 200 作为保守下限：宁可把临界包判成 413，也不要交付
+	// 一个超出上限的包。
+	//
+	// 为什么必须有它（fix round 2 / I1）：只累加净内容会低估到离谱——400 个 0 字节文件
+	// 实测交付 49,222 B（净内容估算 0 B，是 1024 B 上限的 48 倍）；2000 个 1 字节文件
+	// 交付 271,862 B（136 倍）。默认 512 MiB 上限下，约 440 万个空文件就能"合法"超限。
+	packageEntryOverhead = 200
+
+	// maxPackageEntries 是单包允许的条目数上限（fix round 2 / I1）。
+	//
+	// 取值依据：默认上限 512 MiB ÷ 每条目 200 B ≈ 260 万条目是"理论上限"，
+	// 但真实整合包（贴图/动画/模型 JSON）是数百到数千条目量级；10000 既容得下超大包，
+	// 又把病态输入（目录里上百万个空文件）的堆内存、CPU 与临时磁盘开销钉死——
+	// 没有这条上限时，`entries` 切片本身就会先吃掉与条目数同量级的内存。
+	maxPackageEntries = 10000
+
+	// packageDirBatch 是逐目录读取的批大小（条）。
+	//
+	// 用分批 ReadDir 而不是 ReadDir(-1)：后者会把一个目录的全部目录项一次性读进内存，
+	// 百万条目的病态目录在"条目数上限"生效之前就已经把堆打满。
+	packageDirBatch = 256
+
+	// packageSizeCheckEvery 是写入期复查已交付字节的间隔（条）。
+	//
+	// 估算只能给出上界（名字长短、deflate 边界都会让实际值偏离），所以边写边量：
+	// 每 64 条 fstat 一次临时文件，超过上限立即中止并删文件。最后一个条目也会复查
+	// （见 writePackageZip），因此不会"最后一条正好越界"却漏判。
+	packageSizeCheckEvery = 64
 )
+
+// packageProbeKey 是"这次取包只是探活（HEAD）"的上下文标记类型。
+type packageProbeKey struct{}
+
+// WithPackageProbe 标记"这次取包只是探活（HEAD），不是取件"。
+//
+// 为什么用上下文而不是给 Service.OpenPackage 加参数：Service 是冻结契约（T8 签名），
+// 而"是否记审计"是实现细节。语义上 HEAD 与 GET 走完全相同的守卫与打包，
+// 只是不写 model.package_download —— 审计记的是"有人取走了包"，
+// 探活会污染追责记录（也给了刷审计表的办法）。
+func WithPackageProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, packageProbeKey{}, true)
+}
+
+// packageProbe 报告本次调用是否只是探活。
+func packageProbe(ctx context.Context) bool {
+	v, _ := ctx.Value(packageProbeKey{}).(bool)
+	return v
+}
 
 // errUnsafePackagePath 表示来源 rel_path 或包内条目通不过路径守卫。
 //
@@ -74,12 +126,15 @@ func (a *App) OpenPackage(ctx context.Context, p domain.Principal, modelID domai
 
 	// 审计在返回流之前落库：写入失败时响应还没开始，客户端拿到 500，
 	// 而不是"包已经下载成功但审计里没有记录"这种无法追责的状态。
-	detail := packageAuditDetail(target.version, stream.Size)
-	if err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
-		return a.audit(ctx, tx, p, auditPackageDownload, "model", string(modelID), detail)
-	}); err != nil {
-		_ = stream.Reader.Close()
-		return nil, err
+	// HEAD 探活（app.WithPackageProbe）跳过审计：那不是"取走了包"。
+	if !packageProbe(ctx) {
+		detail := packageAuditDetail(target.version, stream.Size)
+		if err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+			return a.audit(ctx, tx, p, auditPackageDownload, "model", string(modelID), detail)
+		}); err != nil {
+			_ = stream.Reader.Close()
+			return nil, err
+		}
 	}
 	return stream, nil
 }
@@ -241,11 +296,13 @@ func (a *App) packPackageDir(ctx context.Context, root *os.Root, rel string) (*d
 		// rel 合法但最后一段不是合法名字（例如根目录自身 "."）：没有可用的附件名。
 		return nil, domain.ErrNotFound
 	}
-	entries, estimated, err := collectPackageEntries(ctx, root, rel, base)
+	entries, estimated, err := collectPackageEntries(ctx, root, rel, base, a.cfg.PackageMaxBytes)
 	if err != nil {
 		return nil, err
 	}
 	if estimated > a.cfg.PackageMaxBytes {
+		// 估算已含每条目的结构开销（见 packageEntryOverhead）；真正的上界断言在这里，
+		// 因此"400 个 0 字节文件 + 1 KiB 上限"这类包**不会**走到创建临时文件这一步。
 		return nil, domain.ErrPayloadTooLarge
 	}
 
@@ -283,14 +340,19 @@ func (a *App) packPackageDir(ctx context.Context, root *os.Root, rel string) (*d
 	}, nil
 }
 
-// writePackageZip 写入 zip 并返回实际字节数。
+// writePackageZip 写入 zip 并返回实际字节数（落盘后的真实大小）。
+//
+// 两道检查缺一不可（fix round 2 / I1）：
+//   - 单个文件超过上限时立刻中止：否则会先把几百 MB 白写进临时文件再判超限；
+//   - 每 packageSizeCheckEvery 条（以及最后一条）fstat 临时文件复查真实大小：
+//     估算只能给上界（名字长短、deflate 边界都会让实际值偏离），"写入中复查"
+//     才是"绝不交付超限包"的最后一道真值。
 //
 // ctx 在每个条目开头检查：大目录打包可能持续数十秒，客户端关掉标签页后
-// 必须尽快停下并让 defer 清理临时文件（设计稿 §6「流式返回后删除」）。
+// 必须尽快停下并让调用方清理临时文件（设计稿 §6「流式返回后删除」）。
 func writePackageZip(ctx context.Context, dst *os.File, root *os.Root, entries []packageEntry, maxBytes int64) (int64, error) {
 	zw := zip.NewWriter(dst)
-	var content int64
-	for _, e := range entries {
+	for i, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
@@ -298,53 +360,88 @@ func writePackageZip(ctx context.Context, dst *os.File, root *os.Root, entries [
 			if _, err := zw.Create(e.name + "/"); err != nil {
 				return 0, err
 			}
-			continue
-		}
-		w, err := zw.Create(e.name)
-		if err != nil {
-			return 0, err
-		}
-		src, err := root.Open(e.rel)
-		if err != nil {
-			// 收集之后被删/被换成链接：按"源不可用"处理，绝不跟随。
-			return 0, domain.ErrNotFound
-		}
-		st, statErr := src.Stat()
-		if statErr != nil || !st.Mode().IsRegular() {
+		} else {
+			w, err := zw.Create(e.name)
+			if err != nil {
+				return 0, err
+			}
+			src, err := root.Open(e.rel)
+			if err != nil {
+				// 收集之后被删/被换成链接：按"源不可用"处理，绝不跟随。
+				return 0, domain.ErrNotFound
+			}
+			st, statErr := src.Stat()
+			if statErr != nil || !st.Mode().IsRegular() {
+				_ = src.Close()
+				return 0, domain.ErrNotFound
+			}
+			if st.Size() > maxBytes {
+				_ = src.Close()
+				return 0, domain.ErrPayloadTooLarge
+			}
+			n, copyErr := io.Copy(w, src)
 			_ = src.Close()
-			return 0, domain.ErrNotFound
+			if copyErr != nil {
+				return 0, copyErr
+			}
+			if n > maxBytes {
+				return 0, domain.ErrPayloadTooLarge
+			}
 		}
-		n, copyErr := io.Copy(w, src)
-		_ = src.Close()
-		if copyErr != nil {
-			return 0, copyErr
-		}
-		content += n
-		// 估算与实际写入之间文件可能变大：超过上限就中止（临时文件由调用方删除）。
-		if content > maxBytes {
-			return 0, domain.ErrPayloadTooLarge
+		if (i+1)%packageSizeCheckEvery == 0 || i == len(entries)-1 {
+			st, err := dst.Stat()
+			if err != nil {
+				return 0, fmt.Errorf("app: stat package temp file: %w", err)
+			}
+			if st.Size() > maxBytes {
+				return 0, domain.ErrPayloadTooLarge
+			}
 		}
 	}
 	if err := zw.Close(); err != nil {
 		return 0, err
 	}
-	// Content-Length 以落盘的实际大小为准（zip 还有头部/目录开销，估算只算净内容）。
+	// 收尾复查：zw.Close() 会写中央目录（每条目 ~46 B + 名字），这部分不在
+	// 写入期的逐条 fstat 里，必须在交付前再量一次——否则"最后若干条正好卡在
+	// 上限边缘"的包会被判成放行（fix round 2 的 1 MiB 随机载荷用例就靠这条兜住）。
 	st, err := dst.Stat()
 	if err != nil {
 		return 0, fmt.Errorf("app: stat package temp file: %w", err)
 	}
+	if st.Size() > maxBytes {
+		return 0, domain.ErrPayloadTooLarge
+	}
+	// Content-Length 以落盘的实际大小为准（含 zip 中央目录）。
 	return st.Size(), nil
 }
 
-// collectPackageEntries 先序遍历包目录，返回条目清单与净内容字节数估算。
+// collectPackageEntries 先序遍历包目录，返回条目清单与**含结构开销**的字节估算。
 //
-// 只读元数据（Lstat/ReadDir），不读文件内容：估算阶段的代价与包大小无关，
+// 只读元数据（Lstat/ReadDir），不读文件内容：估算阶段的代价与包内容大小无关，
 // 因此"超限"能在创建临时文件之前就被判定。
-func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string) ([]packageEntry, int64, error) {
+//
+// 三个上界同时生效（fix round 2 / I1）：
+//   - 字节估算 = Σ(净内容 + 每条目结构开销)，不是只数净内容（否则 400 个空文件=0 B）；
+//   - 条目数 ≤ maxPackageEntries（否则 entries 切片本身先吃掉同量级堆内存）；
+//   - 逐目录分批 ReadDir，避免先一次性读入某个病态目录的全部目录项。
+func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string, maxBytes int64) ([]packageEntry, int64, error) {
 	type job struct{ rel, zipBase string }
 	queue := []job{{rel: rel, zipBase: base}}
 	var entries []packageEntry
 	var total int64
+
+	// addEntry 累加估算并在越界时立刻失败（早失败 = 不白走完整棵树）。
+	addEntry := func(e packageEntry, nameLen int, content int64) error {
+		if len(entries) >= maxPackageEntries {
+			return domain.ErrPayloadTooLarge
+		}
+		total += content + packageEntryOverhead + int64(2*nameLen)
+		if total > maxBytes {
+			return domain.ErrPayloadTooLarge
+		}
+		entries = append(entries, e)
+		return nil
+	}
 
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -357,41 +454,67 @@ func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string)
 		if err != nil {
 			return nil, 0, fmt.Errorf("app: read package directory: %w", err)
 		}
-		items, err := dir.ReadDir(-1)
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = dir.Close()
+				return nil, 0, err
+			}
+			items, readErr := dir.ReadDir(packageDirBatch)
+			if len(items) > 0 {
+				// 批内排序：小目录（绝大多数）因此是稳定全序，大目录只保证批内有序。
+				// zip 条目顺序不影响解压语义，这里只为复现性尽量稳定。
+				sort.Slice(items, func(i, j int) bool { return items[i].Name() < items[j].Name() })
+				for _, item := range items {
+					name := item.Name()
+					if !validPackageName(name) {
+						_ = dir.Close()
+						// 扫描器不会登记这种名字；下载也不肯把它们放进 zip
+						// （反斜杠/控制字符/Windows 非法形态在别的平台上会被解压成
+						// 另一条路径或直接失败）。
+						return nil, 0, domain.ErrNotFound
+					}
+					childRel := path.Join(cur.rel, name)
+					zipName := cur.zipBase + "/" + name
+					fi, statErr := root.Lstat(childRel)
+					if statErr != nil {
+						_ = dir.Close()
+						return nil, 0, domain.ErrNotFound
+					}
+					mode := fi.Mode()
+					switch {
+					case mode&fs.ModeSymlink != 0:
+						_ = dir.Close()
+						// 包内符号链接：内容可能指向根外，zip 里也不该出现"看起来像文件"的链接。
+						return nil, 0, domain.ErrNotFound
+					case mode.IsDir():
+						if err := addEntry(packageEntry{name: zipName, rel: childRel, dir: true}, len(zipName)+1, 0); err != nil {
+							_ = dir.Close()
+							return nil, 0, err
+						}
+						queue = append(queue, job{rel: childRel, zipBase: zipName})
+					case mode.IsRegular():
+						if err := addEntry(packageEntry{name: zipName, rel: childRel}, len(zipName), fi.Size()); err != nil {
+							_ = dir.Close()
+							return nil, 0, err
+						}
+					default:
+						_ = dir.Close()
+						return nil, 0, domain.ErrNotFound
+					}
+				}
+			}
+			if readErr != nil {
+				_ = dir.Close()
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				return nil, 0, fmt.Errorf("app: read package directory: %w", readErr)
+			}
+			if len(items) == 0 {
+				break
+			}
+		}
 		_ = dir.Close()
-		if err != nil {
-			return nil, 0, fmt.Errorf("app: read package directory: %w", err)
-		}
-		sort.Slice(items, func(i, j int) bool { return items[i].Name() < items[j].Name() })
-
-		for _, item := range items {
-			name := item.Name()
-			if !validPackageName(name) {
-				// 扫描器不会登记这种名字；下载也不肯把它们放进 zip
-				// （反斜杠/控制字符在别的平台上会被解压成另一条路径）。
-				return nil, 0, domain.ErrNotFound
-			}
-			childRel := path.Join(cur.rel, name)
-			zipName := cur.zipBase + "/" + name
-			fi, err := root.Lstat(childRel)
-			if err != nil {
-				return nil, 0, domain.ErrNotFound
-			}
-			mode := fi.Mode()
-			switch {
-			case mode&fs.ModeSymlink != 0:
-				// 包内符号链接：内容可能指向根外，zip 里也不该出现"看起来像文件"的链接。
-				return nil, 0, domain.ErrNotFound
-			case mode.IsDir():
-				entries = append(entries, packageEntry{name: zipName, rel: childRel, dir: true})
-				queue = append(queue, job{rel: childRel, zipBase: zipName})
-			case mode.IsRegular():
-				entries = append(entries, packageEntry{name: zipName, rel: childRel})
-				total += fi.Size()
-			default:
-				return nil, 0, domain.ErrNotFound
-			}
-		}
 	}
 	return entries, total, nil
 }
@@ -434,9 +557,6 @@ func validPackageName(name string) bool {
 	if strings.ContainsAny(name, `/\`) {
 		return false
 	}
-	if len(name) >= 2 && name[1] == ':' {
-		return false // Windows 盘符（C:...）
-	}
 	if strings.HasPrefix(name, "//") {
 		return false // UNC
 	}
@@ -445,7 +565,41 @@ func validPackageName(name string) bool {
 			return false
 		}
 	}
+	// Windows 解压侧的非法形态（fix round 2）：下载侧是**产出 zip** 的一方，
+	// 让这些名字进包，等于把"在 Windows 上解不出来/解到别处"的包交给用户。
+	// 这些字符在 Linux 文件名里合法，但 zip 是跨平台的交付物，按最严口径收口。
+	if strings.ContainsAny(name, `:*?"<>|`) {
+		return false
+	}
+	// 尾随点/空格：Windows 会静默去掉，导致解压后与条目名不一致（甚至同名覆盖）。
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return false
+	}
+	// 保留设备名（含带扩展名的形态，如 "CON.txt"）：Windows 无法创建。
+	if windowsReservedName(name) {
+		return false
+	}
 	return true
+}
+
+// windowsReservedName 报告名字是否是 Windows 保留设备名（大小写不敏感，
+// 且以第一个 '.' 之前的主干比较：`NUL.txt` 同样不可创建）。
+func windowsReservedName(name string) bool {
+	stem := name
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(stem) == 4 {
+		switch strings.ToUpper(stem[:3]) {
+		case "COM", "LPT":
+			return stem[3] >= '1' && stem[3] <= '9'
+		}
+	}
+	return false
 }
 
 // tempPackageFile 在 Close 时删除临时 zip。

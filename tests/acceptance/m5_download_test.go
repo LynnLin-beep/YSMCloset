@@ -179,6 +179,18 @@ func apiErrorCode(t *testing.T, r resp) string {
 	return body.Code
 }
 
+// apiErrorMessage 取统一错误体的 message（用于断言"文案属于哪一类失败"）。
+func apiErrorMessage(t *testing.T, r resp) string {
+	t.Helper()
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(r.Body, &body); err != nil {
+		t.Fatalf("decode error body %q: %v", truncate(r.Body), err)
+	}
+	return body.Message
+}
+
 // auditDetails 返回某动作的全部审计 detail（按插入顺序）。
 //
 // 用独立只读连接查：WAL 允许并发读，不会占用服务自身的单写连接。
@@ -212,6 +224,10 @@ func (e *env) auditDetails(t *testing.T, action string) []string {
 // 不配置 YMM_ALLOW_PACKAGE_DOWNLOAD 时，即使版本已发布、来源 active、根开关开着，
 // 也必须 403 DOWNLOAD_DISABLED，并且响应体不得泄露源路径（错误信息不能变成探测器）。
 func TestPackageDownloadDisabledByDefaultReturns403(t *testing.T) {
+	// 固定宿主环境：宿主若导出 YMM_ALLOW_PACKAGE_DOWNLOAD=1，这条用例会假绿/假红。
+	// （wire.Build 会读环境变量，t.Setenv 让"默认关闭"只取决于本用例。）
+	t.Setenv("YMM_ALLOW_PACKAGE_DOWNLOAD", "")
+	t.Setenv("YMM_PACKAGE_MAX_BYTES", "")
 	e := newEnv(t)
 	e.seedAdmin(t)
 	admin := e.login("admin", "admin-password-123")
@@ -580,11 +596,110 @@ func TestPackageDownloadTooLargeReturns413(t *testing.T) {
 		if code := apiErrorCode(t, r); code != "PAYLOAD_TOO_LARGE" {
 			t.Fatalf("%s: code=%q want PAYLOAD_TOO_LARGE", name, code)
 		}
+		// 文案必须是"产物过大"，不是"请求体过大"：两者处置完全不同
+		// （换版本/调上限 vs 分页/缩小请求）。
+		if msg := apiErrorMessage(t, r); !strings.Contains(msg, "package") || strings.Contains(strings.ToLower(msg), "request body") {
+			t.Fatalf("%s: message=%q 需为下载专用文案（package exceeds …）", name, msg)
+		}
 		if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 			t.Fatalf("%s: 413 之前不应开始发送二进制流，Content-Type=%q", name, ct)
 		}
 	}
 	e.assertTmpEmpty(t, "超限拒绝后")
+}
+
+// TestPackageDownloadManyEmptyFilesRespectsLimit 是 I1 的 HTTP 级回归：
+// 400 个 0 字节文件 + 1 KiB 上限。修复前净内容估算为 0 B，交付 49,222 B（48× 上限）；
+// 修复后估算计入每条目结构开销，直接 413 且不落临时文件。
+func TestPackageDownloadManyEmptyFilesRespectsLimit(t *testing.T) {
+	e := newDownloadEnv(t, true, 1024)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+
+	root := t.TempDir()
+	pkg := filepath.Join(root, "empty_files")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	for i := 0; i < 400; i++ {
+		if err := os.WriteFile(filepath.Join(pkg, "e"+itoa(int64(i))), nil, 0o644); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	modelID, _ := e.seedPackageModel(t, root, "empty_files", domain.FileDir, true)
+
+	r := admin.Do(http.MethodGet, "/api/v1/models/"+string(modelID)+"/package", nil)
+	r.mustStatus(t, http.StatusRequestEntityTooLarge, "0 字节文件堆")
+	if code := apiErrorCode(t, r); code != "PAYLOAD_TOO_LARGE" {
+		t.Fatalf("code=%q want PAYLOAD_TOO_LARGE", code)
+	}
+	if len(r.Body) > 4096 {
+		t.Fatalf("返回体 %d 字节：看形状是交付了包而不是错误体", len(r.Body))
+	}
+	e.assertTmpEmpty(t, "0 字节文件堆拒绝后")
+}
+
+// TestPackageDownloadHeadDoesNotAudit 断言 HEAD 只是探活：
+// 200 + 正确的 Content-Length / 附件头，但**不写** model.package_download 审计；
+// 随后的 GET 才写一条（审计记的是"有人取走了包"）。
+func TestPackageDownloadHeadDoesNotAudit(t *testing.T) {
+	e := newDownloadEnv(t, true, 0)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+
+	root := t.TempDir()
+	payload := []byte("head-probe-payload")
+	if err := os.WriteFile(filepath.Join(root, "probe.zip"), payload, 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	modelID, _ := e.seedPackageModel(t, root, "probe.zip", domain.FileZip, true)
+	path := "/api/v1/models/" + string(modelID) + "/package"
+
+	head := admin.Do(http.MethodHead, path, nil)
+	head.mustStatus(t, http.StatusOK, "HEAD 探活")
+	if got := head.Header.Get("Content-Length"); got != itoa(int64(len(payload))) {
+		t.Fatalf("HEAD Content-Length=%q want %d", got, len(payload))
+	}
+	if cd := head.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Fatalf("HEAD Content-Disposition=%q 需为附件", cd)
+	}
+	if len(head.Body) != 0 {
+		t.Fatalf("HEAD 不应有响应体，实际 %d 字节", len(head.Body))
+	}
+	if details := e.auditDetails(t, "model.package_download"); len(details) != 0 {
+		t.Fatalf("HEAD 不应写下载审计，实际 %v", details)
+	}
+
+	get := admin.Do(http.MethodGet, path, nil)
+	get.mustStatus(t, http.StatusOK, "GET 取件")
+	if details := e.auditDetails(t, "model.package_download"); len(details) != 1 {
+		t.Fatalf("GET 应写一条下载审计，实际 %v", details)
+	}
+}
+
+// TestPackageDownloadChineseFilenameRFC6266 断言中文模型名的附件头：
+// ASCII 兜底 + filename*=UTF-8”（curl -OJ 才会落成 "中文模型.zip" 而不是 %E4%B8%AD…）。
+func TestPackageDownloadChineseFilenameRFC6266(t *testing.T) {
+	e := newDownloadEnv(t, true, 0)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+
+	root := t.TempDir()
+	const name = "中文模型"
+	writeFiles(t, filepath.Join(root, name), map[string]string{"geometry.json": `{"x":1}`})
+	modelID, _ := e.seedPackageModel(t, root, name, domain.FileDir, true)
+
+	r := admin.Do(http.MethodGet, "/api/v1/models/"+string(modelID)+"/package", nil)
+	r.mustStatus(t, http.StatusOK, "中文包名下载")
+
+	want := `attachment; filename="____.zip"; filename*=UTF-8''%E4%B8%AD%E6%96%87%E6%A8%A1%E5%9E%8B.zip`
+	if got := r.Header.Get("Content-Disposition"); got != want {
+		t.Fatalf("Content-Disposition=%q want %q", got, want)
+	}
+	// 仍然是可解开的 zip（条目名是相对路径，含中文原名）。
+	if _, err := zip.NewReader(bytes.NewReader(r.Body), int64(len(r.Body))); err != nil {
+		t.Fatalf("中文包名下载体不是可解开的 zip：%v", err)
+	}
 }
 
 // TestPackageDownloadCancelledContextLeavesNoTemp 断言打包可被 ctx 取消：

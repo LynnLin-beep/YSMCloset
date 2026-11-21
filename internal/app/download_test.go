@@ -13,12 +13,18 @@ package app
 // model.package_download。
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -424,5 +430,242 @@ func TestPackageAuditDetail(t *testing.T) {
 		if got := packageAuditDetail(c.label, c.size); got != c.want {
 			t.Fatalf("packageAuditDetail(%q, %d) = %q, want %q", c.label, c.size, got, c.want)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// fix round 2 / I1：大小上限必须按"交付物字节"判定，而不是只数净内容
+// ---------------------------------------------------------------------------
+
+// TestOpenPackageEmptyFilesRespectLimit 是 I1 的回归用例（评审实测的同一条形状）：
+// 400 个 0 字节文件 + 1 KiB 上限，修复前交付 49,222 B（净内容估算 0 B，48× 上限），
+// 修复后必须在创建临时文件之前就 413。
+func TestOpenPackageEmptyFilesRespectLimit(t *testing.T) {
+	f := newDownloadFixture(t)
+	if err := os.MkdirAll(filepath.Join(f.dir, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	for i := 0; i < 400; i++ {
+		name := fmt.Sprintf("e%03d", i)
+		if err := os.WriteFile(filepath.Join(f.dir, "pkg", name), nil, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	f.ta.cfg.PackageMaxBytes = 1024
+
+	if _, err := f.open(t); !errors.Is(err, domain.ErrPayloadTooLarge) {
+		t.Fatalf("err = %v, want ErrPayloadTooLarge（净内容为 0 也不能放行）", err)
+	}
+	assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+}
+
+// TestOpenPackageEntryCountCap 断言条目数上限：病态目录（上万个空文件）
+// 不能靠"净内容为 0"绕过，也不能让 entries 切片先吃掉同量级堆内存。
+func TestOpenPackageEntryCountCap(t *testing.T) {
+	f := newDownloadFixture(t)
+	pkg := filepath.Join(f.dir, "pkg")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	for i := 0; i < maxPackageEntries+1; i++ {
+		if err := os.WriteFile(filepath.Join(pkg, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := f.open(t); !errors.Is(err, domain.ErrPayloadTooLarge) {
+		t.Fatalf("err = %v, want ErrPayloadTooLarge（条目数超过 %d）", err, maxPackageEntries)
+	}
+	assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+}
+
+// zipSizeOf 用与生产相同的 archive/zip 默认设置复算"交付物字节数"，
+// 供写入期复查的用例精确设定上限。
+func zipSizeOf(t *testing.T, entries map[string][]byte) int64 {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write(entries[name]); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return int64(buf.Len())
+}
+
+// TestOpenPackageOverLimitDuringWrite 证明"写入期复查"不是死守卫：
+// 用一个不可压缩的 1 MiB 文件，使**估算**恰好放行而**实际落盘**超过上限
+// （deflate 对随机数据的轻微膨胀会吃掉每条目 200 B 的估算余量）。
+// 删掉写入期的 fstat 复查，这个用例会变成 200 + 超限交付，从而变红。
+func TestOpenPackageOverLimitDuringWrite(t *testing.T) {
+	f := newDownloadFixture(t)
+	payload := make([]byte, 1<<20)
+	rnd := rand.New(rand.NewSource(8)) //nolint:gosec // 只为可复现的不可压缩载荷
+	if _, err := rnd.Read(payload); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.dir, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "pkg", "big.bin"), payload, 0o644); err != nil {
+		t.Fatalf("write big: %v", err)
+	}
+
+	// 生产口径：zip 条目名 = 包目录名/文件名。
+	actual := zipSizeOf(t, map[string][]byte{"pkg/big.bin": payload})
+	estimated := int64(packageEntryOverhead) + int64(2*len("pkg/big.bin")) + int64(len(payload))
+	if estimated > actual-1 {
+		t.Fatalf("构造失效：估算 %d 已不小于实际 %d，无法单独验证写入期复查", estimated, actual)
+	}
+
+	// 上限卡在"估算放行、实际超限"之间：只能由写入期 fstat 复查命中。
+	f.ta.cfg.PackageMaxBytes = actual - 1
+	if _, err := f.open(t); !errors.Is(err, domain.ErrPayloadTooLarge) {
+		t.Fatalf("err = %v, want ErrPayloadTooLarge（写入期复查）", err)
+	}
+	assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+
+	// 上限恰好等于实际大小时必须放行，且 Content-Length 与交付字节一致。
+	f2 := newDownloadFixture(t)
+	if err := os.MkdirAll(filepath.Join(f2.dir, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f2.dir, "pkg", "big.bin"), payload, 0o644); err != nil {
+		t.Fatalf("write big: %v", err)
+	}
+	f2.ta.cfg.PackageMaxBytes = actual
+	stream, err := f2.open(t)
+	if err != nil {
+		t.Fatalf("上限恰好等于实际大小时应放行：%v", err)
+	}
+	if stream.Size != actual {
+		t.Fatalf("Size = %d, want %d（Content-Length 以落盘大小为准）", stream.Size, actual)
+	}
+}
+
+// TestOpenPackageCancelDuringPacking 断言"打包进行中"取消也能停下并清理：
+// 先等临时 zip 出现在 tmp 目录（说明打包已经开始），再取消。
+//
+// 与"进入前就取消"的用例不同，这条走的是写入循环里的 ctx 检查与失败清理路径。
+func TestOpenPackageCancelDuringPacking(t *testing.T) {
+	f := newDownloadFixture(t)
+	pkg := filepath.Join(f.dir, "pkg")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// 2000 个小文件：打包耗时足够长，来得及在"临时文件已出现"之后取消。
+	for i := 0; i < 2000; i++ {
+		if err := os.WriteFile(filepath.Join(pkg, fmt.Sprintf("f%04d", i)), []byte("x"), 0o644); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		stream *domain.PackageStream
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		stream, err := f.ta.OpenPackage(ctx, userRegular, f.model)
+		done <- result{stream: stream, err: err}
+	}()
+
+	// 等临时 zip 出现（每 200µs 检查一次，最多 5s）。
+	deadline := time.Now().Add(5 * time.Second)
+	seen := false
+	for time.Now().Before(deadline) {
+		if entries, err := os.ReadDir(f.ta.cfg.PackageTempDir); err == nil && len(entries) > 0 {
+			seen = true
+			break
+		}
+		select {
+		case res := <-done:
+			// 还没看到临时文件就结束了：说明打包快到无法在"进行中"取消。
+			if res.stream != nil {
+				_ = res.stream.Reader.Close()
+			}
+			t.Skipf("打包在观察到临时文件前就结束（err=%v），本环境无法覆盖进行中取消", res.err)
+		default:
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+	if !seen {
+		t.Fatal("5s 内没有观察到临时 zip，打包可能没有开始")
+	}
+	cancel()
+
+	res := <-done
+	if res.stream != nil {
+		_ = res.stream.Reader.Close()
+		t.Fatal("取消后不应返回可用流")
+	}
+	if !errors.Is(res.err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", res.err)
+	}
+	assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+}
+
+// TestWindowsIllegalPackageNames 覆盖 Windows 解压侧的非法形态（fix round 2）：
+// 下载侧是产出 zip 的一方，这些名字进包就等于交付一个"在 Windows 上解不出来"的包。
+func TestWindowsIllegalPackageNames(t *testing.T) {
+	illegal := []string{
+		"a:b", "a*b", "a?b", `a"b`, "a<b", "a>b", "a|b",
+		"trailing.", "trailing ", "trailing..",
+		"CON", "con", "Con.txt", "PRN", "AUX", "NUL", "nul.json",
+		"COM1", "com9.txt", "LPT1", "lpt9",
+	}
+	for _, name := range illegal {
+		if validPackageName(name) {
+			t.Fatalf("validPackageName(%q) = true, want false（Windows 非法形态）", name)
+		}
+	}
+	legal := []string{"console.txt", "com10", "lpt0", "nul_.txt", "a-b_c.d", "模型_1.0", "a b"}
+	for _, name := range legal {
+		if !validPackageName(name) {
+			t.Fatalf("validPackageName(%q) = false, want true", name)
+		}
+	}
+}
+
+// TestPackageProbeSkipsAudit 断言 HEAD 探活不写下载审计（审计记的是"取走了包"）。
+func TestPackageProbeSkipsAudit(t *testing.T) {
+	f := newDownloadFixture(t)
+	if err := os.RemoveAll(filepath.Join(f.dir, "pkg")); err != nil {
+		t.Fatalf("rm dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "pkg"), []byte("payload"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	stream, err := f.ta.OpenPackage(WithPackageProbe(context.Background()), userRegular, f.model)
+	if err != nil {
+		t.Fatalf("OpenPackage(probe): %v", err)
+	}
+	_ = stream.Reader.Close()
+	if got := f.ta.audit.actions(); len(got) != 0 {
+		t.Fatalf("探活不应写审计，实际 %v", got)
+	}
+
+	// 同样的请求不带探活标记时必须写审计（对照组）。
+	stream, err = f.ta.OpenPackage(context.Background(), userRegular, f.model)
+	if err != nil {
+		t.Fatalf("OpenPackage: %v", err)
+	}
+	_ = stream.Reader.Close()
+	if got := f.ta.audit.actions(); len(got) != 1 || got[0] != auditPackageDownload {
+		t.Fatalf("取件应写一条 %s 审计，实际 %v", auditPackageDownload, got)
 	}
 }
