@@ -2,6 +2,7 @@ package formats
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -194,6 +195,9 @@ func TestReadManifestInfoIgnoresIllegalMinEngineVersion(t *testing.T) {
 		{"布尔", `{"min_engine_version":true}`},
 		{"数字", `{"min_engine_version":1.16}`},
 		{"数组含非数字", `{"min_engine_version":[1,"beta",0]}`},
+		// null 与小数是"能解析但不是整数"的形态：整份清单照常解析，只有引擎要求留空。
+		{"数组含 null", `{"min_engine_version":[1,null,0]}`},
+		{"数组含小数", `{"min_engine_version":[1.16,0]}`},
 	}
 	for _, c := range cases {
 		dir := writeManifestDir(t, c.manifest)
@@ -211,5 +215,43 @@ func TestReadManifestInfoIgnoresIllegalMinEngineVersion(t *testing.T) {
 		if m := probeOf(t, dir); m.Family != FamilyPlainDir || hasEvidence(m, CodeInvalidJSON) {
 			t.Fatalf("%s: 探测结果异常 family=%q evidence=%v", c.name, m.Family, m.Evidence)
 		}
+	}
+}
+
+// TestParseEngineVersion 表驱动钉住"读不到就留空"的边界（ADR 0003 §5、设计稿 §7）。
+//
+// 为什么这些边界必须逐条钉住：数组形态只接受**整数**元素。JSON 的 null 解进非指针
+// 标量是无操作，`json.Number` 又接受小数与整数字符串，于是 `[1,null,0]` 会拼出
+// "1..0"、`[1.16,0]` 会拼出 "1.16.0"——两个都是"猜出来的版本"，会让人照着错的版本
+// 去升降游戏。整数字符串（`[1,"16",0]`）仍然是明确的整数声明，照常接受。
+func TestParseEngineVersion(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"字符串", `"1.16.0"`, "1.16.0"},
+		{"字符串带空白", `"  1.7.10  "`, "1.7.10"},
+		{"整数数组", `[1,16,0]`, "1.16.0"},
+		{"整数字符串数组", `[1,"16",0]`, "1.16.0"},
+		{"null 元素", `[1,null,0]`, ""},
+		{"小数元素", `[1.16,0]`, ""},
+		{"非数字字符串元素", `[1,"beta",0]`, ""},
+		{"嵌套数组", `[1,[16],0]`, ""},
+		{"对象元素", `[1,{"minor":16},0]`, ""},
+		{"布尔元素", `[1,true,0]`, ""},
+		{"空数组", `[]`, ""},
+		{"对象", `{}`, ""},
+		{"单数字", `1.16`, ""},
+		{"布尔", `true`, ""},
+		{"字段缺失", ``, ""},
+		{"null", `null`, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := parseEngineVersion(json.RawMessage(c.raw)); got != c.want {
+				t.Fatalf("parseEngineVersion(%s) = %q, want %q", c.raw, got, c.want)
+			}
+		})
 	}
 }

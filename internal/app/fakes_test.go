@@ -131,6 +131,9 @@ func (m *fakeModel) summary(tags []domain.Tag) domain.ModelSummary {
 type fakeModels struct {
 	byID     map[domain.ModelID]*fakeModel
 	lastSpec *domain.SearchSpec
+	// nilGet 里的 ID 让 Get 返回 (nil, nil)：用来覆盖用例层对"端口违约"的防御
+	// （真实适配器不会这么干，但用例层不该因此解引用崩溃成 500）。
+	nilGet map[domain.ModelID]bool
 }
 
 // add 登记一个版本行；groupID 为空表示它就是自己一组。
@@ -161,6 +164,9 @@ func (f *fakeModels) groupMembers(modelID domain.ModelID) []*fakeModel {
 }
 
 func (f *fakeModels) Get(ctx context.Context, id domain.ModelID) (*domain.Model, error) {
+	if f.nilGet[id] {
+		return nil, nil
+	}
 	m := f.byID[id]
 	if m == nil {
 		return nil, domain.ErrNotFound

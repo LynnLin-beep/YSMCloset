@@ -17,7 +17,10 @@ import (
 //
 // 与 internal/persistence/mariadb/groups_test.go 是**同一组断言**：两个适配器必须
 // 逐条等价（tests/parity 做逐字段比对，这里做单后端的行为钉住，便于定位是谁错了）。
-// SQL 方言不同（? 占位符、'||' 拼接、printf 补零），但语义必须一致：
+// 断言集必须两侧同步：只在一侧新增断言，等价性就退化成口号——锁定行的两条断言
+// （同值重扫幂等、缺行+负排序键的判定顺序）就曾只存在于本文件，后已补到 MariaDB 侧。
+// 两边的 SQL 方言差异只在拼接/补零/哈希写法（SQLite 用 `||` 与 `printf`，MariaDB 用
+// CONCAT 与 SHA2），占位符两边都是 `?`；语义必须一致：
 //   - 收敛=「可见集先按组聚合，再按代表版本主键回表」；
 //   - 代表版本=version_sort 最大 → updated_at 最新 → id 最小；
 //   - versionCount 只数可见版本；Ungrouped 时恒为 1。

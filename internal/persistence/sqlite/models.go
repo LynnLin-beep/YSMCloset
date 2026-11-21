@@ -388,10 +388,14 @@ func (r *modelRepo) updateVersionOnly(ctx context.Context, modelID domain.ModelI
 // 0 行命中可能是"这一行被锁定"（本函数语义上的无操作）或"行不存在"：两者必须区分，
 // 前者返回 nil（不是错误，也不是 PreconditionFailed）。
 //
-// 与 MariaDB 版的差异：那份实现依赖驱动的 ClientFoundRows 让"同值 UPDATE"仍算命中；
-// 本实现**不依赖**这一点——`WHERE id = ? AND group_locked = 0` 已经足以判定，0 行时再
-// 用 COUNT 区分"被锁定"与"不存在"，两条路径的结果与 MariaDB 相同。
-// 这条 SQL 恰好连方言都相同（两边都用 ? 占位符）；语义同形。
+// 与 MariaDB 版的关系：**这条 detach 本身没有方言差异**——两边的 UPDATE 与 0 行时的
+// COUNT 兜底逐字相同，而且都不依赖驱动的 ClientFoundRows：锁定行在 `group_locked = 0`
+// 条件下匹配数为 0，SQLite 的"变更行数"与 MariaDB 的"匹配行数"在这一句上给出同样的 0，
+// 于是两边都靠 COUNT 区分"被锁定"（行存在 → nil）与"不存在"（ErrNotFound）。
+// 真正依赖 ClientFoundRows 的是**锁定分支**的同值 UPDATE（MariaDB 的
+// `UPDATE models SET version_label = ?, version_sort = ? WHERE id = ?`）：缺了它，
+// 回填重复扫同一批时"值没变"会返回 0 行并被误判成 ErrNotFound；SQLite 的同值 UPDATE
+// 仍计入变更，所以那一支在 SQLite 侧不需要额外兜底（见 updateVersionOnly）。
 func (r *modelRepo) detachGroup(ctx context.Context, modelID domain.ModelID) error {
 	res, err := r.q.ExecContext(ctx,
 		`UPDATE models SET group_id = NULL, version_label = '', version_sort = 0

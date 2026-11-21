@@ -11,6 +11,11 @@ package app_test
 // 这种未类型化常量，`int64 → int` 之类的漂移会被常量隐式转换悄悄吃掉，断言形同虚设。
 // 自检方式：把 ports.go 里 `versionSort int64` 改成 `int`，本文件必须编译失败
 // （报告 §F9 记录了实测输出）。
+//
+// 同名同类型的相邻实参（AssignGroup 的 groupKey/title/versionLabel、Ensure 的
+// groupKey/title）各自用**语义对应的具名变量**传入（assertGroupKey/assertTitle/
+// assertVersionLabel）：编译期仍然只能钉住类型，但参数被重排、删除或换序时，
+// 断言处会立刻显出"名字与位置对不上"，评审也不必靠数逗号确认哪个是标题。
 
 import (
 	"context"
@@ -21,18 +26,21 @@ import (
 )
 
 // 断言用的具名变量：类型即契约。包级变量允许声明后未读，故无需逐个使用。
+//
+// 三个 string 各自独立命名（而不是共用一个 assertString）：AssignGroup/Ensure 里它们
+// 相邻且同类型，共用变量就退化成"三个一样的占位符"，失去了表达参数角色的作用。
 var (
-	assertCtx    context.Context
-	assertNow    time.Time
-	assertID     domain.ModelID
-	assertGroup  domain.ModelGroupID
-	assertVis    domain.VisibilityFilter
-	assertKey    string
-	assertTitle  string
-	assertLabel  string
-	assertSort   int64
-	assertIDs    []domain.ModelID
-	assertLocked bool
+	assertCtx          context.Context
+	assertNow          time.Time
+	assertID           domain.ModelID
+	assertGroup        domain.ModelGroupID
+	assertVis          domain.VisibilityFilter
+	assertGroupKey     string
+	assertTitle        string
+	assertVersionLabel string
+	assertSort         int64
+	assertIDs          []domain.ModelID
+	assertLocked       bool
 
 	assertErr       error
 	assertGroupRef  *domain.ModelGroup
@@ -47,7 +55,7 @@ var (
 // now=time.Time；AssignGroup 返回 error（不是 bool），Versions 返回
 // ([]domain.ModelVersion, error)。
 var _ = func(r app.ModelRepo) {
-	assertErr = r.AssignGroup(assertCtx, assertID, assertKey, assertTitle, assertLabel, assertSort, assertNow)
+	assertErr = r.AssignGroup(assertCtx, assertID, assertGroupKey, assertTitle, assertVersionLabel, assertSort, assertNow)
 	assertVersions, assertErr = r.Versions(assertCtx, assertVis, assertID)
 }
 
@@ -58,7 +66,7 @@ var _ = func(r app.ModelRepo) {
 // Ensure/Get → (*domain.ModelGroup, error)、List → ([]domain.ModelGroup, error)、
 // Rename/AssignMembers → error、Members → ([]domain.ModelSummary, error)。
 var _ = func(g app.GroupRepo) {
-	assertGroupRef, assertErr = g.Ensure(assertCtx, assertKey, assertTitle, assertNow)
+	assertGroupRef, assertErr = g.Ensure(assertCtx, assertGroupKey, assertTitle, assertNow)
 	assertGroupRef, assertErr = g.Get(assertCtx, assertGroup)
 	assertGroups, assertErr = g.List(assertCtx)
 	assertErr = g.Rename(assertCtx, assertGroup, assertTitle, assertNow)
@@ -69,9 +77,9 @@ var _ = func(g app.GroupRepo) {
 // ModelSummary 的 6 个新字段：名字和类型都钉死（lowerCamel 的 JSON tag 无法在编译期断言，
 // 由 Task 7 的 OpenAPI + 路由测试覆盖）。
 var _ = func(m domain.ModelSummary) {
-	assertKey = m.GroupKey
+	assertGroupKey = m.GroupKey
 	assertTitle = m.GroupTitle
-	assertLabel = m.VersionLabel
+	assertVersionLabel = m.VersionLabel
 	assertSort = m.VersionSort // 改成 int 会编译失败：int 不能赋给 int64
 	var count int = m.VersionCount
 	_ = count
@@ -82,7 +90,7 @@ var _ = func(m domain.ModelSummary) {
 // ModelVersion：每个字段的类型即契约（VersionSort 必须是 int64，而非 int）。
 var _ = func(v domain.ModelVersion) {
 	assertID = v.ModelID
-	assertLabel = v.VersionLabel
+	assertVersionLabel = v.VersionLabel
 	assertSort = v.VersionSort
 	var state domain.ModelState = v.State
 	_ = state
@@ -97,7 +105,7 @@ var _ = func(v domain.ModelVersion) {
 // ModelGroup：ID 是 ModelGroupID（不是 ACL 的 GroupID），CreatedAt 是 time.Time。
 var _ = func(g domain.ModelGroup) {
 	assertGroup = g.ID
-	assertKey = g.GroupKey
+	assertGroupKey = g.GroupKey
 	assertTitle = g.Title
 	var manual bool = g.Manual
 	_ = manual
@@ -118,7 +126,7 @@ var _ = func(p domain.MetadataPatch) {
 	var notes *string = p.Notes
 	_ = notes
 	// 反方向断言：字段必须接受 *string（改成 string 就编译失败）。
-	_ = domain.MetadataPatch{Notes: &assertKey}
+	_ = domain.MetadataPatch{Notes: &assertGroupKey}
 }
 
 // SearchSpec.Ungrouped 是反向布尔：零值 = 按组收敛（默认行为）。

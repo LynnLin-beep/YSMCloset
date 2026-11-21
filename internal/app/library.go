@@ -246,8 +246,14 @@ func (a *App) PatchModel(ctx context.Context, p domain.Principal, id domain.Mode
 //
 // 三条规则与 catalog.Patch 完全同源，不引入第二套口径：
 //   - 不存在与不可见同形 → domain.ErrNotFound（走 Authorizer.Visible，与可见集同一判定）；
-//   - 不能编辑该模型 → domain.ErrForbidden（走 Authorizer.Editable：编辑者+ 且可见）；
+//   - 不能编辑该模型 → domain.ErrForbidden（用 p.IsEditor()，与 catalog.Patch 逐字同谓词）；
 //   - row_version 不符 → domain.ErrPreconditionFailed（catalog 仍是 CAS 的权威）。
+//
+// 为什么可见性走 Authorizer.Visible、而角色判定不调 Authorizer.Editable：
+// Editable 在生产实现里就是 `p.IsEditor() && Visible(...)`（见 wire.authorizer），
+// 再调一次等于把可见性判两遍；而且一旦 Editable 的实现漂移（例如未来允许"组所有者"
+// 编辑），这里的 403 就会与 catalog.Patch 的 p.IsEditor() 分叉——app 放行、catalog 拒绝，
+// 对外表现是 500 而不是 403。谓词只留一处，顺序仍由本函数决定。
 //
 // 存在的意义只是**顺序**：没有它，notes 的 422 会抢在 404/403/412 前面。
 func (a *App) ensurePatchable(ctx context.Context, tx Tx, p domain.Principal, id domain.ModelID, expectedRowVersion int64) error {
@@ -258,6 +264,10 @@ func (a *App) ensurePatchable(ctx context.Context, tx Tx, p domain.Principal, id
 		}
 		return err
 	}
+	// 防御端口违约（Get 返回 (nil, nil)）：解引用会变成 500，而对外的正确形状是 404。
+	if m == nil {
+		return domain.ErrNotFound
+	}
 	visible, err := a.authorizer.Visible(ctx, tx, p, m)
 	if err != nil {
 		return err
@@ -265,11 +275,7 @@ func (a *App) ensurePatchable(ctx context.Context, tx Tx, p domain.Principal, id
 	if !visible {
 		return domain.ErrNotFound
 	}
-	editable, err := a.authorizer.Editable(ctx, tx, p, m)
-	if err != nil {
-		return err
-	}
-	if !editable {
+	if !p.IsEditor() {
 		return domain.ErrForbidden
 	}
 	if expectedRowVersion != m.RowVersion {

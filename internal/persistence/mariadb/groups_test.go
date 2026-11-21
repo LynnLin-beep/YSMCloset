@@ -13,6 +13,15 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/modelversion"
 )
 
+// 本文件是「版本组」语义的 MariaDB 侧用例（ADR 0003、设计稿 §3/§4）。
+//
+// 与 internal/persistence/sqlite/groups_test.go 是**同一组断言**：两个适配器必须
+// 逐条等价（tests/parity 做逐字段比对，这里做单后端的行为钉住，便于定位是谁错了）。
+// 断言集必须两侧同步：只在一侧新增断言，等价性就退化成口号——锁定行的两条断言
+// （同值重扫幂等、缺行+负排序键的判定顺序）此前只在 SQLite 侧，本文件已补回。
+// 两边的 SQL 方言差异只在拼接/补零/哈希写法（MariaDB 用 CONCAT 与 SHA2，SQLite 用
+// `||` 与 `printf`），占位符两边都是 `?`；语义必须一致。
+//
 // versionGroupFixture 是版本组测试的共用数据（ADR 0003）：
 //
 //	同组三个版本：Miku Hatsune_1.0 / _1.9 / _1.10（全部 published）
@@ -1070,7 +1079,8 @@ func TestAssignGroupDetachRespectsGroupLocked(t *testing.T) {
 		t.Fatalf("group_locked = %d, want 0 (unlocked row must stay unlocked)", afterUnlocked.locked)
 	}
 
-	// 列表口径：锁定的行仍属于原组、仍显示原版本号；组内因此是 3 个可见版本。
+	// 列表口径：锁定的行仍属于原组、仍显示原版本号；unlocked 已解除归属、自成一组，
+	// 所以原组内是 **2** 个可见版本（locked + top），不是 3 个。
 	vis := domain.VisibilityFilter{UserID: "u", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
 	var res *domain.SearchResult
 	var versions []domain.ModelVersion
@@ -1207,6 +1217,21 @@ func TestAssignGroupLockedModelCreatesNoGroup(t *testing.T) {
 	if lockedRow.label != "3.0" || lockedRow.sort != 3_000_000_000_000 {
 		t.Fatalf("version = %q/%d, want 3.0/3e12 (locked rows still track the version)", lockedRow.label, lockedRow.sort)
 	}
+	// ①b 锁定行 + **相同**版本号重扫：必须幂等成功（与 SQLite 侧同一条断言）。
+	// 这一支就是 ClientFoundRows 真正起作用的地方：锁定分支是"只写版本号"的同值 UPDATE，
+	// 若驱动把"匹配但值没变"算成 0 行，回填重复扫同一批就会拿到假的 ErrNotFound。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, lockedModel, "auto key that should never exist", "Auto",
+			"3.0", 3_000_000_000_000, testNow.Add(2*time.Hour))
+	}); err != nil {
+		t.Fatalf("idempotent re-scan of a locked row: %v", err)
+	}
+	if after := countGroups(); after != before {
+		t.Fatalf("model_groups = %d, want %d after an idempotent re-scan (不得因为同值 UPDATE 建组)", after, before)
+	}
+	if again := readGroupRow(t, db, lockedModel); again != lockedRow {
+		t.Fatalf("idempotent re-scan changed the locked row: before %+v after %+v", lockedRow, again)
+	}
 	// 没有任何 0 成员的组（这正是本轮要消除的脏数据）。
 	var orphans int
 	if err := db.sql.QueryRowContext(ctx,
@@ -1240,5 +1265,22 @@ func TestAssignGroupLockedModelCreatesNoGroup(t *testing.T) {
 		return tx.Models().AssignGroup(ctx, "no-orphan-missing", "whatever", "Whatever", "1.0", 1_000_000_000_000, testNow)
 	}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("missing model err = %v, want ErrNotFound", err)
+	}
+
+	// ④ 判定顺序：`读 group_locked` 在 `versionSort < 0` 之前，所以"缺行 + 负排序键"
+	// 报 ErrNotFound 而不是校验错误（与 SQLite 侧同一条断言，钉住两侧顺序一致）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, "no-orphan-missing", "k", "K", "1.0", -1, testNow)
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing model with negative sort err = %v, want ErrNotFound（缺少行先于排序键校验）", err)
+	}
+	// 已有行 + 负排序键仍然是校验错误（锁定与否都一样：version_sort 参与收敛）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, lockedModel, "k", "K", "1.0", -1, testNow)
+	}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("locked model with negative sort err = %v, want domain.ErrValidation", err)
+	}
+	if after := readGroupRow(t, db, lockedModel); after != lockedRow {
+		t.Fatalf("rejected negative sort changed the locked row: before %+v after %+v", lockedRow, after)
 	}
 }

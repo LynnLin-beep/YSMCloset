@@ -501,6 +501,7 @@ mg-000005  初音未来 000005  2    2.0 [model-0000009] · 1.0 [model-0000008]
 - **人工并入/拆出一律写 `group_locked=1`**：此后自动分组（扫描/导入）不再改动这些行的归属。
   本版没有"交回自动分组"的命令，要撤销只能由管理员在库里把 `group_locked` 放回 0 后重新对账。
 - `split` 建的新组：标题 = 原标题 + `（拆分）`，组键带随机后缀（多次拆分各得新组，不会被合回同一个组）。
+- 把一个组的成员**全部**拆走后，原组会留下 0 个成员：它**仍会**出现在 `ymm groups list` 与管理端组列表里（`memberCount=0`、成员版本列为空），本版没有"删除组"的命令，读取侧也不隐藏它——要清理请按组 id 人工处理。
 - `rename` 成功后 `manual=1`：自动分组不再覆盖标题。
 - 并入后同组出现**相同且非空**的 `version_label` → 拒绝，且不写入：
   - 与**可见**成员重复 → HTTP 409 `DUPLICATE_VERSION`（CLI 提示"先改版本号再并"）；
@@ -568,7 +569,9 @@ bin/ymm groups list | head
 - 只在**没有版本词元**的模型上留下 `skipped`：它们本就不该入组，所以每次运行都会看到这个数字。
 - `--batch N`：一个事务写多少条来源（默认 500）。`--limit N`：本次最多处理多少个模型，
   **每次运行都从最小来源 ID 重新开始**，不会续跑到表尾——它用于"先看前 N 条的效果"。
-- `--json` 给脚本用（`scanned/assigned/detached/groups/skipped/failed`）。
+- `--json` 给脚本用（`dryRun/scanned/assigned/detached/groups/skipped/failed/durationMs/interrupted`）。
+  中断时输出同样是**一条** JSON（`interrupted: true`，落 stderr、stdout 为空，没有中文前缀行）；
+  成功时是一条不带中断标记的 JSON（stdout）。脚本据 `interrupted` 判断这次有没有跑完。
   有模型分组失败（`failed > 0`）时退出码非零：定时脚本不要把它当成功。
 - **回填后请重拉第一页**：回填只写派生列（`group_id/version_label/version_sort`），
   **不递增目录代次**，所以旧游标不会 `CURSOR_STALE` —— 但列表的"代表版本"已经变了，

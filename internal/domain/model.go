@@ -133,7 +133,13 @@ type ModelGroup struct {
 	// 组行仍是自动建立的；把成员调整也写成 manual=1 会让自动分组永远不敢再改这个组的
 	// 标题，与 spec §3.1 的口径不符。
 	Manual bool `json:"manual"`
-	// MemberCount 是组内成员数（全部版本，不受可见性限制；管理端视图）。
+	// MemberCount 是组内成员数，**口径由调用方决定**（同一个字段两套语义，读的时候先看来源）：
+	//   - 管理端列表/详情（GroupRepo.List/Get/Ensure，`ymm groups list`、管理端 API）：
+	//     组内**全量**成员数，不受可见性限制；
+	//   - 详情/列表语境（ModelDetail.Group，以及列表里的 versionCount）：**可见版本数**，
+	//     与 ModelSummary.VersionCount 同源——fillDetailVersions 用 VersionCount 覆盖它，
+	//     否则 memberCount 会泄露"组里还有一个你看不见的版本"（ACL 侧信道）。
+	// 新增读取路径时要明确选哪一边，不要顺手复用别的调用方填好的值。
 	MemberCount int `json:"memberCount"`
 	// CreatedAt 是组的建立时间（回填时取首条成员的入库时间）。
 	CreatedAt time.Time `json:"createdAt"`

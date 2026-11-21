@@ -59,13 +59,13 @@ func runBackfillGroups(args []string) error {
 		DryRun: *dryRun,
 	})
 	if err != nil {
-		// 中途出错（数据库/事务失败）：未提交的那一批已回滚，统计是**部分**结果，
-		// 因此打到 stderr 并明确标注；stdout 保持"只有成功才有统计"的口径，
-		// 免得脚本把半截输出当成完成。
-		printBackfillResult(os.Stderr, res, *dryRun, *asJSON, "回填中断（失败批次已回滚，统计为部分结果）")
+		// 中途出错（数据库/事务失败）：未提交的那一批已回滚，统计是**部分**结果。
+		// 路由本身是契约：中断只能打 stderr（stdout 保持"只有成功才有统计"的口径，
+		// 免得脚本把半截输出当成完成），见 reportBackfill。
+		reportBackfill(os.Stdout, os.Stderr, res, *dryRun, *asJSON, err)
 		return err
 	}
-	printBackfillResult(os.Stdout, res, *dryRun, *asJSON, "")
+	reportBackfill(os.Stdout, os.Stderr, res, *dryRun, *asJSON, nil)
 	if res.Failed > 0 {
 		// 分组失败不中断回填（派生动作），但整条命令要给出非零退出码，
 		// 否则定时脚本会把"部分模型没分组"当成成功。
@@ -74,32 +74,45 @@ func runBackfillGroups(args []string) error {
 	return nil
 }
 
+// reportBackfill 按成败把统计分派到两个流。
+//
+// 为什么单独成函数：中断路径的**路由**本身就是对外契约——stdout 只允许出现"成功"的
+// 统计，中断只能落 stderr，否则脚本会把半截结果当完成。把两个流作为参数注入，这条
+// 规则才能被测试直接钉住，而不是靠调用点"看起来写对了"。
+func reportBackfill(stdout, stderr io.Writer, res ingest.BackfillResult, dryRun, asJSON bool, runErr error) {
+	if runErr != nil {
+		printBackfillResult(stderr, res, dryRun, asJSON, true)
+		return
+	}
+	printBackfillResult(stdout, res, dryRun, asJSON, false)
+}
+
 // printBackfillResult 输出统计：处理条数 / 变更条数（写入归属、解除归属）/ 耗时。
 //
-// prefix 非空时先打一行状态说明（用于中断/部分结果），并输出到调用方指定的流。
-func printBackfillResult(out io.Writer, res ingest.BackfillResult, dryRun, asJSON bool, prefix string) {
+// interrupted 为 true 时：非 --json 先打一行中断说明（失败批次已回滚），统计标题改成
+// 「回填统计（部分）」；--json 则只在 JSON 里带 "interrupted": true，**不**输出前缀行——
+// --json 的契约是"一条 JSON 落在同一个流上"，混进一行中文会让脚本解析失败。
+func printBackfillResult(out io.Writer, res ingest.BackfillResult, dryRun, asJSON, interrupted bool) {
 	if asJSON {
 		payload := struct {
-			DryRun     bool  `json:"dryRun"`
-			Scanned    int   `json:"scanned"`
-			Assigned   int   `json:"assigned"`
-			Detached   int   `json:"detached"`
-			Groups     int   `json:"groups"`
-			Skipped    int   `json:"skipped"`
-			Failed     int   `json:"failed"`
-			DurationMS int64 `json:"durationMs"`
+			DryRun      bool  `json:"dryRun"`
+			Scanned     int   `json:"scanned"`
+			Assigned    int   `json:"assigned"`
+			Detached    int   `json:"detached"`
+			Groups      int   `json:"groups"`
+			Skipped     int   `json:"skipped"`
+			Failed      int   `json:"failed"`
+			DurationMS  int64 `json:"durationMs"`
+			Interrupted bool  `json:"interrupted"`
 		}{
 			DryRun: dryRun, Scanned: res.Scanned, Assigned: res.Assigned, Detached: res.Detached,
 			Groups: res.Groups, Skipped: res.Skipped, Failed: res.Failed,
-			DurationMS: res.Duration.Milliseconds(),
+			DurationMS: res.Duration.Milliseconds(), Interrupted: interrupted,
 		}
 		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
 			fmt.Fprintln(out, `{"error":"marshal result"}`)
 			return
-		}
-		if prefix != "" {
-			fmt.Fprintln(out, prefix)
 		}
 		fmt.Fprintln(out, string(raw))
 		return
@@ -108,10 +121,12 @@ func printBackfillResult(out io.Writer, res ingest.BackfillResult, dryRun, asJSO
 	if dryRun {
 		mode = "预演（不写库）"
 	}
-	if prefix != "" {
-		fmt.Fprintln(out, prefix)
+	title := "回填完成"
+	if interrupted {
+		title = "回填统计（部分）"
+		fmt.Fprintln(out, "回填中断（失败批次已回滚，统计为部分结果）")
 	}
-	fmt.Fprintf(out, "回填完成｜%s｜处理 %d｜写入归属 %d｜解除归属 %d｜组 %d｜跳过 %d｜失败 %d｜耗时 %s\n",
-		mode, res.Scanned, res.Assigned, res.Detached, res.Groups, res.Skipped, res.Failed,
+	fmt.Fprintf(out, "%s｜%s｜处理 %d｜写入归属 %d｜解除归属 %d｜组 %d｜跳过 %d｜失败 %d｜耗时 %s\n",
+		title, mode, res.Scanned, res.Assigned, res.Detached, res.Groups, res.Skipped, res.Failed,
 		res.Duration.Round(time.Millisecond))
 }

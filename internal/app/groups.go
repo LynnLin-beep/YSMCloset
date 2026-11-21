@@ -50,6 +50,11 @@ const (
 // 无权读取的模型所在组的标题与成员数，等于用组统计绕开 ACL——这与
 // 「组永不扩大可见范围」（设计稿 §2.1）直接冲突。编辑者需要组信息时从详情页拿
 // （详情已按可见性收敛）。
+//
+// 空组口径：GroupRepo.List **不过滤**零成员组，所以拆分把成员全部移走后，原组会带着
+// memberCount=0 留在返回值里（`ymm groups list` 会打印一行成员为空的组）。这是当前
+// 事实而非疏漏：本版没有"删除组"的用例，读取侧也不该隐藏真实存在的行——否则运维
+// 看到"组不见了"却查不到原因。新增清理能力时应走显式的运维动作，而不是在读取侧过滤。
 func (a *App) ListGroups(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error) {
 	if !p.IsAdmin() {
 		return nil, domain.ErrForbidden

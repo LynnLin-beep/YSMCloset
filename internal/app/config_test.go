@@ -70,3 +70,43 @@ func TestConfigDefaults(t *testing.T) {
 		t.Fatalf("normalized() 打开了 AllowPackageDownload，应保持 fail-closed")
 	}
 }
+
+// TestSessionTTLAndBulkTagLimitFallBack 钉住另外两支"配错就整体坏掉"的默认值。
+//
+// 为什么必须补：原来只有 PackageMaxBytes 的负值分支被测试守着。SessionTTL<=0 会让会话
+// 一登录就过期（所有请求 401），BulkTagLimit<=0 会让所有批量操作直接被判超限——两者都是
+// "零值不安全"的字段，normalized() 里各有一支回落，却没人守着。默认值以 DefaultConfig()
+// 为唯一来源，避免测试里再抄一份字面量（两处默认值分叉时这里会红）。
+func TestSessionTTLAndBulkTagLimitFallBack(t *testing.T) {
+	defaults := DefaultConfig()
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"零值 Config", Config{}},
+		{"显式零", Config{SessionTTL: 0, BulkTagLimit: 0}},
+		{"负值", Config{SessionTTL: -time.Second, BulkTagLimit: -1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := c.cfg.normalized()
+			if got.SessionTTL != defaults.SessionTTL {
+				t.Fatalf("normalized().SessionTTL = %v, want %v（<=0 必须回落到默认值）",
+					got.SessionTTL, defaults.SessionTTL)
+			}
+			if got.BulkTagLimit != defaults.BulkTagLimit {
+				t.Fatalf("normalized().BulkTagLimit = %d, want %d（<=0 必须回落到默认值）",
+					got.BulkTagLimit, defaults.BulkTagLimit)
+			}
+		})
+	}
+
+	// 显式正值必须原样生效：回落分支不能顺手把合法配置也覆盖掉。
+	got := (Config{SessionTTL: 30 * time.Minute, BulkTagLimit: 7}).normalized()
+	if got.SessionTTL != 30*time.Minute {
+		t.Fatalf("显式 SessionTTL = %v, want 30m", got.SessionTTL)
+	}
+	if got.BulkTagLimit != 7 {
+		t.Fatalf("显式 BulkTagLimit = %d, want 7", got.BulkTagLimit)
+	}
+}
