@@ -119,16 +119,32 @@ func (i *Ingester) BackfillGroups(ctx context.Context, opt BackfillOptions) (Bac
 // backfillPage 在一批一个事务里处理一页来源。
 func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page []domain.Source, res *BackfillResult, keys map[string]struct{}) error {
 	now := domain.Time(i.Clock.Now())
-	return i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+	// 统计只在回调用**局部**变量累加，提交成功后再并入 res。
+	//
+	// 为什么不能直接 `res.X++`：WithTx 遇 1213（死锁）/1205（锁等待超时）会整段重跑
+	// 回调（见 mariadb.WithTx：InnoDB 已回滚整个事务，事务内重试单条语句没有意义）。
+	// 直接累加调用方持有的 res，每次重跑就会把同一批再数一遍——库里 2 个模型、
+	// 运维看到"处理 4 条"。局部变量随每次尝试重置，重跑后自然只等于一次的量。
+	//
+	// res.Groups 不在此列：它由 len(keys) 算出、且 keys 是幂等的集合加入，
+	// 重跑不会把组数翻倍（同一个组键加两次仍是 1）。
+	//
+	// 变量声明在**回调内**而不是外面：重跑时它必须重新从零开始，声明在闭包外等于
+	// 把"上一次尝试的数"带进下一次（实测写成外面时 Scanned 正好翻倍）。
+	var stats backfillStats
+	err := i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		var s backfillStats
 		for _, src := range page {
-			if opt.Limit > 0 && res.Scanned >= opt.Limit {
+			// Limit 是"整次运行"的上限：本页已计入 res 的条数 + 本轮累计。
+			// 重跑时 s 归零、res 不变，判定仍等于真实的累计进度。
+			if opt.Limit > 0 && res.Scanned+s.scanned >= opt.Limit {
 				return nil
 			}
 			m, err := tx.Models().BySource(ctx, src.ID)
 			switch {
 			case errors.Is(err, domain.ErrNotFound):
 				// 来源已登记但还没 ingest：回填只补"模型已经存在"的行。
-				res.Skipped++
+				s.skipped++
 				continue
 			case err != nil:
 				return err
@@ -140,34 +156,47 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 			}
 
 			if opt.DryRun {
-				res.Scanned++
+				s.scanned++
 				if key != "" {
-					res.Assigned++
+					s.assigned++
 					keys[key] = struct{}{}
 				} else {
-					res.Detached++
+					s.detached++
 				}
 				continue
 			}
 
 			if err := tx.Models().AssignGroup(ctx, m.ID, key, title, label, versionSort, now); err != nil {
 				// 派生动作失败不中断回填（裁决 5）：记 warning 并继续，最后用 Failed 汇总。
-				res.Scanned++
-				res.Failed++
+				s.scanned++
+				s.failed++
 				i.log().WarnContext(ctx, "backfill: assign group failed",
 					"model", m.ID, "source", src.ID, "groupKey", key, "err", err)
 				continue
 			}
-			res.Scanned++
+			s.scanned++
 			if key != "" {
-				res.Assigned++
+				s.assigned++
 				keys[key] = struct{}{}
 			} else {
-				res.Detached++
+				s.detached++
 			}
 		}
+		// 成功离开回调前交付本轮统计：赋值不是自增，重跑时用新的一轮覆盖。
+		stats = s
 		return nil
 	})
+	if err != nil {
+		// 本批已整体回滚：这一批的局部计数不能算进结果（否则"统计"会说处理了
+		// 一批根本没落库的数据）。
+		return err
+	}
+	res.Scanned += stats.scanned
+	res.Assigned += stats.assigned
+	res.Detached += stats.detached
+	res.Skipped += stats.skipped
+	res.Failed += stats.failed
+	return nil
 }
 
 // allSources 枚举全部已登记来源并按 ID 升序排好（回填的稳定游标）。
@@ -211,4 +240,12 @@ func nextSources(all []domain.Source, cursor domain.SourceID, n int) []domain.So
 		end = len(all)
 	}
 	return all[start:end]
+}
+
+// backfillStats 是一页回填在**单次事务尝试**内的计数。
+//
+// 单独成类型（而不是在回调里散着声明 5 个变量）：它需要"每次尝试从零开始、成功才
+// 交付"这条语义，用一个值整体覆盖比 5 个变量各自赋值更难写错（见 backfillPage）。
+type backfillStats struct {
+	scanned, assigned, detached, skipped, failed int
 }

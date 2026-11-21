@@ -3,9 +3,11 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -237,5 +239,95 @@ func TestBackfillGroupsContinuesAfterFailure(t *testing.T) {
 	// 回填"继续跑"不等于"静默跳过"：每条失败都要留一条 warning（裁决 5）。
 	if got := strings.Count(logs.String(), "backfill: assign group failed"); got != 2 {
 		t.Fatalf("warning 条数=%d want 2，实际日志：%q", got, logs.String())
+	}
+}
+
+// errInjectedRetry 是"让外层 WithTx 重跑整段回调"的注入信号。
+//
+// 措辞刻意**不**长得像真的 1213（没有 "Error 1213"/"Deadlock found"）：mariadb 适配器
+// 自己的 retryTx 会按错误串识别死锁，若这里伪装成真死锁，真实适配器与用例假件就会
+// 叠成两层重试（实测把同一批数了 4 遍，Scanned=8）。注入只服务于假件的那一层。
+var errInjectedRetry = errors.New("injected: simulate whole-transaction rerun")
+
+// deadlockOnceStore 模拟 MariaDB 版 WithTx 的事务级重试（42d3e12）：首次**写入型**
+// 事务在回调成功后返回 errInjectedRetry，内层事务因此整体回滚（与 InnoDB 的 1213
+// 死锁回滚同形），然后整段重跑回调一次。只读事务不重试——真实的死锁只会发生在写路径上。
+//
+// 为什么在用例里模拟而不是制造真死锁：真死锁要两条连接互等，在 CI 里不稳定；
+// 而本用例要钉的是"回调被重跑时统计会不会翻倍"，与死锁怎么产生无关。
+type deadlockOnceStore struct {
+	app.Store
+	writeCalls int // 写入型回调被调用的次数（含重跑）
+}
+
+func (s *deadlockOnceStore) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
+	for attempt := 1; ; attempt++ {
+		wrote := false
+		err := s.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			if fnErr := fn(ctx, writeFlagTx{Tx: tx, wrote: &wrote}); fnErr != nil {
+				return fnErr
+			}
+			if attempt == 1 && wrote {
+				return errInjectedRetry // 死锁：本次事务整体回滚
+			}
+			return nil
+		})
+		if wrote {
+			s.writeCalls++
+		}
+		if errors.Is(err, errInjectedRetry) {
+			continue // 重试只发生在最外层：整段重跑回调
+		}
+		return err
+	}
+}
+
+// writeFlagTx 记录"本次事务执行过写入"，供 deadlockOnceStore 决定是否注入 1213。
+type writeFlagTx struct {
+	app.Tx
+	wrote *bool
+}
+
+func (t writeFlagTx) Models() app.ModelRepo {
+	return writeFlagModels{ModelRepo: t.Tx.Models(), wrote: t.wrote}
+}
+
+type writeFlagModels struct {
+	app.ModelRepo
+	wrote *bool
+}
+
+func (m writeFlagModels) AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title, versionLabel string, versionSort int64, now time.Time) error {
+	*m.wrote = true
+	return m.ModelRepo.AssignGroup(ctx, modelID, groupKey, title, versionLabel, versionSort, now)
+}
+
+// TestBackfillStatsNotDoubledByTransactionRetry 钉住"重跑不翻倍"。
+//
+// 回调第一次真的跑完（2 个模型都写了归属）后注入 1213，WithTx 整段重跑；
+// 统计若直接累加调用方持有的 res，重跑就会把同一批再数一遍——库里 2 个模型，
+// 运维看到"处理 4 条、写入归属 4"，后面的容量判断全跟着错。
+func TestBackfillStatsNotDoubledByTransactionRetry(t *testing.T) {
+	f := newFixture(t)
+	for _, name := range []string{"Nendoroid 1.0", "Nendoroid 1.9"} {
+		f.seedModel(f.addSource(name, ""))
+	}
+	store := &deadlockOnceStore{Store: f.store}
+	f.ing.Store = store
+
+	res := f.backfill(BackfillOptions{})
+
+	if store.writeCalls != 2 {
+		t.Fatalf("写入型回调被调用 %d 次，want 2（用例没触发重跑，下面的断言就没有意义）", store.writeCalls)
+	}
+	if res.Scanned != 2 || res.Assigned != 2 || res.Detached != 0 || res.Skipped != 0 || res.Failed != 0 {
+		t.Fatalf("回填统计=%+v want scanned=2 assigned=2 detached=0 skipped=0 failed=0（重跑不得翻倍）", res)
+	}
+	if res.Groups != 1 {
+		t.Fatalf("涉及的组数=%d want 1（重跑不应把同一组记两遍）", res.Groups)
+	}
+	// 统计与库里的事实必须一致：两次尝试只留下一份归属。
+	if groups := f.groups(); len(groups) != 1 {
+		t.Fatalf("回填后组数=%d want 1，实际：%v", len(groups), keysOf(groups))
 	}
 }

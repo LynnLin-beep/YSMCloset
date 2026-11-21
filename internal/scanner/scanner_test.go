@@ -8,7 +8,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
@@ -520,5 +522,96 @@ func TestReconcileSameRootSerialized(t *testing.T) {
 	}
 	if got := store.relPaths(testRootID); !equalStrings(got, []string{"model-a", "outer", "plain/model.ysm"}) {
 		t.Fatalf("sources = %v", got)
+	}
+}
+
+// errInjectedRetry 是"让外层 WithTx 重跑整段回调"的注入信号。
+//
+// 措辞刻意不长得像真死锁（不含 "Error 1213"/"Deadlock found"）：真实的 MariaDB 适配器
+// 会按错误串识别死锁；用例假件只负责模拟"回调被重跑一次"这个结果。
+var errInjectedRetry = errors.New("injected: simulate whole-transaction rerun")
+
+// retryOnceOnDeadlockStore 模拟 MariaDB 版 WithTx 的事务级重试（42d3e12）：
+// 首次**写入型**事务在回调成功后返回注入错误，stubStore 据此回滚（与 InnoDB 的 1213
+// 回滚同形），然后整段重跑回调一次。只读事务不重试——真实死锁只发生在写路径上。
+type retryOnceOnDeadlockStore struct {
+	*stubStore
+	writeCalls int // 写入型回调被调用的次数（含重跑）
+}
+
+func (s *retryOnceOnDeadlockStore) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
+	for attempt := 1; ; attempt++ {
+		wrote := false
+		err := s.stubStore.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			if fnErr := fn(ctx, writeFlagTx{Tx: tx, wrote: &wrote}); fnErr != nil {
+				return fnErr
+			}
+			if attempt == 1 && wrote {
+				return errInjectedRetry // 死锁：本次事务整体回滚
+			}
+			return nil
+		})
+		if wrote {
+			s.writeCalls++
+		}
+		if errors.Is(err, errInjectedRetry) {
+			continue // 重试只发生在最外层：整段重跑回调
+		}
+		return err
+	}
+}
+
+// writeFlagTx 记录"本次事务执行过写入"，供 retryOnceOnDeadlockStore 决定是否注入重跑。
+type writeFlagTx struct {
+	app.Tx
+	wrote *bool
+}
+
+func (t writeFlagTx) Sources() app.SourceRepo {
+	return writeFlagSources{SourceRepo: t.Tx.Sources(), wrote: t.wrote}
+}
+
+type writeFlagSources struct {
+	app.SourceRepo
+	wrote *bool
+}
+
+func (s writeFlagSources) Upsert(ctx context.Context, src domain.Source) (*domain.Source, error) {
+	*s.wrote = true
+	return s.SourceRepo.Upsert(ctx, src)
+}
+
+func (s writeFlagSources) MarkMissingNotSeen(ctx context.Context, rootID domain.RootID, scanGeneration int64, now time.Time) (int64, error) {
+	*s.wrote = true
+	return s.SourceRepo.MarkMissingNotSeen(ctx, rootID, scanGeneration, now)
+}
+
+// TestReconcileReportNotDoubledByTransactionRetry 钉住"重跑不翻倍"。
+//
+// 首次写事务在 3 个候选都登记完成后被注入失败并整体回滚，WithTx 重跑整段回调；
+// 计数若直接累加 rep（或跨尝试累积），同一轮对账就会报成 added=6——运维会以为
+// 目录里多出 3 个来源，之后的核对全部对不上。
+func TestReconcileReportNotDoubledByTransactionRetry(t *testing.T) {
+	root := buildTree(t)
+	store := newStubStore()
+	store.addRoot(testRootID, root, true)
+	retry := &retryOnceOnDeadlockStore{stubStore: store}
+	sc := New(Deps{Store: retry, IDs: &seqIDs{}})
+
+	rep, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if retry.writeCalls != 2 {
+		t.Fatalf("写入型回调被调用 %d 次，want 2（用例没触发重跑，下面的断言就没有意义）", retry.writeCalls)
+	}
+	if rep.Added != 3 || rep.Candidates != 3 || rep.Changed != 0 || rep.Unchanged != 0 || rep.Missing != 0 {
+		t.Fatalf("report = %+v want added=3 candidates=3 changed=0 unchanged=0 missing=0（重跑不得翻倍）", rep)
+	}
+	if rep.ScanGeneration != 1 {
+		t.Fatalf("ScanGeneration = %d, want 1（被回滚的那次尝试不该推进代次）", rep.ScanGeneration)
+	}
+	if got := store.relPaths(testRootID); !equalStrings(got, []string{"model-a", "outer", "plain/model.ysm"}) {
+		t.Fatalf("sources = %v, want 3 个（重跑只留一份）", got)
 	}
 }

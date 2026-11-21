@@ -17,9 +17,11 @@ import (
 
 // TestEnsurePatchableMatchesEditorPredicate 角色 × 可见性矩阵。
 //
-// 交叉校验 Authorizer.Editable：可见时它必须恰好等于 p.IsEditor()（生产实现
-// wire.authorizer.Editable 就是 `p.IsEditor() && Visible(...)`）。两套口径一旦分叉，
-// 同一请求在 app 与 catalog 两侧会得到不同结论，这里立刻红。
+// 授权假件的 Editable 在这里**故意与 p.IsEditor() 分叉**（见 fakeAuthorizer.divergentEditable）：
+// 生产实现里 Editable 就是 `p.IsEditor() && Visible(...)`，两条口径永远一致，用例因此
+// 钉不住被测代码——把 ensurePatchable 改回 Authorizer.Editable 也照样绿。分叉之后：
+// 可见的 viewer 从 Editable 拿到 true（放行）、可见的 editor 拿到 false（拒绝），
+// 只有实现真的用 p.IsEditor() 才能得到下面期望的 403/放行组合。
 func TestEnsurePatchableMatchesEditorPredicate(t *testing.T) {
 	roles := []struct {
 		name string
@@ -36,7 +38,7 @@ func TestEnsurePatchableMatchesEditorPredicate(t *testing.T) {
 				name = role.name + "/invisible"
 			}
 			t.Run(name, func(t *testing.T) {
-				ta := seedOneModel(t)
+				ta := seedOneModelDivergingEditable(t)
 				if !visible {
 					// 受限标签只授权给别的组 → 当前主体不可见。
 					ta.models.byID["mdl-1"].restricted = true
@@ -58,8 +60,9 @@ func TestEnsurePatchableMatchesEditorPredicate(t *testing.T) {
 					t.Fatalf("tx: %v", err)
 				}
 
-				if want := visible && role.p.IsEditor(); editable != want {
-					t.Fatalf("Authorizer.Editable = %v, want %v（可见=%v role=%s）：403 谓词已经与端口分叉",
+				// 先证明假件确实分叉了：否则后面的断言又变成"用假件的口径验实现的口径"。
+				if want := !(visible && role.p.IsEditor()); editable != want {
+					t.Fatalf("Authorizer.Editable = %v, want %v（可见=%v role=%s）：分叉假件没生效",
 						editable, want, visible, role.p.Role)
 				}
 				switch {
@@ -69,17 +72,32 @@ func TestEnsurePatchableMatchesEditorPredicate(t *testing.T) {
 						t.Fatalf("err = %v, want domain.ErrNotFound（不可见先于越权）", gotErr)
 					}
 				case !role.p.IsEditor():
+					// 可见 viewer：Editable 说"可编辑"，实现必须按 p.IsEditor() 拒绝。
 					if !errors.Is(gotErr, domain.ErrForbidden) {
-						t.Fatalf("err = %v, want domain.ErrForbidden（viewer 不能编辑）", gotErr)
+						t.Fatalf("err = %v, want domain.ErrForbidden（viewer 不能编辑；Editable=%v 说明实现可能错用了它）", gotErr, editable)
 					}
 				default:
+					// 可见 editor/admin：Editable 说"不可编辑"，实现必须按 p.IsEditor() 放行。
 					if gotErr != nil {
-						t.Fatalf("err = %v, want nil（editor/admin 在可见模型上应放行到后续判定）", gotErr)
+						t.Fatalf("err = %v, want nil（editor/admin 在可见模型上应放行到后续判定；Editable=%v 说明实现可能错用了它）", gotErr, editable)
 					}
 				}
 			})
 		}
 	}
+}
+
+// seedOneModelDivergingEditable 与 seedOneModel 相同，但授权假件的 Editable 与
+// p.IsEditor() 故意分叉（见 fakeAuthorizer.divergentEditable）。
+func seedOneModelDivergingEditable(t *testing.T) *testApp {
+	t.Helper()
+	ta := newTestAppWith(t, func(a *fakeAuthorizer) { a.divergentEditable = true })
+	ta.models.add(&fakeModel{
+		id: "mdl-1", displayName: "Miku 1.0", state: domain.ModelPublished,
+		versionLabel: "1.0", versionSort: versionSort(1, 0, 0),
+		updatedAt: fixedNow, rowVersion: 3,
+	})
+	return ta
 }
 
 // TestEnsurePatchableTreatsNilModelAsNotFound 防御 Models.Get 返回 (nil, nil)。

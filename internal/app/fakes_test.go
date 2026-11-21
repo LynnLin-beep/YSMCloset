@@ -477,7 +477,16 @@ func (s *fakeSettings) BumpCatalog(ctx context.Context, now time.Time) error {
 // 授权与解析
 // ---------------------------------------------------------------------------
 
-type fakeAuthorizer struct{ models *fakeModels }
+type fakeAuthorizer struct {
+	models *fakeModels
+	// divergentEditable 让 Editable 与 p.IsEditor() **故意分叉**（返回二者的"反"）。
+	//
+	// 为什么需要这个开关：生产实现里 Editable 恰好是 `p.IsEditor() && Visible(...)`，
+	// 两条口径永远一致，于是"app 的 403 用的是哪一条"根本测不出来——把 ensurePatchable
+	// 改回 Authorizer.Editable，用例照样全绿。只有让两者分叉，谓词用例才能真正钉住实现。
+	// 默认关闭：其它用例仍然要一个行为正常的授权假件。
+	divergentEditable bool
+}
 
 func (a fakeAuthorizer) Resolve(ctx context.Context, tx Tx, p domain.Principal) (domain.VisibilityFilter, error) {
 	pe, ce, err := tx.Settings().Epochs(ctx)
@@ -503,6 +512,11 @@ func (a fakeAuthorizer) Visible(ctx context.Context, tx Tx, p domain.Principal, 
 
 func (a fakeAuthorizer) Editable(ctx context.Context, tx Tx, p domain.Principal, m *domain.Model) (bool, error) {
 	ok, err := a.Visible(ctx, tx, p, m)
+	if a.divergentEditable {
+		// 取反：可见的 viewer 被放行、可见的 editor 被拒绝——两个方向都与 IsEditor 相反，
+		// 于是"实现走的是哪条谓词"在结果上无法掩盖（见 divergentEditable 的注释）。
+		return !(ok && p.IsEditor()), err
+	}
 	return ok && p.IsEditor(), err
 }
 
@@ -620,8 +634,15 @@ type testApp struct {
 
 func newTestApp(t *testing.T) *testApp {
 	t.Helper()
+	return newTestAppWith(t, func(*fakeAuthorizer) {})
+}
+
+// newTestAppWith 在装配前给授权假件留一个调整点（目前只有"故意分叉 Editable"用得上）。
+func newTestAppWith(t *testing.T, tweakAuthorizer func(*fakeAuthorizer)) *testApp {
+	t.Helper()
 	store := newFakeStore()
 	authorizer := fakeAuthorizer{models: store.tx.models}
+	tweakAuthorizer(&authorizer)
 	planner := newFakePlanner()
 	catalog := &fakeCatalog{}
 	application, err := New(Deps{

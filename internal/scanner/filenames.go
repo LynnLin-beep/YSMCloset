@@ -207,7 +207,7 @@ func (s *Scanner) syncOne(ctx context.Context, root *domain.Root, src domain.Sou
 // attachFilenameTags 为文件名词元准备并附加 custom 标签。
 //
 // 返回新建的标签规范名与本次新附加的标签规范名（都已排序）。
-func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID, stems []string, existing []domain.Tag, policy filenametags.Policy, apply bool) (created, attached []string, err error) {
+func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID, stems []string, existing []domain.Tag, policy filenametags.Policy, apply bool) ([]string, []string, error) {
 	if len(stems) == 0 {
 		return nil, nil, nil
 	}
@@ -218,6 +218,8 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 		}
 	}
 
+	// attached 是"本次要新附加的标签"（预演也要报告），在事务外就能算完。
+	var attached []string
 	tokenSet := map[string]bool{}
 	for _, stem := range stems {
 		canonical, convErr := filenametags.TokenFromTagName(policy, stem)
@@ -244,7 +246,12 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 		return nil, attached, nil
 	}
 
-	err = s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+	var made []string
+	err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		// 新建了哪些标签只在回调用**局部**变量累加，提交成功后再交给返回值。
+		// WithTx 遇 1213/1205 会整段重跑回调（见 mariadb.WithTx）；若直接往命名返回值
+		// created 里 append，一次重试就会把同一批标签记两遍，报告里的"新建标签"翻倍。
+		made = nil
 		ids := make([]domain.TagID, 0, len(attached))
 		for _, name := range attached {
 			canonical := textnorm.Normalize(name)
@@ -262,7 +269,7 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 				if createErr := tx.Tags().Create(ctx, newTag); createErr != nil {
 					return createErr
 				}
-				created = append(created, canonical)
+				made = append(made, canonical)
 				ids = append(ids, newTag.ID)
 				continue
 			}
@@ -278,8 +285,8 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 	if err != nil {
 		return nil, nil, err
 	}
-	sort.Strings(created)
-	return created, attached, nil
+	sort.Strings(made)
+	return made, attached, nil
 }
 
 // fileNameSyncError 携带"预期内的失败原因"（冲突/不可写等），由 syncOne 转成报告条目。

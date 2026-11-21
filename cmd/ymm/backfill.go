@@ -60,8 +60,8 @@ func runBackfillGroups(args []string) error {
 	})
 	if err != nil {
 		// 中途出错（数据库/事务失败）：未提交的那一批已回滚，统计是**部分**结果。
-		// 路由本身是契约：中断只能打 stderr（stdout 保持"只有成功才有统计"的口径，
-		// 免得脚本把半截输出当成完成），见 reportBackfill。
+		// 统计仍照常输出（--json 时落在 stdout 的 interrupted:true），错误行由 main
+		// 按子命令统一写到 stderr——两件事各占一个流，见 reportBackfill。
 		reportBackfill(os.Stdout, os.Stderr, res, *dryRun, *asJSON, err)
 		return err
 	}
@@ -76,55 +76,66 @@ func runBackfillGroups(args []string) error {
 
 // reportBackfill 按成败把统计分派到两个流。
 //
-// 为什么单独成函数：中断路径的**路由**本身就是对外契约——stdout 只允许出现"成功"的
-// 统计，中断只能落 stderr，否则脚本会把半截结果当完成。把两个流作为参数注入，这条
-// 规则才能被测试直接钉住，而不是靠调用点"看起来写对了"。
+// 为什么单独成函数：输出**流的路由**本身就是对外契约，脚本按 runbook §22 写管道：
+//   - --json：结果 JSON 永远落 stdout（成功或中断都是**一条**文档），中断体现在
+//     JSON 的 interrupted 字段上；stderr 只留给 main 的错误行。于是
+//     `ymm backfill-groups --json > stats.json` 拿到的永远是可解析的单条 JSON。
+//     （旧版把中断的 JSON 写 stderr，main 又把 `ymm backfill-groups: <err>` 追加到
+//     同一个流，runbook 里 `2> stats.json; jq` 必然解析失败。）
+//   - 非 --json：人读统计落 stdout（中断时标题改成「回填统计（部分）」），
+//     中断说明落 stderr。终端里两者都看得见；脚本不该解析人读输出。
+//
+// 把两个流作为参数注入，这条路由才被用例直接钉住，而不是靠调用点"看起来写对了"。
 func reportBackfill(stdout, stderr io.Writer, res ingest.BackfillResult, dryRun, asJSON bool, runErr error) {
-	if runErr != nil {
-		printBackfillResult(stderr, res, dryRun, asJSON, true)
+	interrupted := runErr != nil
+	if asJSON {
+		printBackfillJSON(stdout, res, dryRun, interrupted)
 		return
 	}
-	printBackfillResult(stdout, res, dryRun, asJSON, false)
+	if interrupted {
+		fmt.Fprintln(stderr, "回填中断（失败批次已回滚，统计为部分结果）")
+	}
+	printBackfillHuman(stdout, res, dryRun, interrupted)
 }
 
-// printBackfillResult 输出统计：处理条数 / 变更条数（写入归属、解除归属）/ 耗时。
+// printBackfillJSON 输出 --json 的统计文档。
 //
-// interrupted 为 true 时：非 --json 先打一行中断说明（失败批次已回滚），统计标题改成
-// 「回填统计（部分）」；--json 则只在 JSON 里带 "interrupted": true，**不**输出前缀行——
-// --json 的契约是"一条 JSON 落在同一个流上"，混进一行中文会让脚本解析失败。
-func printBackfillResult(out io.Writer, res ingest.BackfillResult, dryRun, asJSON, interrupted bool) {
-	if asJSON {
-		payload := struct {
-			DryRun      bool  `json:"dryRun"`
-			Scanned     int   `json:"scanned"`
-			Assigned    int   `json:"assigned"`
-			Detached    int   `json:"detached"`
-			Groups      int   `json:"groups"`
-			Skipped     int   `json:"skipped"`
-			Failed      int   `json:"failed"`
-			DurationMS  int64 `json:"durationMs"`
-			Interrupted bool  `json:"interrupted"`
-		}{
-			DryRun: dryRun, Scanned: res.Scanned, Assigned: res.Assigned, Detached: res.Detached,
-			Groups: res.Groups, Skipped: res.Skipped, Failed: res.Failed,
-			DurationMS: res.Duration.Milliseconds(), Interrupted: interrupted,
-		}
-		raw, err := json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			fmt.Fprintln(out, `{"error":"marshal result"}`)
-			return
-		}
-		fmt.Fprintln(out, string(raw))
+// interrupted 只体现在字段里：--json 的契约是"一条 JSON 落在同一个流上"，
+// 混进一行中文会让脚本解析失败，所以这里不输出任何前缀行。
+func printBackfillJSON(out io.Writer, res ingest.BackfillResult, dryRun, interrupted bool) {
+	payload := struct {
+		DryRun      bool  `json:"dryRun"`
+		Scanned     int   `json:"scanned"`
+		Assigned    int   `json:"assigned"`
+		Detached    int   `json:"detached"`
+		Groups      int   `json:"groups"`
+		Skipped     int   `json:"skipped"`
+		Failed      int   `json:"failed"`
+		DurationMS  int64 `json:"durationMs"`
+		Interrupted bool  `json:"interrupted"`
+	}{
+		DryRun: dryRun, Scanned: res.Scanned, Assigned: res.Assigned, Detached: res.Detached,
+		Groups: res.Groups, Skipped: res.Skipped, Failed: res.Failed,
+		DurationMS: res.Duration.Milliseconds(), Interrupted: interrupted,
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		fmt.Fprintln(out, `{"error":"marshal result"}`)
 		return
 	}
+	fmt.Fprintln(out, string(raw))
+}
+
+// printBackfillHuman 输出人读统计：处理条数 / 变更条数（写入归属、解除归属）/ 耗时。
+func printBackfillHuman(out io.Writer, res ingest.BackfillResult, dryRun, interrupted bool) {
 	mode := "已写库"
 	if dryRun {
 		mode = "预演（不写库）"
 	}
 	title := "回填完成"
 	if interrupted {
+		// 中断说明已经在 stderr：这里只让标题带上「部分」，避免与「回填完成」自相矛盾。
 		title = "回填统计（部分）"
-		fmt.Fprintln(out, "回填中断（失败批次已回滚，统计为部分结果）")
 	}
 	fmt.Fprintf(out, "%s｜%s｜处理 %d｜写入归属 %d｜解除归属 %d｜组 %d｜跳过 %d｜失败 %d｜耗时 %s\n",
 		title, mode, res.Scanned, res.Assigned, res.Detached, res.Groups, res.Skipped, res.Failed,

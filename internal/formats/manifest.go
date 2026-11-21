@@ -120,16 +120,21 @@ func parseEngineVersion(raw json.RawMessage) string {
 // 出现 null/小数/非数字字符串/嵌套结构说明作者写的不是这个字段该有的值。
 // 用 1<<53 作界是因为超出这个范围的 float64 已无法精确表示整数，
 // 猜出来的十进制串可能已经不是作者写的那个数。
+//
+// 负数一律拒绝：原来 `[-1,0,0]` 会被归一成 "-1.0.0"，给用户一个不存在的引擎版本；
+// 版本段是"第几段"，没有负数的语义，与小数/null 一样属于"猜不出来的版本"→ 留空。
+// 判据用 `v < 0` 而不是 math.Signbit：JSON 允许写 -0（Signbit 为真），而 -0 归一成 "0"
+// 与 0 完全同义，不该因为一个符号位被判成"猜不出来的版本"。
 func engineVersionPart(elem any) (string, bool) {
 	switch v := elem.(type) {
 	case float64:
-		if v != math.Trunc(v) || math.Abs(v) > 1<<53 {
+		if v != math.Trunc(v) || v < 0 || math.Abs(v) > 1<<53 {
 			return "", false
 		}
 		return strconv.FormatInt(int64(v), 10), true
 	case string:
 		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil {
+		if err != nil || n < 0 {
 			return "", false
 		}
 		return strconv.FormatInt(n, 10), true

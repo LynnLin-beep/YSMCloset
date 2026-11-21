@@ -93,6 +93,9 @@ type ModelRepo interface {
 	// SearchVisible 返回当前可见集合内的一页结果，并计算分面。
 	SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error)
 	// SuggestVisible 返回可见集合内的标签联想。
+	//
+	// 计数口径跟随默认收敛模式；无关键词/分面筛选时与分面一致（同一套可见性 +
+	// 同一套归一），因此前端可以拿联想计数直接填分面徽标而不会出现两个数字。
 	SuggestVisible(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int) ([]domain.TagSuggestion, error)
 	// PatchMetadata 更新显示名与普通标签，返回新 row_version。
 	PatchMetadata(ctx context.Context, id domain.ModelID, expectedRowVersion int64, patch domain.MetadataPatch, now time.Time) (int64, error)

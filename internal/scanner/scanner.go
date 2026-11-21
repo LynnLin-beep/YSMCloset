@@ -202,8 +202,16 @@ func (s *Scanner) loadRoot(ctx context.Context, rootID domain.RootID) (*domain.R
 }
 
 // write 在单个事务内登记候选、入队 ingest 作业并按完整性标记 missing。
+//
+// 计数只在回调用**局部**变量累加，提交成功后再写进 rep：WithTx 遇 1213/1205 会整段
+// 重跑回调（见 mariadb.WithTx），直接累加调用方持有的 rep 会把同一轮对账数两遍
+// （3 个新增来源被报成 6 个）。局部变量随每次尝试重置，重跑后只等于一次的量。
 func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory, rep *domain.ScanReport) error {
-	return s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+	// 每次事务尝试的计数都在回调内新建：WithTx 重跑时它必须从零开始，
+	// 否则上一次尝试的数会被带进下一次（正好翻倍）。
+	var counts scanCounts
+	err := s.store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		counts = scanCounts{}
 		now := domain.Time(s.clock.Now())
 
 		sources, err := tx.Sources().ListByRoot(ctx, rootID)
@@ -211,14 +219,13 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 			return err
 		}
 		index := make(map[string]domain.Source, len(sources))
-		generation := int64(1)
+		counts.gen = 1
 		for _, src := range sources {
 			index[src.RelPath] = src
-			if src.ScanGeneration+1 > generation {
-				generation = src.ScanGeneration + 1
+			if src.ScanGeneration+1 > counts.gen {
+				counts.gen = src.ScanGeneration + 1
 			}
 		}
-		rep.ScanGeneration = generation
 
 		for _, cand := range inv.candidates {
 			prev, seen := index[cand.relPath]
@@ -234,29 +241,29 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 					ContentDigest:  cand.digest,
 					Generation:     1,
 					Status:         domain.SourcePending,
-					ScanGeneration: generation,
+					ScanGeneration: counts.gen,
 					CreatedAt:      now,
 					UpdatedAt:      now,
 				})
 				if err != nil {
 					return err
 				}
-				rep.Added++
-				rep.Candidates++
+				counts.added++
+				counts.candidates++
 				if err := s.enqueueIngest(ctx, tx, saved); err != nil {
 					return err
 				}
 
 			case quickIdentityEqual(prev, cand) && digestMatches(prev, cand):
 				// 未变化：只推进 scan_generation，让本轮对账把它视为「已见」。
-				prev.ScanGeneration = generation
+				prev.ScanGeneration = counts.gen
 				if prev.Status == domain.SourceMissing {
 					prev.Status = domain.SourceActive // 重新出现
 				}
 				if _, err := tx.Sources().Upsert(ctx, prev); err != nil {
 					return err
 				}
-				rep.Unchanged++
+				counts.unchanged++
 
 			default:
 				// 变化：递增输入代次，回到待审；快速模式保留旧摘要交给 ingest 重算。
@@ -271,14 +278,14 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 				next.ContentDigest = digest
 				next.Generation = prev.Generation + 1
 				next.Status = domain.SourcePending
-				next.ScanGeneration = generation
+				next.ScanGeneration = counts.gen
 				next.UpdatedAt = now
 				saved, err := tx.Sources().Upsert(ctx, next)
 				if err != nil {
 					return err
 				}
-				rep.Changed++
-				rep.Candidates++
+				counts.changed++
+				counts.candidates++
 				if err := s.enqueueIngest(ctx, tx, saved); err != nil {
 					return err
 				}
@@ -287,14 +294,25 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 
 		// 只有完整成功的遍历才允许把未见来源标记为 missing（设计稿 §5.1）。
 		if inv.complete {
-			missing, err := tx.Sources().MarkMissingNotSeen(ctx, rootID, generation, now)
+			n, err := tx.Sources().MarkMissingNotSeen(ctx, rootID, counts.gen, now)
 			if err != nil {
 				return err
 			}
-			rep.Missing = int(missing)
+			counts.missing = int(n)
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// 提交成功才把这一轮的数写进报告：失败批次已回滚，它的计数不属于结果。
+	rep.ScanGeneration = counts.gen
+	rep.Added = counts.added
+	rep.Candidates = counts.candidates
+	rep.Changed = counts.changed
+	rep.Unchanged = counts.unchanged
+	rep.Missing = counts.missing
+	return nil
 }
 
 func (s *Scanner) enqueueIngest(ctx context.Context, tx app.Tx, src *domain.Source) error {
@@ -384,4 +402,13 @@ func (l *rootLocks) acquire(ctx context.Context, rootID domain.RootID) (func(), 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// scanCounts 是一轮对账在**单次事务尝试**内的计数（含推导出的代次）。
+//
+// 单独成类型并要求回调开头清零：WithTx 在 1213/1205 时会整段重跑回调，计数若跨尝试
+// 累积（或直接累加调用方持有的 rep），同一轮对账就会被数两遍（3 个新增来源报成 6 个）。
+type scanCounts struct {
+	gen                                            int64
+	added, candidates, changed, unchanged, missing int
 }

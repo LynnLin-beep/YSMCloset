@@ -570,8 +570,11 @@ bin/ymm groups list | head
 - `--batch N`：一个事务写多少条来源（默认 500）。`--limit N`：本次最多处理多少个模型，
   **每次运行都从最小来源 ID 重新开始**，不会续跑到表尾——它用于"先看前 N 条的效果"。
 - `--json` 给脚本用（`dryRun/scanned/assigned/detached/groups/skipped/failed/durationMs/interrupted`）。
-  中断时输出同样是**一条** JSON（`interrupted: true`，落 stderr、stdout 为空，没有中文前缀行）；
-  成功时是一条不带中断标记的 JSON（stdout）。脚本据 `interrupted` 判断这次有没有跑完。
+  **无论成功还是中断，结果都是 stdout 上的**一条** JSON**（没有中文前缀行）；中断只体现在
+  `interrupted: true` 上，脚本据此判断这次有没有跑完。stderr 只有一行错误
+  （`ymm backfill-groups: <err>`），所以可以直接写
+  `bin/ymm backfill-groups --json >stats.json 2>err.log`（或 `--json 2>/dev/null >stats.json`）再 `jq`。
+  非 `--json` 时人读统计落 stdout（中断时标题为「回填统计（部分）」）、中断说明落 stderr。
   有模型分组失败（`failed > 0`）时退出码非零：定时脚本不要把它当成功。
 - **回填后请重拉第一页**：回填只写派生列（`group_id/version_label/version_sort`），
   **不递增目录代次**，所以旧游标不会 `CURSOR_STALE` —— 但列表的"代表版本"已经变了，
