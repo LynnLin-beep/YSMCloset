@@ -20,12 +20,17 @@ func (a *App) CreateRoot(ctx context.Context, p domain.Principal, path, label st
 		return nil, domain.NewValidation(domain.FieldError{Field: "path", Reason: "required"})
 	}
 	root := domain.Root{
-		ID:        domain.RootID(a.ids.NewID(PrefixRoot)),
-		Path:      path,
-		Label:     label,
-		Enabled:   true,
-		Trusted:   trusted,
-		CreatedAt: domain.Time(a.clock.Now()),
+		ID:      domain.RootID(a.ids.NewID(PrefixRoot)),
+		Path:    path,
+		Label:   label,
+		Enabled: true,
+		Trusted: trusted,
+		// DownloadEnabled 必须与 DDL 默认一致（列默认 1 = 不额外限制）：
+		// 适配器的 Create 有意不写该列（否则零值会把所有新根静默关掉下载，
+		// 见 mariadb/roots.go 的说明），所以这里的值就是 201 响应体里对外显示的状态，
+		// 必须由用例层显式置 true，否则 POST 返回 false 而 GET（读库）返回 true。
+		DownloadEnabled: true,
+		CreatedAt:       domain.Time(a.clock.Now()),
 	}
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		if err := tx.Roots().Create(ctx, root); err != nil {

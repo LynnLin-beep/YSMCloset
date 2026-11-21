@@ -315,10 +315,16 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 // AssignGroup 写入自动分组的归属（ingest 与历史回填调用；ADR 0003 §3、§9）。
 //
 // 语义：
-//   - groupKey 为空 ⇒ 不分组：不建组、不写 group_id，也不动版本号（调用方没有依据）。
+//   - groupKey 为空 ⇒ **解除归属**：group_id = NULL、version_label 清空、version_sort = 0。
+//     为什么不是"什么都不做"：模型改名后版本词元可能消失（`X_1.0` → `X`），此时若保留旧
+//     group_id 与旧版本号，列表会继续显示已经不对的版本徽标。`group_locked` 不在此改动
+//     ——那是人工标记，不是归属数据。
 //   - group_locked=1 的行是**人工**调整过的归属：自动分组只更新版本号，不覆盖 group_id。
 //     单条 UPDATE 用 CASE 表达这一点，而不是"先按 locked=0 更新、0 行再改版本号"——
 //     驱动开了 ClientFoundRows 时后者无法区分"被 locked 挡住"与"模型不存在"。
+//   - versionSort 必须 ≥ 0：负值会让收敛 SQL 的打包键（`INT64_MAX - version_sort`）溢出，
+//     MariaDB 报 ERROR 1690 并使**整条检索**失败（不是单行）。这里在写库前拒绝，且**先校验
+//     再 Ensure**，避免留下一个没有任何成员的组。
 //   - 组由 Ensure 幂等建立（标题只在首次出现时生效，人工改名后 manual=1 保留）。
 //
 // 有意不动 row_version 与 updated_at：分组是派生信息，不是编辑。若这里递增 row_version，
@@ -326,7 +332,10 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 // 因为一次重扫而整体漂移（ADR 0003 §9：代表版本由版本号决定，与发布时间无关）。
 func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title, versionLabel string, versionSort int64, now time.Time) error {
 	if strings.TrimSpace(groupKey) == "" {
-		return nil
+		return r.detachGroup(ctx, modelID)
+	}
+	if versionSort < 0 {
+		return domain.NewValidation(domain.FieldError{Field: "versionSort", Reason: "must not be negative"})
 	}
 	if strings.TrimSpace(title) == "" {
 		// 标题缺省取组键：列表上至少要有可读的组标题，而不是空串。
@@ -344,6 +353,19 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 		versionLabel, versionSort, string(group.ID), modelID)
 	if err != nil {
 		return fmt.Errorf("mariadb: assign group to %s: %w", modelID, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// detachGroup 把模型退回"未分组"并清空版本号（group_locked 保持不变）。
+func (r *modelRepo) detachGroup(ctx context.Context, modelID domain.ModelID) error {
+	res, err := r.q.ExecContext(ctx,
+		`UPDATE models SET group_id = NULL, version_label = '', version_sort = 0 WHERE id = ?`, modelID)
+	if err != nil {
+		return fmt.Errorf("mariadb: detach group from %s: %w", modelID, err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound

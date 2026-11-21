@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -336,16 +337,205 @@ func TestAssignGroupRespectsGroupLocked(t *testing.T) {
 		t.Fatalf("version_label = %q, want 3.0", row.label)
 	}
 
-	// 空组键：不分组、不建组、不改版本号（调用方没有依据）。
+	// 空组键：解除归属（fix round 2 / m7）。场景就是"模型改名后版本词元消失"：
+	// 该行先属于 miku 组、版本号 1.10，之后必须回到未分组且版本号清空，
+	// 否则列表会继续显示已经不对的版本徽标。group_locked 是人工标记，不在此改动。
 	before := readGroupRow(t, f.db, f.v110)
+	if before.groupID == "" || before.label == "" {
+		t.Fatalf("precondition: %+v should be grouped with a version label", before)
+	}
 	err = withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
 		return tx.Models().AssignGroup(ctx, f.v110, "  ", "ignored", "9.9", 9, testNow.Add(time.Hour))
 	})
 	if err != nil {
 		t.Fatalf("AssignGroup with empty key: %v", err)
 	}
-	if after := readGroupRow(t, f.db, f.v110); after != before {
-		t.Fatalf("row changed on empty group key: before %+v after %+v", before, after)
+	after := readGroupRow(t, f.db, f.v110)
+	if after.groupID != "" || after.label != "" || after.sort != 0 {
+		t.Fatalf("empty group key must detach: before %+v after %+v", before, after)
+	}
+	if after.locked != before.locked {
+		t.Fatalf("group_locked must not be touched: before %d after %d", before.locked, after.locked)
+	}
+	// 列表随之把它当成"自成一组的未分组模型"。
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10})
+	var seen bool
+	for _, item := range res.Items {
+		if item.ID != f.v110 {
+			continue
+		}
+		seen = true
+		if item.GroupKey != "model:"+string(f.v110) || item.VersionLabel != "" || item.VersionCount != 1 {
+			t.Fatalf("detached row = %+v, want groupKey=model:%s / empty label / count 1", item, f.v110)
+		}
+	}
+	if !seen {
+		t.Fatalf("detached model %s missing from search results", f.v110)
+	}
+}
+
+// TestAssignGroupRejectsNegativeVersionSort 钉住 m6：负的 versionSort 会让收敛 SQL 的
+// 打包键（INT64_MAX - version_sort）溢出，MariaDB 报 ERROR 1690 并使整条检索失败，
+// 因此必须在写库前拒绝，且不得留下空组。
+func TestAssignGroupRejectsNegativeVersionSort(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	before := readGroupRow(t, f.db, f.v19)
+	var groupsBefore int
+	if err := f.db.sql.QueryRow(`SELECT COUNT(*) FROM model_groups`).Scan(&groupsBefore); err != nil {
+		t.Fatalf("count groups: %v", err)
+	}
+
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, f.v19, "negative sort group", "Negative", "1.0", -1, testNow)
+	})
+	if err == nil {
+		t.Fatal("negative versionSort was accepted")
+	}
+	if !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("err = %v, want domain.ErrValidation", err)
+	}
+	var verr *domain.ValidationError
+	if !errors.As(err, &verr) || len(verr.Fields) != 1 || verr.Fields[0].Field != "versionSort" {
+		t.Fatalf("err = %v, want a versionSort field error", err)
+	}
+
+	// 不写库：行不变，也没有留下空组（校验在 Ensure 之前）。
+	if after := readGroupRow(t, f.db, f.v19); after != before {
+		t.Fatalf("row changed on rejected assign: before %+v after %+v", before, after)
+	}
+	var groupsAfter int
+	if err := f.db.sql.QueryRow(`SELECT COUNT(*) FROM model_groups`).Scan(&groupsAfter); err != nil {
+		t.Fatalf("count groups: %v", err)
+	}
+	if groupsAfter != groupsBefore {
+		t.Fatalf("model_groups count %d → %d, want unchanged (validate before Ensure)", groupsBefore, groupsAfter)
+	}
+}
+
+// TestSearchUngroupedModelGetsSyntheticGroupKey 钉住 m10：未分组模型的 groupKey 必须是
+// 非空的 "model:<id>"、groupTitle 等于 display_name、versionCount = 1。
+// 把 modelRowColumns 里的 COALESCE 回退改掉（返回空串）会在这里红。
+func TestSearchUngroupedModelGetsSyntheticGroupKey(t *testing.T) {
+	db := openTestDB(t)
+	const id = domain.ModelID("solo-model")
+	seedModel(t, db, id, "Solo Model", domain.ModelPublished)
+
+	vis := domain.VisibilityFilter{UserID: "u", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+	var res *domain.SearchResult
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		res, err = tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+		return err
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %v, want the single ungrouped model", summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	if item.GroupKey != "model:"+string(id) {
+		t.Fatalf("groupKey = %q, want %q", item.GroupKey, "model:"+string(id))
+	}
+	if item.GroupTitle != "Solo Model" {
+		t.Fatalf("groupTitle = %q, want display_name %q", item.GroupTitle, "Solo Model")
+	}
+	if item.VersionLabel != "" || item.VersionCount != 1 {
+		t.Fatalf("versionLabel/versionCount = %q/%d, want \"\"/1", item.VersionLabel, item.VersionCount)
+	}
+}
+
+// TestSearchRepresentativePrefersHighestVersionOverNewest 钉住 I2：代表版本的第一级是
+// **版本号**，不是更新时间。同组里 1.0 最新、2.0 最旧，代表必须是 2.0。
+//
+// 这个用例是"对立用例"：把 representativeKey 的第一段（补 version_sort）删掉，
+// 实现会退化成"最新更新者当代表"，本用例立刻红（自检输出见报告 §Fix round 2）。
+func TestSearchRepresentativePrefersHighestVersionOverNewest(t *testing.T) {
+	db := openTestDB(t)
+
+	const (
+		older = 0 // 2.0：版本号更高但更新更早
+		newer = 5 // 1.0：版本号更低但更新更晚
+	)
+	type version struct {
+		id     domain.ModelID
+		label  string
+		sort   int64
+		stamp  int
+		expect bool
+	}
+	versions := []version{
+		{"ver-two", "2.0", 2_000_000_000_000, older, true},
+		{"ver-one", "1.0", 1_000_000_000_000, newer, false},
+	}
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		for _, v := range versions {
+			updated := testNow.Add(minutes(v.stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(v.id)), RootID: "root", RelPath: string(v.id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: v.id, SourceID: src.ID, DisplayName: "Version Order Model",
+				SearchKey: normalizeKey("Version Order Model"),
+				State:     domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", v.id)
+			}
+			if err := tx.Models().AssignGroup(ctx, v.id, "version order", "Version Order Model", v.label, v.sort, updated); err != nil {
+				return err
+			}
+		}
+		// 断言种子数据确实是对立方向：2.0 的 updated_at 必须更早。
+		// 必须经事务内的 querier 读（另一个连接看不到未提交的行）。
+		q, err := querierOf(tx)
+		if err != nil {
+			return err
+		}
+		var two, one int64
+		if err := q.QueryRowContext(ctx, `SELECT updated_at FROM models WHERE id = 'ver-two'`).Scan(&two); err != nil {
+			return err
+		}
+		if err := q.QueryRowContext(ctx, `SELECT updated_at FROM models WHERE id = 'ver-one'`).Scan(&one); err != nil {
+			return err
+		}
+		if two >= one {
+			return fmt.Errorf("seed is not adversarial: 2.0 updated_at=%d must be < 1.0 updated_at=%d", two, one)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("adversarial fixture: %v", err)
+	}
+
+	vis := domain.VisibilityFilter{UserID: "u", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+	var res *domain.SearchResult
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		res, err = tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+		return err
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %v, want 1", summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	if item.VersionLabel != "2.0" {
+		t.Fatalf("representative = %s (%s), want 2.0 (highest version wins over newest updated_at)",
+			item.ID, item.VersionLabel)
+	}
+	if item.VersionCount != 2 {
+		t.Fatalf("versionCount = %d, want 2", item.VersionCount)
 	}
 }
 
