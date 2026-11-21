@@ -1631,3 +1631,163 @@ func TestNoGroupCatalogParity(t *testing.T) {
 		t.Fatalf("无组库上 sqlite 与 mariadb 不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
 	}
 }
+
+// groupListSnap 是"空组不可见"这一口径在单个后端上的行为快照。
+type groupListSnap struct {
+	// ListKeys 是 List 返回的组键（排序后）：0 成员组不得出现。
+	ListKeys []string `json:"listKeys"`
+	// EmptyGet 是 Get(空组) 的结果：行仍在库里（本版没有删除组的命令）。
+	EmptyGet string `json:"emptyGet"`
+	// AfterDrain / KeepGet 是"把有成员的组也拆空"之后的结果。
+	AfterDrain []string `json:"afterDrain"`
+	KeepGet    string   `json:"keepGet"`
+}
+
+// TestGroupListHidesEmptyGroupsParity 钉住两端一致的"空组不可见、行仍在库"口径。
+//
+// 为什么单独一条而不是塞进 TestBackendsBehaveIdentically：那条的快照是"同一批数据一路
+// 操作下来的累积视图"，中途把组表清空会污染后续断言；这里用自包含的小数据把三条性质
+// 单独钉死——拆分到空 → List 不返回、Get 仍可取到（行未删）、有成员的组仍在列表里。
+func TestGroupListHidesEmptyGroupsParity(t *testing.T) {
+	backends := openBackends(t)
+
+	run := func(t *testing.T, store app.Store) groupListSnap {
+		t.Helper()
+		ctx := context.Background()
+		base := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+
+		const (
+			keepKey  = "keep group"
+			emptyKey = "empty group"
+		)
+		var keepID, emptyID domain.ModelGroupID
+		if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			if err := tx.Roots().Create(ctx, domain.Root{
+				ID: "root_eg", Path: "/emptygroups", Label: "eg", Enabled: true, CreatedAt: base,
+			}); err != nil {
+				return err
+			}
+			keep, err := tx.Groups().Ensure(ctx, keepKey, "Keep", base)
+			if err != nil {
+				return err
+			}
+			keepID = keep.ID
+			empty, err := tx.Groups().Ensure(ctx, emptyKey, "Empty", base)
+			if err != nil {
+				return err
+			}
+			emptyID = empty.ID
+
+			// 两个成员进 keep 组（run 一次即可，第二次重复 AssignGroup 是幂等的）。
+			for i, key := range []string{"m1", "m2"} {
+				at := base.Add(time.Duration(i) * time.Second)
+				srcID := domain.SourceID("src_eg_" + key)
+				if _, err := tx.Sources().Upsert(ctx, domain.Source{
+					ID: srcID, RootID: "root_eg", RelPath: key, FileKind: domain.FileDir,
+					Status: domain.SourceActive, Generation: 1, ScanGeneration: 1,
+					ContentDigest: "digest-eg-" + key, CreatedAt: at, UpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				modelID := domain.ModelID("mdl_eg_" + key)
+				if _, err := tx.Models().Create(ctx, domain.Model{
+					ID: modelID, SourceID: srcID, DisplayName: "Keep " + key,
+					SearchKey: search.SearchKey("Keep " + key), State: domain.ModelPublished,
+					RowVersion: 1, CreatedAt: at, UpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				if err := tx.Models().AssignGroup(ctx, modelID, keepKey, "Keep", key, int64(i+1)*1_000_000_000_000, at); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("empty-group seed: %v", err)
+		}
+
+		listKeys := func() []string {
+			t.Helper()
+			var keys []string
+			if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				groups, err := tx.Groups().List(ctx)
+				if err != nil {
+					return err
+				}
+				for _, g := range groups {
+					keys = append(keys, g.GroupKey)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			sort.Strings(keys)
+			return keys
+		}
+		get := func(id domain.ModelGroupID) string {
+			t.Helper()
+			var out string
+			if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				g, err := tx.Groups().Get(ctx, id)
+				if err != nil {
+					return err
+				}
+				out = fmt.Sprintf("%s|%d", g.Title, g.MemberCount)
+				return nil
+			}); err != nil {
+				t.Fatalf("Get(%s): %v", id, err)
+			}
+			return out
+		}
+
+		snap := groupListSnap{}
+		snap.ListKeys = listKeys()
+		snap.EmptyGet = get(emptyID)
+
+		// 把 keep 组的两个成员全部解除归属（= 全部拆走）。
+		if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			for _, key := range []string{"m1", "m2"} {
+				if err := tx.Models().AssignGroup(ctx, domain.ModelID("mdl_eg_"+key), "", "", "", 0, base.Add(time.Hour)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("detach members: %v", err)
+		}
+		snap.AfterDrain = listKeys()
+		// 两个组现在都是 0 成员：List 空，但 Get 都还能取到（行未删）。
+		if got := get(emptyID); got != snap.EmptyGet {
+			t.Fatalf("Get(empty) 在拆空前后不一致：before %q after %q", snap.EmptyGet, got)
+		}
+		snap.KeepGet = get(keepID)
+		return snap
+	}
+
+	snaps := map[string]groupListSnap{}
+	for _, b := range backends {
+		snaps[b.name] = run(t, b.store)
+	}
+
+	// 1) 口径本身（用 sqlite 侧快照断言，两后端再由第 2 步对齐）。
+	sqliteSnap := snaps["sqlite"]
+	if want := []string{"keep group"}; !reflect.DeepEqual(sqliteSnap.ListKeys, want) {
+		t.Fatalf("List 组键 = %v, want %v（0 成员组不得出现，有成员的组必须在）", sqliteSnap.ListKeys, want)
+	}
+	if sqliteSnap.EmptyGet != "Empty|0" {
+		t.Fatalf("Get(空组) = %q, want \"Empty|0\"（行仍在库里）", sqliteSnap.EmptyGet)
+	}
+	if len(sqliteSnap.AfterDrain) != 0 {
+		t.Fatalf("全部拆空后 List = %v, want 空", sqliteSnap.AfterDrain)
+	}
+	if sqliteSnap.KeepGet != "Keep|0" {
+		t.Fatalf("Get(拆空的组) = %q, want \"Keep|0\"（行未删）", sqliteSnap.KeepGet)
+	}
+
+	// 2) 两后端必须一致。
+	if !reflect.DeepEqual(snaps["sqlite"], snaps["mariadb"]) {
+		aj, _ := json.Marshal(snaps["sqlite"])
+		bj, _ := json.Marshal(snaps["mariadb"])
+		t.Fatalf("空组可见性两端不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
+	}
+}

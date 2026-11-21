@@ -111,10 +111,29 @@ func (r *groupRepo) Get(ctx context.Context, id domain.ModelGroupID) (*domain.Mo
 	return group, nil
 }
 
-// List 返回全部组（仅管理端；MemberCount 是全量成员数）。
+// List 返回**至少有一个成员**的组（仅管理端；MemberCount 是全量成员数）。
+//
+// 为什么过滤 0 成员组：拆分（split）把成员全部移走后原组会留下空壳，而本版没有删除组的
+// 命令；不过滤的话管理端列表会被这些永远无人使用的空组灌满（T5 的回填就暴露过 0 成员的
+// 自动组）。行仍留在库里：Get 仍能取到它（memberCount=0），要清理按 id 人工处理。
+//
+// 为什么用 `(SELECT 1 … LIMIT 1) IS NOT NULL` 而不是 EXISTS / IN：在 1000 个组 /
+// 10000 个模型、ANALYZE 之后的临时库上实测（只比过滤条件，SQL 见下）——
+//   - `EXISTS`：MariaDB 把半连接**物化**（`MATERIALIZED … idx_models_group_version`
+//     全索引扫 9756 行，3.44ms）；SQLite 是 covering index 点查（0.48ms）。
+//   - `IN (SELECT group_id …)`：SQLite 退化成 `LIST SUBQUERY`（先物化全部 group_id，
+//     再回查组表），组表大时更差。
+//   - `(SELECT 1 … LIMIT 1) IS NOT NULL`：两端都保持**相关子查询 + 索引点查**
+//     （MariaDB `DEPENDENT SUBQUERY … ref idx_models_group_version`，1.83ms；
+//     SQLite `CORRELATED SCALAR SUBQUERY … SEARCH gm USING COVERING INDEX`，0.52ms）。
+//
+// 选最后一种：代价随**组数**而不是模型总数增长，且不依赖优化器对半连接的选择，
+// 两个适配器可以共用同一条 SQL。
 func (r *groupRepo) List(ctx context.Context) ([]domain.ModelGroup, error) {
 	rows, err := r.q.QueryContext(ctx,
-		`SELECT `+groupColumns+` FROM model_groups g ORDER BY g.created_at ASC, g.id ASC`)
+		`SELECT `+groupColumns+` FROM model_groups g
+		  WHERE (SELECT 1 FROM models gm WHERE gm.group_id = g.id LIMIT 1) IS NOT NULL
+		  ORDER BY g.created_at ASC, g.id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("mariadb: list model groups: %w", err)
 	}

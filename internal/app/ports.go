@@ -15,6 +15,12 @@ import (
 // Store 是持久化入口：提供事务与只读快照。
 type Store interface {
 	// WithTx 在单个事务中执行 fn。fn 返回错误则回滚。
+	//
+	// 回调必须可安全重跑：实现**可能**在死锁/锁等待超时时把整个 fn 在**事务边界**
+	// 重跑（MariaDB 适配器就是这样，见其 WithTx 注释；SQLite 单写者不重试）。因此
+	// fn 里只能有数据库操作或幂等的外部读，不要放不可撤销的外部副作用
+	// （改名、发消息、扣款）——重跑会把副作用再做一遍。事务内的审计/游标代次随事务
+	// 一起回滚，天然可重跑。
 	WithTx(ctx context.Context, fn func(ctx context.Context, tx Tx) error) error
 	// Close 释放底层资源。
 	Close() error
@@ -131,7 +137,10 @@ type GroupRepo interface {
 	Ensure(ctx context.Context, groupKey, title string, now time.Time) (*domain.ModelGroup, error)
 	// Get 按 id 取组；不存在返回 domain.ErrNotFound。
 	Get(ctx context.Context, id domain.ModelGroupID) (*domain.ModelGroup, error)
-	// List 返回全部组（仅管理端；不受可见性限制，MemberCount 为全量成员数）。
+	// List 返回**至少有一个成员**的组（仅管理端；不受可见性限制，MemberCount 为全量
+	// 成员数）。空组（memberCount=0）不出现：拆分把成员全部移走后原组会成为空壳，
+	// 管理端列表不该被它灌满；**行仍留在库里**（本版没有删除组的命令），Get 仍能按 id
+	// 取到它（memberCount=0）。
 	List(ctx context.Context) ([]domain.ModelGroup, error)
 	// Rename 改组标题并置 manual=1（人工命名后自动分组不再覆盖）；组不存在返回
 	// domain.ErrNotFound。

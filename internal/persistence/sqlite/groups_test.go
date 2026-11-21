@@ -1216,3 +1216,96 @@ func versionIDs(vs []domain.ModelVersion) []domain.ModelID {
 	}
 	return out
 }
+
+// TestGroupListHidesEmptyGroups 钉住 List 的"空组不可见"口径：
+//   - 0 成员的组不出现在 List 里（管理端列表不该被拆分后的空壳灌满）；
+//   - 行**仍在库里**：Get 仍能取到它（本版没有删除组的命令，"它还在"由 Get 证明）；
+//   - 有成员的组照常出现在列表里。
+//
+// 与 internal/persistence/mariadb/groups_test.go 的同名用例逐条等价：两侧口径必须一致，
+// 否则同一份数据在迁移前后管理端会看到不同的组数。
+func TestGroupListHidesEmptyGroups(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	var fullID, emptyID domain.ModelGroupID
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		full, err := tx.Groups().Ensure(ctx, f.groupKey, f.title, testNow)
+		if err != nil {
+			return err
+		}
+		fullID = full.ID
+		empty, err := tx.Groups().Ensure(ctx, "empty group", "Empty", testNow)
+		if err != nil {
+			return err
+		}
+		emptyID = empty.ID
+		return nil
+	}); err != nil {
+		t.Fatalf("ensure groups: %v", err)
+	}
+
+	listIDs := func() []domain.ModelGroupID {
+		t.Helper()
+		var out []domain.ModelGroupID
+		if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+			groups, err := tx.Groups().List(ctx)
+			if err != nil {
+				return err
+			}
+			for _, g := range groups {
+				out = append(out, g.ID)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		return out
+	}
+
+	// 1) 空组不在列表里；有 3 个成员的组在。
+	ids := listIDs()
+	if len(ids) != 1 || ids[0] != fullID {
+		t.Fatalf("List = %v, want 只有有成员的组 %q（空组 %q 不得出现）", ids, fullID, emptyID)
+	}
+
+	// 2) 行没被删：Get 仍可取到，且口径是全量成员数 0。
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		got, err := tx.Groups().Get(ctx, emptyID)
+		if err != nil {
+			return err
+		}
+		if got.MemberCount != 0 || got.Title != "Empty" {
+			t.Fatalf("Get(空组) = %+v, want 标题 Empty / MemberCount 0", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Get(empty group): %v", err)
+	}
+
+	// 3) 把满组的成员全部解除归属（= 全部拆走）：它也随之从列表消失，但 Get 仍可取到。
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		for _, id := range []domain.ModelID{f.v10, f.v19, f.v110} {
+			if err := tx.Models().AssignGroup(ctx, id, "", "", "", 0, testNow.Add(time.Hour)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("detach all members: %v", err)
+	}
+	if ids := listIDs(); len(ids) != 0 {
+		t.Fatalf("List = %v, want 空（两个组都没有成员了）", ids)
+	}
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		got, err := tx.Groups().Get(ctx, fullID)
+		if err != nil {
+			return err
+		}
+		if got.MemberCount != 0 {
+			t.Fatalf("Get(拆空的组).MemberCount = %d, want 0（行仍在库里）", got.MemberCount)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Get(drained group): %v", err)
+	}
+}
