@@ -59,11 +59,12 @@ const (
 	// 百万条目的病态目录在"条目数上限"生效之前就已经把堆打满。
 	packageDirBatch = 256
 
-	// packageSizeCheckEvery 是写入期复查已交付字节的间隔（条）。
+	// packageSizeCheckEvery 是写入期复查已落盘字节的间隔（条）。
 	//
-	// 估算只能给出上界（名字长短、deflate 边界都会让实际值偏离），所以边写边量：
-	// 每 64 条 fstat 一次临时文件，超过上限立即中止并删文件。最后一个条目也会复查
-	// （见 writePackageZip），因此不会"最后一条正好越界"却漏判。
+	// 职责是**资源保护**，不是契约真值：边写边量，发现已经写超了就立刻中止，
+	// 免得把一个注定 413 的包继续写到磁盘上（默认上限 512 MiB 时尤其重要）。
+	// 契约真值是 zw.Close() 之后的那次复查——原因见 writePackageZip 的注释
+	// （deflate 的输出尾部与中央目录都在 Close 时才落盘，写入期 fstat 只能给下界）。
 	packageSizeCheckEvery = 64
 )
 
@@ -342,11 +343,17 @@ func (a *App) packPackageDir(ctx context.Context, root *os.Root, rel string) (*d
 
 // writePackageZip 写入 zip 并返回实际字节数（落盘后的真实大小）。
 //
-// 两道检查缺一不可（fix round 2 / I1）：
-//   - 单个文件超过上限时立刻中止：否则会先把几百 MB 白写进临时文件再判超限；
-//   - 每 packageSizeCheckEvery 条（以及最后一条）fstat 临时文件复查真实大小：
-//     估算只能给上界（名字长短、deflate 边界都会让实际值偏离），"写入中复查"
-//     才是"绝不交付超限包"的最后一道真值。
+// 三处大小判定，职责不同：
+//   - 条目自身上限（st.Size()/n）：单个文件就超过上限时立刻中止，
+//     不把几百 MB 白写进临时文件；
+//   - 写入期每 packageSizeCheckEvery 条 fstat：**资源保护**，发现已超就停，
+//     让"注定失败"的包不要继续占磁盘；
+//   - zw.Close() 之后的收尾复查：**契约真值**，"绝不交付超限包"由它保证。
+//
+// 为什么收尾复查不能省（实测，fix round 2）：archive/zip 在 Close 之前只落了
+// 条目数据的一部分——单个 1 MiB 条目 fstat 得 999,776 B，Close 之后是 1,049,037 B
+// （差 49,261 B：compress/flate 的输出尾部与中央目录/数据描述符都在 Close 时才写盘）。
+// 所以写入期的 fstat 只能给交付字节的**下界**，用它当唯一判据会漏放最后那一段。
 //
 // ctx 在每个条目开头检查：大目录打包可能持续数十秒，客户端关掉标签页后
 // 必须尽快停下并让调用方清理临时文件（设计稿 §6「流式返回后删除」）。
@@ -401,9 +408,9 @@ func writePackageZip(ctx context.Context, dst *os.File, root *os.Root, entries [
 	if err := zw.Close(); err != nil {
 		return 0, err
 	}
-	// 收尾复查：zw.Close() 会写中央目录（每条目 ~46 B + 名字），这部分不在
-	// 写入期的逐条 fstat 里，必须在交付前再量一次——否则"最后若干条正好卡在
-	// 上限边缘"的包会被判成放行（fix round 2 的 1 MiB 随机载荷用例就靠这条兜住）。
+	// 收尾复查是**契约真值**：zw.Close() 才把 flate 的输出尾部、每个条目的数据
+	// 描述符与中央目录写盘（实测单个 1 MiB 条目差 49,261 B），因此只有这里量到的
+	// 才是真正要交付的字节数。fix round 2 的 1 MiB 随机载荷用例钉的就是这一条。
 	st, err := dst.Stat()
 	if err != nil {
 		return 0, fmt.Errorf("app: stat package temp file: %w", err)

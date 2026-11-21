@@ -504,10 +504,11 @@ func zipSizeOf(t *testing.T, entries map[string][]byte) int64 {
 	return int64(buf.Len())
 }
 
-// TestOpenPackageOverLimitDuringWrite 证明"写入期复查"不是死守卫：
-// 用一个不可压缩的 1 MiB 文件，使**估算**恰好放行而**实际落盘**超过上限
-// （deflate 对随机数据的轻微膨胀会吃掉每条目 200 B 的估算余量）。
-// 删掉写入期的 fstat 复查，这个用例会变成 200 + 超限交付，从而变红。
+// TestOpenPackageOverLimitDuringWrite 钉住"交付前的大小真值"：
+// 用一个 1 MiB 文件，使**估算**恰好放行而**实际交付**超过上限（deflate 的输出尾部、
+// 数据描述符与中央目录都在 zw.Close() 时才落盘，写入期 fstat 只能给下界）。
+// 删掉 zw.Close() 之后那次收尾复查，这个用例会变成 200 + 超限交付，从而变红；
+// 写入期每 64 条的 fstat 是资源保护（防写满磁盘），不是这条契约的判据。
 func TestOpenPackageOverLimitDuringWrite(t *testing.T) {
 	f := newDownloadFixture(t)
 	payload := make([]byte, 1<<20)
