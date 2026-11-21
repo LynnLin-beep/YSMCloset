@@ -586,12 +586,12 @@ Expected: `TestBackendsBehaveIdentically` PASS，且快照里出现 `groupKey/ve
 **Interfaces:**
 - Produces 路由：
   - `GET /api/v1/models/{id}/versions`
-  - `GET /api/v1/admin/groups`、`PATCH /api/v1/admin/groups/{id}`
-  - `POST /api/v1/admin/groups/{id}/members`、`POST /api/v1/admin/groups/{id}/split`
+  - `GET /api/v1/admin/model-groups`、`PATCH /api/v1/admin/model-groups/{id}`
+  - `POST /api/v1/admin/model-groups/{id}/members`、`POST /api/v1/admin/model-groups/{id}/split`
   - `GET /api/v1/models?grouped=false`（透传到 `SearchSpec.Grouped`）
 - 错误码：`DUPLICATE_VERSION` → 409；组不存在 → 404
 
-- [ ] **Step 1–5:** TDD：先加路由测试（期望 44 个操作：现有 38 + 6）→ 实现 handler → 更新 OpenAPI → 跑 `go test ./internal/httpapi/` → 提交
+- [ ] **Step 1–5:** TDD：先加路由测试（期望 43 个操作：现有 38 + 6）→ 实现 handler → 更新 OpenAPI → 跑 `go test ./internal/httpapi/` → 提交
 
 ---
 
@@ -636,7 +636,7 @@ Expected: `TestBackendsBehaveIdentically` PASS，且快照里出现 `groupKey/ve
 2. `/models/{id}/versions` 返回 3 条，降序 `1.10,1.9,1.0`，`isCurrent` 命中请求的版本
 3. 给其中 1.0 挂受限标签（只允许另一组）→ 列表 `versionCount=2`，版本列表 2 条，1.0 不出现
 4. `PATCH /models/{id}` 写 `notes` → 详情与列表可见；超长 → 422
-5. 人工拆分：`POST /admin/groups/{id}/split` → 出现两个组，列表两条；再 `merge` 回来 → 一条
+5. 人工拆分：`POST /admin/model-groups/{id}/split` → 出现两个组，列表两条；再 `merge` 回来 → 一条
 6. 下载开关关闭 → 403；打开 → 200 且内容与源文件一致，审计有 `model.package_download`
 7. 重扫后 `group_locked=1` 的组不被自动分组改回
 
@@ -756,10 +756,10 @@ func (s *server) modelVersions(w http.ResponseWriter, r *http.Request) {
 
 ```go
 {method: http.MethodGet, path: "/models/{id}/versions", bind: func(s *server) http.HandlerFunc { return s.modelVersions }},
-{method: http.MethodGet, path: "/admin/groups", bind: func(s *server) http.HandlerFunc { return s.listGroups }},
-{method: http.MethodPatch, path: "/admin/groups/{id}", bind: func(s *server) http.HandlerFunc { return s.renameGroup }},
-{method: http.MethodPost, path: "/admin/groups/{id}/members", bind: func(s *server) http.HandlerFunc { return s.mergeGroup }},
-{method: http.MethodPost, path: "/admin/groups/{id}/split", bind: func(s *server) http.HandlerFunc { return s.splitGroup }},
+{method: http.MethodGet, path: "/admin/model-groups", bind: func(s *server) http.HandlerFunc { return s.listGroups }},
+{method: http.MethodPatch, path: "/admin/model-groups/{id}", bind: func(s *server) http.HandlerFunc { return s.renameGroup }},
+{method: http.MethodPost, path: "/admin/model-groups/{id}/members", bind: func(s *server) http.HandlerFunc { return s.mergeGroup }},
+{method: http.MethodPost, path: "/admin/model-groups/{id}/split", bind: func(s *server) http.HandlerFunc { return s.splitGroup }},
 ```
 
 `classify()` 增：`case errors.Is(err, domain.ErrConflict): return http.StatusConflict, "CONFLICT", "conflict"`。

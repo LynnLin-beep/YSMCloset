@@ -148,10 +148,10 @@ COUNT(*) OVER (
 | GET | `/models/{id}/versions` | 同组可见版本列表（按版本号降序，含 `isCurrent`） |
 | PATCH | `/models/{id}` | 新增可选字段 `notes`（≤1000，编辑者+，If-Match） |
 | GET | `/models/{id}/package` | 下载该版本源包（默认关闭，见 §6） |
-| POST | `/admin/groups/{id}/members` | 人工并入：`{modelIds: []}`，置 `group_locked` |
-| POST | `/admin/groups/{id}/split` | 人工拆出：`{modelIds: []}`，新组或独立 |
-| PATCH | `/admin/groups/{id}` | 改组标题（`manual = 1`） |
-| GET | `/admin/groups` | 管理端组列表（含成员数、标题） |
+| POST | `/admin/model-groups/{id}/members` | 人工并入：`{modelIds: []}`，置 `group_locked` |
+| POST | `/admin/model-groups/{id}/split` | 人工拆出：`{modelIds: []}`，新组或独立 |
+| PATCH | `/admin/model-groups/{id}` | 改组标题（`manual = 1`） |
+| GET | `/admin/model-groups` | 管理端组列表（含成员数、标题） |
 
 ### 5.2 Schema 变更
 
