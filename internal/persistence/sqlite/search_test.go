@@ -2,7 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -430,4 +432,123 @@ func TestSearchWithoutGroupsMatchesUngrouped(t *testing.T) {
 		!reflect.DeepEqual(a.Facets, b.Facets) || a.TotalEstimate != b.TotalEstimate {
 		t.Fatalf("keyword path differs:\n default   = %+v\n ungrouped = %+v", a, b)
 	}
+}
+
+// recordingQuerier 记录经过仓储的每条 SQL，供"探测只做一次""是否跳过收敛"这类
+// **行为**断言使用（等价性断言无法区分"收敛"与"恒等收敛"：两者结果一样）。
+//
+// 与 mariadb 包里的同名 helper 同形：包住真实 querier，只旁听不拦截。
+type recordingQuerier struct {
+	querier
+	queries []string
+}
+
+func (q *recordingQuerier) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	q.queries = append(q.queries, query)
+	return q.querier.ExecContext(ctx, query, args...)
+}
+
+func (q *recordingQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	q.queries = append(q.queries, query)
+	return q.querier.QueryContext(ctx, query, args...)
+}
+
+func (q *recordingQuerier) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	q.queries = append(q.queries, query)
+	return q.querier.QueryRowContext(ctx, query, args...)
+}
+
+// countMatching 返回包含给定片段的语句条数。
+func (q *recordingQuerier) countMatching(fragment string) int {
+	n := 0
+	for _, query := range q.queries {
+		if strings.Contains(query, fragment) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSearchProbesGroupsOncePerRequest 是**行为**断言（等价性断言不够：无组库上
+// "收敛"与"恒等收敛"结果一样，只有 SQL 形状能区分）：
+//
+//   - 无组库 + 默认模式 → 探测恰好 1 次，且三条（这里是 1+5+1=7 条）派生表都**不含**
+//     分组聚合（收敛被跳过）；已是逐版本形状；
+//   - 有组库 + 默认模式 → 探测仍恰好 1 次，且三条路径都含分组聚合（照旧收敛）；
+//   - `Ungrouped=true` → **不探测**（与 MariaDB 同形：这条旧快路径不需要知道库里有组）。
+//
+// 为什么条数与 MariaDB 不同：SQLite 的分面是"每个类型一条查询"（5 条，
+// 见 facetCounts 的注释），MariaDB 把未筛选的分面合并成一条，所以那边是 3 条。
+// 这里断言的是"同样的 SQL 形状出现了几次"，条数差异是已知且写明的。
+func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
+	const (
+		probeMarker    = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
+		groupMarker    = `GROUP BY v.gk`
+		ungroupedShape = `1 AS version_count`
+		// 默认模式的派生表条数：列表 1 + 分面 5 + 总数 1。
+		wantShapedQueries = 7
+	)
+
+	run := func(t *testing.T, db *DB, vis domain.VisibilityFilter, spec domain.SearchSpec) *recordingQuerier {
+		t.Helper()
+		rec := &recordingQuerier{}
+		if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
+			sqltx, ok := atx.(*tx)
+			if !ok {
+				t.Fatalf("unexpected Tx implementation %T", atx)
+			}
+			rec.querier = sqltx.q
+			repo := &modelRepo{q: rec}
+			_, err := repo.SearchVisible(ctx, vis, spec)
+			return err
+		}); err != nil {
+			t.Fatalf("SearchVisible: %v", err)
+		}
+		return rec
+	}
+
+	t.Run("无组库：探测一次且跳过收敛", func(t *testing.T) {
+		f := newSearchFixture(t) // 该 fixture 不写 group_id
+		rec := run(t, f.db, f.vis(), domain.SearchSpec{Limit: 10})
+
+		if got := rec.countMatching(probeMarker); got != 1 {
+			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
+		}
+		if got := rec.countMatching(groupMarker); got != 0 {
+			t.Fatalf("collapsed queries = %d, want 0 on an un-grouped db (收敛应当被跳过)", got)
+		}
+		if got := rec.countMatching(ungroupedShape); got != wantShapedQueries {
+			t.Fatalf("ungrouped-shaped queries = %d, want %d (items + facets(5) + count)",
+				got, wantShapedQueries)
+		}
+	})
+
+	t.Run("有组库：探测一次且照旧收敛", func(t *testing.T) {
+		f := newVersionGroupFixture(t)
+		rec := run(t, f.db, f.vis(), domain.SearchSpec{Limit: 10})
+
+		if got := rec.countMatching(probeMarker); got != 1 {
+			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
+		}
+		if got := rec.countMatching(groupMarker); got != wantShapedQueries {
+			t.Fatalf("collapsed queries = %d, want %d (items + facets(5) + count)",
+				got, wantShapedQueries)
+		}
+		if got := rec.countMatching(ungroupedShape); got != 0 {
+			t.Fatalf("ungrouped-shaped queries = %d, want 0 on a grouped db", got)
+		}
+	})
+
+	t.Run("逐版本模式：不探测", func(t *testing.T) {
+		f := newVersionGroupFixture(t) // 有组库也不该探：这条路本来就不收敛
+		rec := run(t, f.db, f.vis(), domain.SearchSpec{Limit: 10, Ungrouped: true})
+
+		if got := rec.countMatching(probeMarker); got != 0 {
+			t.Fatalf("group probe ran %d times on the Ungrouped path, want 0 "+
+				"(与 MariaDB 同形：已 Ungrouped 就不探)", got)
+		}
+		if got := rec.countMatching(ungroupedShape); got != wantShapedQueries {
+			t.Fatalf("ungrouped-shaped queries = %d, want %d", got, wantShapedQueries)
+		}
+	})
 }

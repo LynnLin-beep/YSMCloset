@@ -181,16 +181,24 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
-	// 一次探测，三处共用：下面的列表/计数/分面都会用这份 spec，所以探测只做一次。
-	// 无组时把 spec.Ungrouped 置真 = 走与 ?grouped=false 完全相同的快路径
-	// （每行自成一组、versionCount 恒 1、组键都是 model:<id>，逐字段等价）。
-	grouped, err := r.hasAnyGroup(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !grouped {
-		// spec 是值类型，这里改的是本地副本：不改调用方的 SearchSpec，也不改契约。
-		spec.Ungrouped = true
+	// 探测只在"本来要收敛"时才做：spec.Ungrouped 已经为真（?grouped=false）时不需要
+	// 知道库里有没有组——那本来就是逐版本路径。与 MariaDB 版同形：两个原因，一是省掉
+	// 这条快路径上一次多余的往返，二是不让一次**与本次请求无关**的探测失败把旧快路径
+	// 拖下水（探测出错只应影响依赖它的那条路径）。
+	//
+	// 探测结果落在局部副本上（值类型），三处派生表（列表/计数/分面）共用同一份 spec，
+	// 因此每个请求只探一次。
+	if !spec.Ungrouped {
+		grouped, err := r.hasAnyGroup(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !grouped {
+			// 恒等收敛 ⇒ 直接走逐版本路径：结果逐字段相同（含 versionCount=1）。
+			ungrouped := spec
+			ungrouped.Ungrouped = true
+			spec = ungrouped
+		}
 	}
 
 	limit := normalizeLimit(spec.Limit)
