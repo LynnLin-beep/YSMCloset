@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
 
 // facetLimit 是单个分面返回的计数条目上限（防止自定义标签过多时无界返回）。
@@ -341,21 +342,59 @@ func (r *modelRepo) facetCounts(ctx context.Context, vis domain.VisibilityFilter
 }
 
 // SuggestVisible 返回可见集合内的标签联想。
+//
+// 计数口径与检索同源：库里有组（也就是默认检索会收敛）时按**组**计数，否则按版本。
+// 模式由适配器自己探测（与 SearchVisible 完全同一个探测、同一份可见集），原因见
+// suggestVisible；端口签名里没有 SearchSpec，因此联想没有独立的 grouped 开关——
+// 它跟随"默认检索"的口径，这正是"联想数字与分面徽标必须相等"所要求的。
 func (r *modelRepo) SuggestVisible(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int) ([]domain.TagSuggestion, error) {
-	visClause, visArgs := visibleClause(vis)
+	grouped, err := r.hasAnyGroup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.suggestVisible(ctx, vis, prefix, types, limit, grouped)
+}
 
-	query := `SELECT t.id, t.type, t.name, COUNT(DISTINCT mt.model_id) AS c
+// suggestVisible 是 SuggestVisible 的实现，grouped 决定**计数口径**（候选集不跟着变）。
+//
+// 口径（round 12 的裁决，取代 T3 的"保留现状并写进文档"）：
+//   - grouped：可见集 = visibleSetSQL 的 id-only 形态，即"每组一行（rep_id）"，
+//     与 facets / countVisible 是同一份派生表 ⇒ 同一个标签在联想里的数字与分面
+//     徽标必然相等（按组计数）；
+//   - !grouped（?grouped=false 或库里还没有任何组）：同一份 visibleSetSQL 的逐版本
+//     形态，一行一个版本 ⇒ 计数回到按版本。
+//
+// 候选集语义不变：仍然是"canonical 前缀命中 + 至少一个可见命中 + 类型过滤"，排序
+// 与截断也不变（计数降序、name 升序、LIMIT）。随口径变化的只有"可见命中"指哪批行：
+// 收敛模式下是代表版本，于是**只挂在非代表版本上的标签不再出现**——这与分面一致
+// （分面本来就不列它：分面只数代表版本）。这正是"同口径"的必然结果，而不是副作用；
+// 反过来若为了保住这类标签而保留它们，数字又会变回按版本（1 vs 0），病灶原样留下。
+//
+// 参数顺序必须与 SQL 文本里的占位符顺序一致：前缀 → 类型 → 可见集。
+func (r *modelRepo) suggestVisible(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int, grouped bool) ([]domain.TagSuggestion, error) {
+	// 复用 visibleSetSQL 而不是自己拼可见性条件：联想与分面/总数必须是同一份派生表，
+	// 否则"同一个标签两个数字"的病根会重新长回来。
+	// spec 只带 Ungrouped：联想没有关键词/分面筛选，前缀是 tags.canonical 上的条件。
+	set, setArgs := visibleSetSQL(vis, domain.SearchSpec{Ungrouped: !grouped}, nil, visibleSetOpts{})
+
+	query := `SELECT t.id, t.type, t.name, COUNT(*) AS c
 	          FROM tags t JOIN model_tags mt ON mt.tag_id = t.id
 	          WHERE t.canonical LIKE ? ESCAPE '\'`
-	args := []any{escapeLike(strings.ToLower(prefix)) + "%"}
+	// 前缀归一必须与 canonical 同源：canonical 就是 textnorm.Normalize 的产物
+	// （NFKC + casefold + 空白折叠）。用 strings.ToLower 只能折叠 ASCII，"ＭＩＫＵ"
+	// 会变成 "ｍｉｋｕ" 而永远命中不了 canonical "miku" —— 同一份前缀在 SQLite 与
+	// MariaDB 上会给出不同联想（parity 用例钉住这一点）。
+	args := []any{escapeLike(textnorm.Normalize(prefix)) + "%"}
 	if len(types) > 0 {
 		query += ` AND t.type IN (` + placeholders(len(types)) + `)`
 		for _, t := range types {
 			args = append(args, string(t))
 		}
 	}
-	query += ` AND mt.model_id IN (SELECT m.id` + visibleFrom + ` WHERE ` + visClause + `)`
-	args = append(args, visArgs...)
+	query += ` AND mt.model_id IN (SELECT v.id FROM ` + set + ` v)`
+	args = append(args, setArgs...)
+	// COUNT(*) 与原来的 COUNT(DISTINCT mt.model_id) 等价：结果按 t.id 分组，而
+	// (model_id, tag_id) 是 model_tags 的主键，同一标签下 model_id 不会重复。
 	query += ` GROUP BY t.id, t.type, t.name ORDER BY c DESC, t.name ASC LIMIT ?`
 	args = append(args, normalizeLimit(limit))
 

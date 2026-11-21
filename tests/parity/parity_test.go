@@ -1311,6 +1311,165 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	}
 }
 
+// suggestCaliber 是一次「联想 vs 分面」对账的全部原料。
+type suggestCaliber struct {
+	// Names 按「可见性/前缀 -> 返回顺序的 name#count」：顺序本身是语义（计数降序、name 升序）。
+	Names map[string][]string
+	// Counts 按「可见性/前缀 -> tagID -> 计数」。
+	Counts map[string]map[string]int
+	// Types 按「可见性/前缀 -> tagID -> 标签类型」，用于把联想的结果对到对应分面。
+	Types map[string]map[string]domain.TagType
+	// Facets 按「可见性 -> 分面类型 -> tagID -> 计数」（默认收敛模式，同一次检索）。
+	Facets map[string]map[string]map[string]int
+}
+
+// TestSuggestSharesFacetCaliber 钉住「联想与分面同口径」（round 12 的裁决）在两个后端上的表现：
+//
+//   - 默认（收敛）模式：同一个标签，联想的计数与分面的计数**必须相等**；
+//   - 只挂在非代表版本上的标签（种子里 tag_author_luka 挂在 restrict_v20，而组 a+b 的
+//     主体看到的代表版本是 restrict_v30）按"组"计 1，而不是按版本计 2；
+//   - 前缀归一（半角大写 / 全角 / 中文）在两个后端给出完全相同的联想。
+//
+// 为什么单列一个用例：equalSnapshots 只能证明"两边一样"，证明不了"两边都对"——这条
+// 口径的病灶恰好是"两边一样、但都与分面不同"（复审 M3：联想按版本数、分面按组数）。
+func TestSuggestSharesFacetCaliber(t *testing.T) {
+	backends := openBackends(t)
+
+	// 前缀：ASCII / 归一后等价的半角大写与全角大写 / 中文。
+	// "MIKU" 与 "ＭＩＫＵ" 经 textnorm.Normalize 都是 "miku"，必须与 "mik" 同结果。
+	prefixes := []string{"mik", "MIKU", "ＭＩＫＵ", "lu", "luka", "初"}
+
+	run := func(t *testing.T, store app.Store) suggestCaliber {
+		t.Helper()
+		ctx := context.Background()
+		s := seedAll(t, store)
+		out := suggestCaliber{
+			Names:  map[string][]string{},
+			Counts: map[string]map[string]int{},
+			Types:  map[string]map[string]domain.TagType{},
+			Facets: map[string]map[string]map[string]int{},
+		}
+		views := map[string]domain.VisibilityFilter{
+			"a+b": visFor(s, "a", "b"),
+			"b":   visFor(s, "b"),
+		}
+		for view, vis := range views {
+			// 分面：一次默认检索的五个分面（与联想同一份收敛可见集）。
+			if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				res, err := tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+				if err != nil {
+					return err
+				}
+				facets := map[string]map[string]int{}
+				for _, ft := range domain.FacetTypes {
+					m := map[string]int{}
+					for _, fc := range res.Facets.ForType(ft) {
+						m[string(fc.TagID)] = fc.Count
+					}
+					facets[string(ft)] = m
+				}
+				out.Facets[view] = facets
+				return nil
+			}); err != nil {
+				t.Fatalf("%s facets: %v", view, err)
+			}
+			for _, prefix := range prefixes {
+				key := view + "/" + prefix
+				counts := map[string]int{}
+				types := map[string]domain.TagType{}
+				if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+					sugs, err := tx.Models().SuggestVisible(ctx, vis, prefix, nil, 50)
+					if err != nil {
+						return err
+					}
+					for _, sg := range sugs {
+						out.Names[key] = append(out.Names[key],
+							fmt.Sprintf("%s#%d", sg.Name, sg.Count))
+						counts[string(sg.TagID)] = sg.Count
+						types[string(sg.TagID)] = sg.Type
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("%s suggest %q: %v", view, prefix, err)
+				}
+				out.Counts[key] = counts
+				out.Types[key] = types
+			}
+		}
+		return out
+	}
+
+	calibers := map[string]suggestCaliber{}
+	for _, b := range backends {
+		calibers[b.name] = run(t, b.store)
+	}
+
+	for _, name := range []string{"sqlite", "mariadb"} {
+		c, ok := calibers[name]
+		if !ok {
+			t.Fatalf("缺少后端 %s 的结果", name)
+		}
+
+		// 1) 同口径：联想里出现的每个标签，计数必须与该次检索的分面计数相等
+		//    （分面里没有它 ⇒ 0，收窄的正是"只挂在非代表版本上"的标签）。
+		for key, counts := range c.Counts {
+			view, prefix, ok := strings.Cut(key, "/")
+			if !ok {
+				t.Fatalf("bad key %q", key)
+			}
+			facets := c.Facets[view]
+			for tagID, n := range counts {
+				typ := string(c.Types[key][tagID])
+				want := facets[typ][tagID]
+				if n != want {
+					t.Fatalf("%s: %s 前缀 %q 的标签 %s 联想计数 %d != 分面计数 %d（必须同口径）",
+						name, view, prefix, tagID, n, want)
+				}
+			}
+		}
+
+		// 2) 非代表版本上的标签：默认模式下按组计 1（分面也是 1）；
+		//    只有组 b 的主体看到 restrict_v20 当代表版本，那里才是 2。
+		//    按版本计数会得到 2 —— 那正是 round 12 之前的错值。
+		if got := c.Counts["a+b/luka"]["tag_author_luka"]; got != 1 {
+			t.Fatalf("%s: 组 a+b 的 luka 联想计数 = %d, want 1（按组计，不是按版本计 2）", name, got)
+		}
+		if got := c.Facets["a+b"]["author"]["tag_author_luka"]; got != 1 {
+			t.Fatalf("%s: 组 a+b 的 luka 分面计数 = %d, want 1", name, got)
+		}
+		if got := c.Counts["b/luka"]["tag_author_luka"]; got != 2 {
+			t.Fatalf("%s: 组 b 的 luka 联想计数 = %d, want 2（代表版本 2.0 上就有它）", name, got)
+		}
+
+		// 3) 前缀归一：mik / MIKU / ＭＩＫＵ 三个写法必须给出同一份联想。
+		for _, view := range []string{"a+b", "b"} {
+			base := c.Counts[view+"/mik"]
+			if len(base) == 0 {
+				t.Fatalf("%s: %s 的 mik 联想为空", name, view)
+			}
+			if got := c.Counts[view+"/MIKU"]; !reflect.DeepEqual(got, base) {
+				t.Fatalf("%s: %s 的 MIKU 联想 %v != mik 联想 %v", name, view, got, base)
+			}
+			if got := c.Counts[view+"/ＭＩＫＵ"]; !reflect.DeepEqual(got, base) {
+				t.Fatalf("%s: %s 的全角 ＭＩＫＵ 联想 %v != mik 联想 %v（前缀必须走 textnorm.Normalize）",
+					name, view, got, base)
+			}
+			// 中文前缀：canonical「初音未来」必须被「初」命中。
+			if _, ok := c.Counts[view+"/初"]["tag_char_miku"]; !ok {
+				t.Fatalf("%s: %s 的中文前缀「初」没有命中 tag_char_miku（%v）",
+					name, view, c.Counts[view+"/初"])
+			}
+		}
+	}
+
+	// 4) 两个后端逐字段一致（名字、计数、顺序、分面）。
+	if !reflect.DeepEqual(calibers["sqlite"], calibers["mariadb"]) {
+		aj, _ := json.Marshal(calibers["sqlite"])
+		bj, _ := json.Marshal(calibers["mariadb"])
+		t.Fatalf("联想/分面口径不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
+	}
+}
+
 // noGroupSnap 是「库里没有任何组」这一场景的行为快照。
 type noGroupSnap struct {
 	// Default / Ungrouped 是按返回顺序串接的 modelRowString（见 modelRowString）。

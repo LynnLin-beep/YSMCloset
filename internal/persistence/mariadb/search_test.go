@@ -365,9 +365,236 @@ func TestSuggestVisible(t *testing.T) {
 	if got := suggest(f.vis(), "w", []domain.TagType{domain.TagAuthor}); len(got) != 0 {
 		t.Fatalf("type filter ignored: %+v", got)
 	}
-	// 大小写不同但归一等价的前缀仍然命中（sqlite 版用 strings.ToLower，ASCII 结果相同）。
+	// 大小写不同但归一等价的前缀仍然命中（前缀归一 = textnorm.Normalize，两后端同一实现）。
 	if got := suggest(f.vis(), "X", []domain.TagType{domain.TagAuthor}); len(got) != 1 {
 		t.Fatalf("uppercase prefix did not match: %+v", got)
+	}
+}
+
+// suggestGroupFixture 是「联想与分面同口径」（round 12）的专用数据集：
+//
+//	组 A：A_1.0 / A_1.9 / A_1.10（代表版本 = 版本号最大的 A_1.10）
+//	组 B：B_1.0 / B_2.0（代表版本 = B_2.0）
+//	未分组：solo（group_id 保持 NULL，读路径按 model:<id> 自成一组）
+//
+// 标签与它挂在哪：
+//
+//	multi    A 三版本 + B 两版本 + solo ⇒ 版本数 6、组数 3（分面也数 3）
+//	oldonly  只挂 A_1.0 与 A_1.9（都不是代表版本）⇒ 版本数 2、组数 0（分面里没有它）
+//	miku     只挂 solo（canonical = "miku"，全半角/大小写前缀归一用例）
+//	初音未来  只挂 solo（CJK 前缀用例）
+//
+// oldonly 是这一组断言的关键：只有"按组计数"才能与分面一致，按版本计数会得到 2，
+// 而分面里那个标签根本不存在（0）。
+type suggestGroupFixture struct {
+	db *DB
+
+	multi, oldOnly, miku, cjk domain.TagID
+}
+
+func newSuggestGroupFixture(t *testing.T) *suggestGroupFixture {
+	t.Helper()
+	f := &suggestGroupFixture{
+		db:      openTestDB(t),
+		multi:   "tag-multi",
+		oldOnly: "tag-oldonly",
+		miku:    "tag-miku",
+		cjk:     "tag-cjk",
+	}
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		for _, tg := range []domain.Tag{
+			{ID: f.multi, Type: domain.TagCustom, Name: "Multi", Canonical: "multi"},
+			{ID: f.oldOnly, Type: domain.TagCustom, Name: "Old Only", Canonical: "oldonly"},
+			{ID: f.miku, Type: domain.TagCustom, Name: "Miku", Canonical: "miku"},
+			{ID: f.cjk, Type: domain.TagCustom, Name: "初音未来", Canonical: "初音未来"},
+		} {
+			if err := tx.Tags().Create(ctx, tg); err != nil {
+				return err
+			}
+		}
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		type seed struct {
+			id    domain.ModelID
+			name  string
+			group string
+			label string
+			sort  int64
+			tags  []domain.TagID
+			stamp int
+		}
+		seeds := []seed{
+			{"a-1.0", "Group A_1.0", "suggest-a", "1.0", 1_000_000, []domain.TagID{f.multi, f.oldOnly}, 0},
+			{"a-1.9", "Group A_1.9", "suggest-a", "1.9", 1_900_000, []domain.TagID{f.multi, f.oldOnly}, 1},
+			{"a-1.10", "Group A_1.10", "suggest-a", "1.10", 10_100_000, []domain.TagID{f.multi}, 2},
+			{"b-1.0", "Group B_1.0", "suggest-b", "1.0", 1_000_000, []domain.TagID{f.multi}, 3},
+			{"b-2.0", "Group B_2.0", "suggest-b", "2.0", 2_000_000, []domain.TagID{f.multi}, 4},
+			// 未分组：不调 AssignGroup，行保持 group_id NULL。
+			{"solo", "Solo Model", "", "", 0, []domain.TagID{f.multi, f.miku, f.cjk}, 5},
+		}
+		for _, s := range seeds {
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(s.id)), RootID: "root", RelPath: string(s.id),
+				FileKind: domain.FileDir, Status: domain.SourceActive,
+				CreatedAt: testNow, UpdatedAt: testNow,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: s.id, SourceID: src.ID, DisplayName: s.name, SearchKey: normalizeKey(s.name),
+				State:     domain.ModelPublished,
+				CreatedAt: testNow.Add(minutes(s.stamp)), UpdatedAt: testNow.Add(minutes(s.stamp)),
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", s.id)
+			}
+			if s.group != "" {
+				if err := tx.Models().AssignGroup(ctx, s.id, s.group, "Group "+s.group, s.label, s.sort,
+					testNow.Add(minutes(s.stamp))); err != nil {
+					return err
+				}
+			}
+			if len(s.tags) > 0 {
+				if _, err := tx.Models().PatchMetadata(ctx, s.id, 1,
+					domain.MetadataPatch{AddTags: s.tags}, testNow.Add(minutes(s.stamp))); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("suggest group fixture: %v", err)
+	}
+	return f
+}
+
+func (f *suggestGroupFixture) vis() domain.VisibilityFilter {
+	return domain.VisibilityFilter{
+		UserID:       "user-1",
+		Role:         domain.RoleViewer,
+		PolicyEpoch:  3,
+		CatalogEpoch: 5,
+	}
+}
+
+// suggest 走端口上的 SuggestVisible（生产路径：模式由适配器自己探测）。
+func (f *suggestGroupFixture) suggest(t *testing.T, prefix string) []domain.TagSuggestion {
+	t.Helper()
+	var out []domain.TagSuggestion
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		out, err = tx.Models().SuggestVisible(ctx, f.vis(), prefix, nil, 10)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("SuggestVisible(%q): %v", prefix, err)
+	}
+	return out
+}
+
+// suggestMode 直接打内部实现，用来钉住"逐版本模式"那条分支（端口签名里没有
+// spec.Ungrouped，见 search.go 里 SuggestVisible 的说明）。
+func (f *suggestGroupFixture) suggestMode(t *testing.T, prefix string, grouped bool) []domain.TagSuggestion {
+	t.Helper()
+	var out []domain.TagSuggestion
+	err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
+		mtx, ok := atx.(*tx)
+		if !ok {
+			t.Fatalf("unexpected Tx implementation %T", atx)
+		}
+		var err error
+		out, err = (&modelRepo{q: mtx.q}).suggestVisible(ctx, f.vis(), prefix, nil, 10, grouped)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("suggestVisible(%q, grouped=%t): %v", prefix, grouped, err)
+	}
+	return out
+}
+
+// facet 返回默认检索下某个自定义分面的计数（分面里没有这个标签时返回 0）。
+func (f *suggestGroupFixture) facet(t *testing.T, tagID domain.TagID) int {
+	t.Helper()
+	var res *domain.SearchResult
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		res, err = tx.Models().SearchVisible(ctx, f.vis(), domain.SearchSpec{Limit: 10})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	return facetCount(res.Facets.Custom, tagID)
+}
+
+// TestSuggestVisibleCountsGroupsLikeFacets 钉住「联想与分面同口径」（round 12 的裁决）：
+//
+// 收敛模式（库里有组、spec.Ungrouped=false）下，联想按**组**计数，与分面用同一份
+// visibleSetSQL（rep_id 集合）。所以：
+//   - multi（挂 6 个版本、3 个组）在联想里是 3，不是 6，且等于分面的 3；
+//   - oldonly（只挂非代表版本）在联想里与分面一致地"不存在"（0），而不是版本的 2；
+//   - 逐版本模式（Ungrouped=true 会走的那条分支）恢复按版本计数：multi = 6。
+//
+// 变异自检：把按组计数改回按版本计数，第一条断言立刻红（3 → 6）。
+func TestSuggestVisibleCountsGroupsLikeFacets(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+
+	got := f.suggest(t, "mul")
+	if len(got) != 1 || got[0].TagID != f.multi {
+		t.Fatalf("suggestions = %+v, want exactly the multi tag", got)
+	}
+	if got[0].Count != 3 {
+		t.Fatalf("multi count = %d, want 3 groups (库里有组 ⇒ 收敛口径)", got[0].Count)
+	}
+	if want := f.facet(t, f.multi); got[0].Count != want {
+		t.Fatalf("multi: suggest count %d != facet count %d (必须同口径)", got[0].Count, want)
+	}
+
+	// 只挂在非代表版本上的标签：分面里没有它，联想里也不该有（口径一致）。
+	if old := f.suggest(t, "old"); len(old) != 0 {
+		t.Fatalf("oldonly suggestions = %+v, want none (非代表版本的标签与分面同口径地不出现)", old)
+	}
+	if want := f.facet(t, f.oldOnly); want != 0 {
+		t.Fatalf("oldonly facet = %d, want 0 (分面只数代表版本)", want)
+	}
+
+	// 逐版本模式（Ungrouped=true 走的同一条分支）：恢复按版本计数。
+	if ug := f.suggestMode(t, "mul", false); len(ug) != 1 || ug[0].Count != 6 {
+		t.Fatalf("ungrouped suggestions = %+v, want multi with count 6 versions", ug)
+	}
+}
+
+// TestSuggestVisiblePrefixNormalized 钉住前缀归一与 SQLite 一致（都走 textnorm.Normalize）。
+//
+// canonical 本身就是 textnorm.Normalize 的产物（NFKC + casefold + 空白折叠），
+// 所以前缀也必须用同一实现：strings.ToLower 只能折叠 ASCII，"ＭＩＫＵ"（全角）
+// 会变成 "ｍｉｋｕ" 而永远命中不了 canonical "miku"。
+func TestSuggestVisiblePrefixNormalized(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+
+	cases := []struct {
+		name   string
+		prefix string
+		tag    domain.TagID
+	}{
+		{"全角大写", "ＭＩＫＵ", f.miku},
+		{"半角大写", "MIKU", f.miku},
+		{"半角小写", "mik", f.miku},
+		{"中文前缀", "初", f.cjk},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := f.suggest(t, c.prefix)
+			if len(got) != 1 || got[0].TagID != c.tag {
+				t.Fatalf("suggest(%q) = %+v, want exactly tag %s", c.prefix, got, c.tag)
+			}
+		})
 	}
 }
 
@@ -574,6 +801,64 @@ func (q *recordingQuerier) countMatching(fragment string) int {
 		}
 	}
 	return n
+}
+
+// TestSuggestSkipsCollapseWithoutGroups 是**行为**断言（结果断言不够：无组库上
+// "按组计数"与"按版本计数"逐字节相同，只有 SQL 形状能区分）：
+//
+//   - 无组库：联想不收敛（探测 1 次 → 直接走逐版本可见集），不白付一次全量聚合；
+//   - 有组库：联想收敛（一次分组聚合），与分面同一份派生表。
+//
+// 与 SQLite 侧同名用例同形：两个后端的联想必须用同一口径、同一份探测结论。
+func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
+	const (
+		probeMarker  = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
+		groupMarker  = `GROUP BY v.gk`
+		suggestShape = `tags t`
+	)
+
+	run := func(t *testing.T, db *DB, prefix string) *recordingQuerier {
+		t.Helper()
+		rec := &recordingQuerier{}
+		if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			q, err := querierOf(tx)
+			if err != nil {
+				return err
+			}
+			rec.querier = q
+			vis := domain.VisibilityFilter{UserID: "user-1", Role: domain.RoleViewer, PolicyEpoch: 3, CatalogEpoch: 5}
+			_, err = (&modelRepo{q: rec}).SuggestVisible(ctx, vis, prefix, nil, 10)
+			return err
+		}); err != nil {
+			t.Fatalf("SuggestVisible: %v", err)
+		}
+		return rec
+	}
+
+	t.Run("无组库：不收敛", func(t *testing.T) {
+		f := newSearchFixture(t) // 该 fixture 不写 group_id
+		rec := run(t, f.db, "x")
+		if got := rec.countMatching(probeMarker); got != 1 {
+			t.Fatalf("group probe ran %d times, want exactly 1", got)
+		}
+		if got := rec.countMatching(suggestShape); got != 1 {
+			t.Fatalf("suggest queries = %d, want 1", got)
+		}
+		if got := rec.countMatching(groupMarker); got != 0 {
+			t.Fatalf("collapsed suggest queries = %d, want 0 on an un-grouped db", got)
+		}
+	})
+
+	t.Run("有组库：收敛", func(t *testing.T) {
+		f := newSuggestGroupFixture(t)
+		rec := run(t, f.db, "mul")
+		if got := rec.countMatching(probeMarker); got != 1 {
+			t.Fatalf("group probe ran %d times, want exactly 1", got)
+		}
+		if got := rec.countMatching(groupMarker); got != 1 {
+			t.Fatalf("collapsed suggest queries = %d, want 1 (按组计数)", got)
+		}
+	})
 }
 
 // TestSearchProbesGroupsOncePerRequest 是 fix round 6 的**行为**断言（等价性断言不够：
