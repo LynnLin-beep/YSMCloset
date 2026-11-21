@@ -1,0 +1,253 @@
+# 模型版本管理设计（媒体库式）
+
+- 日期：2026-11-21
+- 状态：已批准（用户确认）
+- 决策记录：[ADR 0003](../../adr/0003-model-versioning.md)
+- 关联：ADR 0002（文件名 ↔ 标签，版本词元与文件名体系共存）
+
+## 1. 问题与目标
+
+作者发布同一模型的多个版本（`1.0`、`1.1`、`2.0`），在源目录里是多个文件/目录。
+现状是"一个来源一条记录"，导致同一模型刷屏、版本关系丢失、无法按版本选择使用。
+
+目标：
+
+1. 同一模型的多个版本**归为一组**，列表里只出现一次；
+2. 能看到该模型**有哪些版本**，并**选择版本**预览与下载；
+3. 每个版本可以记录**备注**（典型：所需 YSM mod 版本）。
+
+非目标（本轮不做）：
+
+- 不做自动更新/订阅（发现新版自动拉取）；
+- 不做版本删除/回滚语义（删除仍走来源对账）；
+- 不做按版本差异对比（diff）;
+- 不做 Range 断点续传下载。
+
+## 2. 语义定义
+
+### 2.1 组与版本
+
+| 概念 | 定义 | 载体 |
+|---|---|---|
+| 组（group） | 一个"模型条目"，媒体库里的剧集/电影 | `model_groups` |
+| 版本（version） | 组内的一个可独立预览/下载的来源 | `models` 行（现状不变） |
+| 版本号（label） | `1.0`、`v2`、`1.2.3` 的原文 | `models.version_label` |
+| 版本排序键 | 数值键 `major*1e6+minor*1e3+patch` | `models.version_sort` |
+
+**权限不上升到组**：标签、可见性、审核、发布状态仍按 `models` 判定。
+组只做展示收敛与选择入口，永不扩大可见范围。
+
+### 2.2 版本词元识别
+
+输入：来源相对路径的最后一段，去掉扩展名后的名称。
+
+| 形式 | 识别 | 备注 |
+|---|---|---|
+| `v`/`ver`/`version` + 数字（1–3 段，可带点） | 是 | 不区分大小写 |
+| 带点数字 `1.0`、`1.2.3`、`2.10` | 是 | 至少两段 |
+| 纯整数 `002`、`3` | 否 | 真实素材里大量是编号，识别会误并 |
+| 数字后还有其它词元（`1.0_beta`） | 否（视为名称） | 有意的保守规则 |
+
+- 分隔符：`_`、`-`、空格；连续分隔符与首尾空白先规范化。
+- 组键 = 去掉版本词元后的名称，经 `textnorm.Normalize` 归一（大小写/全半角/空白）。
+- 无版本词元 → 组键 = 全名，版本号为空，排序键 0（即"未标版本"）。
+
+### 2.3 排序
+
+- 版本号降序 = 从新到旧；同版本号按 `updated_at DESC, id ASC`。
+- 无版本号的版本排在所有有版本号之后（`version_sort = 0`）。
+- `1.10` 必须大于 `1.9`（因此必须数值键，不能用字符串比较）。
+
+## 3. 数据模型
+
+### 3.1 新表
+
+```sql
+CREATE TABLE model_groups (
+  id          VARCHAR(40)  NOT NULL PRIMARY KEY,
+  group_key   VARCHAR(255) NOT NULL,
+  group_key_hash CHAR(64)  AS (SHA2(group_key,256)) PERSISTENT NOT NULL,  -- MariaDB
+  title       VARCHAR(255) NOT NULL,
+  manual      TINYINT(1)   NOT NULL DEFAULT 0,   -- 人工创建/改名过
+  created_at  DATETIME(3)  NOT NULL,
+  UNIQUE KEY uk_model_groups_key (group_key_hash)
+);
+```
+
+SQLite 侧同列（`group_key` 直接 UNIQUE，无需哈希列）。
+
+### 3.2 `models` 增列
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| `group_id` | `VARCHAR(40) NULL` | FK → `model_groups(id)`，NULL = 未分组（历史数据回填前的暂态） |
+| `version_label` | `VARCHAR(32) NOT NULL DEFAULT ''` | 原文版本号 |
+| `version_sort` | `BIGINT NOT NULL DEFAULT 0` | 数值排序键 |
+| `notes` | `VARCHAR(1000) NOT NULL DEFAULT ''` | 备注（YSM mod 版本要求等） |
+| `group_locked` | `TINYINT(1) NOT NULL DEFAULT 0` | 1 = 人工调整过，自动分组不再动它 |
+
+索引：`(group_id, version_sort DESC)` 支撑组内取最高版本；`group_id` 上外键。
+
+### 3.2.1 `roots` 增列
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| `download_enabled` | `TINYINT(1) NOT NULL DEFAULT 1` | 该根是否允许下载原包（全局开关之外的第二道收紧） |
+
+默认 1 表示"不额外限制"；真正的总开关是 `YMM_ALLOW_PACKAGE_DOWNLOAD`（默认关）。
+
+### 3.3 迁移
+
+- MariaDB `0004_model_groups.sql`、SQLite `0006_model_groups.sql`：仅建表 + 加列（不写数据）。
+- 历史数据回填：**启动时幂等执行**（`internal/ingest` 的 `BackfillGroups`），
+  只处理 `group_id IS NULL AND group_locked = 0` 的行，分批（每批 500）避免长事务。
+- 回滚：无 down 迁移；回滚靠备份恢复（与既有口径一致）。
+
+## 4. 读路径收敛
+
+### 4.1 可见集内收敛
+
+在 `SearchVisible` 的可见集派生表里加窗口函数：
+
+```sql
+ROW_NUMBER() OVER (
+  PARTITION BY COALESCE(m.group_id, CONCAT('model:', m.id))
+  ORDER BY m.version_sort DESC, m.updated_at DESC, m.id ASC
+) AS rn,
+COUNT(*) OVER (
+  PARTITION BY COALESCE(m.group_id, CONCAT('model:', m.id))
+) AS version_count
+```
+
+外层 `WHERE rn = 1`。要点：
+
+- **先做可见性过滤，再收敛**：被 ACL 挡掉的版本不参与竞选、不计入 `version_count`；
+- 收敛发生在同一条语句内，分页/游标仍按收敛后的行计算（不会出现"翻页重复"）；
+- 分面与总数都基于收敛后的集合（避免列表 1 条、分面 3 个的不一致）；
+- 组内无可见版本 → 组不出现。
+
+### 4.2 不受影响的地方
+
+- `/admin/reviews`（审核队列）：**不收敛**，每个待审版本独立；
+- `/models/{id}` 详情：按版本取，`group` 字段给出同组信息；
+- 预览/资源端点：仍按模型（版本）粒度。
+
+### 4.3 游标稳定性
+
+既有游标是 `(updated_at, id)`，**保持不变**（改游标会破坏已发出的 `CURSOR_STALE` 语义）。
+收敛后"代表版本"可能随新版本发布而变化，因此翻页期间同一组可能出现一次重复或跳过——
+这与既有"翻页期间数据变化"的限制同类，明确写入文档，不引入快照隔离。
+
+## 5. API
+
+### 5.1 新增/变更
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/models` | 列表（默认按组收敛；`?grouped=false` 返回逐版本） |
+| GET | `/models/{id}/versions` | 同组可见版本列表（按版本号降序，含 `isCurrent`） |
+| PATCH | `/models/{id}` | 新增可选字段 `notes`（≤1000，编辑者+，If-Match） |
+| GET | `/models/{id}/package` | 下载该版本源包（默认关闭，见 §6） |
+| POST | `/admin/groups/{id}/members` | 人工并入：`{modelIds: []}`，置 `group_locked` |
+| POST | `/admin/groups/{id}/split` | 人工拆出：`{modelIds: []}`，新组或独立 |
+| PATCH | `/admin/groups/{id}` | 改组标题（`manual = 1`） |
+| GET | `/admin/groups` | 管理端组列表（含成员数、标题） |
+
+### 5.2 Schema 变更
+
+- `ModelSummary` 增：`groupKey`、`groupTitle`、`versionLabel`、`versionSort`、`versionCount`、`notes`（列表里也带，便于 UI 显示要求）
+- `ModelDetail` 增：`group`、`versions[]`（与 `GET /versions` 同构）
+- 新 `ModelVersion`：`modelId`、`versionLabel`、`versionSort`、`state`、`capability`、`previewUnavailableReason`、`notes`、`isCurrent`
+- new `ModelGroup`：`id`、`groupKey`、`title`、`manual`、`memberCount`
+
+### 5.3 错误码
+
+- 组不存在 → 404；对不可见模型做组操作 → 404（不泄露存在性）
+- 人工并入会导致"同组两个相同版本号" → 409 `DUPLICATE_VERSION`
+- 下载未开启 → 403 `DOWNLOAD_DISABLED`
+- 下载源不可用（来源 missing/非 active）→ 409 `SOURCE_UNAVAILABLE`
+- 包超过上限 → 413 `PACKAGE_TOO_LARGE`
+
+## 6. 原包下载（受控）
+
+- 开关：`YMM_ALLOW_PACKAGE_DOWNLOAD=1`（全局默认关）；单根可再关（`roots.download_enabled` 默认 1，作为二次收紧）。
+- 端点 `GET /models/{id}/package`，前置条件全部满足才允许：
+  1. 已认证 + 该版本**可见**且 `published`；
+  2. 来源 `status = active`；
+  3. 下载开关允许（全局 + 根）；
+  4. 目标路径通过路径守卫：绝对路径落在根内、无符号链接、无 `..`、是普通文件或目录；
+  5. 大小 ≤ `YMM_PACKAGE_MAX_BYTES`（默认 512 MiB），目录先估算再打包。
+- 目录打包：现场生成 zip 到 `<data-dir>/tmp`，流式返回后删除；zip 内路径使用相对路径（不含根路径）。
+- 响应头：`Content-Disposition: attachment; filename="<safe name>"`、`Content-Length`、`X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store`。
+- 审计：`model.package_download`（objectType=model，detail=`version=<label> bytes=<n>`）。
+- 失败：任何守卫失败都在**打开流之前**返回错误，避免半截响应。
+
+## 7. 备注
+
+- 字段：`models.notes`（按版本）。
+- 编辑：`PATCH /models/{id}` 的 `notes`；权限 = 该版本可编辑（编辑者/管理员，沿用标签编辑的判定）；
+  超长 → 422；`If-Match` 沿用模型 `row_version`。
+- 预填（尽力而为，不编造）：清单中若存在 `min_engine_version` 或 `format_version`，
+  写入 `引擎要求：≥ <值>`；用户编辑过（非空）则不覆盖。
+- 展示：详情页版本列表与模型卡片均显示备注；备注**不参与**检索权重与权限。
+
+## 8. 前端
+
+- 详情页：版本下拉（版本号 + 状态 + 备注摘要）、当前版本高亮；切换版本 → 加载该版本预览。
+- 模型卡片：显示"共 N 个版本"徽标；备注有内容时显示一行截断文本。
+- 下载按钮：`/models/{id}/package`；403 `DOWNLOAD_DISABLED` 时不显示按钮（或显示禁用态与原因）。
+- 管理页（最小实现）：组列表 + 组内成员 + "拆出/并入"操作（选择模型后提交）。
+- 编辑者：详情页备注编辑框（保存带 If-Match，冲突时提示刷新）。
+
+## 9. 一致性与并发
+
+| 场景 | 处理 |
+|---|---|
+| ingest 自动分组 vs 人工覆盖 | `group_locked=1` 的模型，ingest 只更新 `version_label/version_sort`，不改 `group_id` |
+| 人工并入导致重复版本号 | 409 `DUPLICATE_VERSION`，不写入 |
+| 回填与 ingest 并发 | 回填按 `group_id IS NULL` 过滤，且用 `ON CONFLICT DO NOTHING` 式幂等插入组 |
+| 两个版本同时发布 | 组内代表版本由版本号决定，与发布时间无关 |
+| 组键冲突（不同模型同名） | 同键即同组（这是特性），标题取最早一条；需要区分就人工拆分 |
+
+## 10. 可观测性
+
+审计事件：
+
+| action | 触发 |
+|---|---|
+| `group.create` | 自动/人工新建组 |
+| `group.merge` / `group.split` | 人工调整成员 |
+| `group.rename` | 改标题 |
+| `model.notes_update` | 修改备注 |
+| `model.package_download` | 下载原包（含字节数） |
+
+日志：回填进度（每批条数）、下载拒绝原因（守卫编号）。
+
+## 11. 测试矩阵
+
+| 层级 | 覆盖 |
+|---|---|
+| 单元 `internal/modelversion` | 版本识别表（正/负例）、排序键、组键归一、幂等 |
+| 适配器 | 收敛正确（3 版本只出 1 行、`versionCount`、ACL 只挡 1 个）、分面/总数一致、回填幂等、`group_locked` 不被覆盖 |
+| parity | 两后端 `groupKey/versionLabel/versionCount/notes` 逐字段一致 |
+| 验收 | 列表收敛、选版本预览不同、备注 PATCH、人工拆分后两组、下载开关（关→403、开→200+审计）、版本号排序 `1.10 > 1.9` |
+| 性能 | 收敛后分面/列表 p95 不劣化（对照 `docs/compat/perf-baseline.md` 数据） |
+| 安全 | 路径穿越（`..`、绝对路径、符号链接）、不可见版本下载 → 404、超限 → 413 |
+
+## 12. 兼容性与发布
+
+- **破坏性语义变化**：`/models` 条数从"每来源一条"变为"每组一条"。发布说明必须写明；
+  需要旧行为的调用方可加 `?grouped=false`（默认收敛）。
+- 前端需同步更新（卡片徽标、版本选择器）。
+- 新增迁移两个；老库升级后首次启动会回填（可观测日志）。
+- 默认关闭下载，运维需显式开启并确认授权风险。
+
+## 13. 风险
+
+| 风险 | 缓解 |
+|---|---|
+| 误并组（`A_1.0` 与 `A 2.0`） | 人工拆分；文档说明归一规则 |
+| 收敛导致分页/计数变化 | parity + 验收覆盖计数与分面一致性；发布说明标注 |
+| 下载成为攻击面 | 默认关闭、路径守卫、大小上限、审计、无 Range |
+| 回填在大库上耗时长 | 分批 + 只处理 NULL + 幂等；可单独 CLI 触发 |
+| 窗口函数性能 | 用现有复合索引 + 实测 50k 数据；不达标则改为组内 `MAX(version_sort)` 关联 |
