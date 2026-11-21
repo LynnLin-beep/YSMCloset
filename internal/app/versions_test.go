@@ -1,14 +1,16 @@
 package app
 
-// 本文件测版本列表用例（Task 6，设计稿 §5.1、§7）。
+// 本文件测版本列表、备注（PATCH notes）与 grouped 收敛开关（Task 6，设计稿 §5.1/§5.2/§7、ADR 0003 §4.3）。
 //
-// 断言重点是与 brief 对齐的三条口径：
-//   - 不可见版本不出现（与详情一致：不可见 = 不存在）；
-//   - 目标版本不可见 → domain.ErrNotFound（不泄露存在性）；
-//   - 顺序 version_sort DESC / updated_at DESC / id ASC，IsCurrent 只对传入 modelID 为 true。
+// 断言重点：
+//   - 不可见版本不出现（与详情一致：不可见 = 不存在）；目标版本不可见 → domain.ErrNotFound；
+//   - 顺序 version_sort DESC / updated_at DESC / id ASC，IsCurrent 只对传入 modelID 为 true；
+//   - notes 按 rune 计长、三态语义、422 排在 404→403→412 之后；
+//   - grouped 由 QueryPlanner.Parse 产出（解析产物唯一真相），且游标绑定收敛模式。
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -122,3 +124,220 @@ func TestModelDetailFillsVersions(t *testing.T) {
 	}
 	_ = groupID
 }
+
+// ---------------------------------------------------------------------------
+// PATCH /models/{id} 的 notes（设计稿 §7）
+// ---------------------------------------------------------------------------
+
+func seedOneModel(t *testing.T) *testApp {
+	t.Helper()
+	ta := newTestApp(t)
+	ta.models.add(&fakeModel{
+		id: "mdl-1", displayName: "Miku 1.0", state: domain.ModelPublished,
+		versionLabel: "1.0", versionSort: versionSort(1, 0, 0),
+		updatedAt: fixedNow, rowVersion: 3,
+	})
+	return ta
+}
+
+func TestPatchNotesValidatesLength(t *testing.T) {
+	ta := seedOneModel(t)
+	ctx := t.Context()
+
+	// 1001 个**字符**：若按字节算，3003 字节会先被拒——所以这里同时验证"按 rune 计"。
+	tooLong := strings.Repeat("备", 1001)
+	_, err := ta.PatchModel(ctx, userEditor, "mdl-1", 3, PatchRequest{Notes: &tooLong})
+	var ve *domain.ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("err = %v, want *domain.ValidationError", err)
+	}
+	if len(ve.Fields) == 0 || ve.Fields[0].Field != "notes" || ve.Fields[0].Reason != "too long" {
+		t.Fatalf("fields = %+v, want {notes too long}", ve.Fields)
+	}
+	if len(ta.catalog.patches) != 0 {
+		t.Fatalf("超长备注不得下发给 catalog: %v", ta.catalog.patches)
+	}
+
+	// 恰好 1000 个字符必须通过（边界含在内）。
+	exact := strings.Repeat("备", 1000)
+	if _, err := ta.PatchModel(ctx, userEditor, "mdl-1", 3, PatchRequest{Notes: &exact}); err != nil {
+		t.Fatalf("1000 字符的备注应通过，得到 %v", err)
+	}
+	if len(ta.catalog.patches) != 1 {
+		t.Fatalf("catalog.Patch 调用 %d 次, want 1", len(ta.catalog.patches))
+	}
+	if got := ta.catalog.patches[0].Notes; got == nil || *got != exact {
+		t.Fatalf("下发给 MetadataPatch.Notes 的值不对: %v", got)
+	}
+	ev, ok := ta.audit.find("model.notes_update")
+	if !ok {
+		t.Fatalf("缺审计 model.notes_update: %v", ta.audit.actions())
+	}
+	if ev.ObjectType != "model" || ev.ObjectID != "mdl-1" {
+		t.Fatalf("审计对象 = %s/%s, want model/mdl-1", ev.ObjectType, ev.ObjectID)
+	}
+}
+
+// 422 必须排在 404 → 403 → 412 之后：同一个端点不该因为"字段格式"而抢先报错，
+// 让越权/不存在/版本冲突的调用方拿到误导性的首选提示。
+func TestPatchNotesOrderingFollowsUnifiedPriority(t *testing.T) {
+	tooLong := strings.Repeat("备", 1001)
+	ctx := t.Context()
+
+	t.Run("forbidden_before_validation", func(t *testing.T) {
+		ta := seedOneModel(t)
+		// 普通用户 + 超长备注 → 403（不是 422）。
+		_, err := ta.PatchModel(ctx, userRegular, "mdl-1", 3, PatchRequest{Notes: &tooLong})
+		if !errors.Is(err, domain.ErrForbidden) {
+			t.Fatalf("err = %v, want domain.ErrForbidden", err)
+		}
+	})
+
+	t.Run("not_found_before_validation", func(t *testing.T) {
+		ta := seedOneModel(t)
+		_, err := ta.PatchModel(ctx, userEditor, "mdl-missing", 3, PatchRequest{Notes: &tooLong})
+		if !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("err = %v, want domain.ErrNotFound", err)
+		}
+	})
+
+	t.Run("precondition_before_validation", func(t *testing.T) {
+		ta := seedOneModel(t)
+		// If-Match 不符（row_version=3，传 2）+ 超长备注 → 412。
+		_, err := ta.PatchModel(ctx, userEditor, "mdl-1", 2, PatchRequest{Notes: &tooLong})
+		if !errors.Is(err, domain.ErrPreconditionFailed) {
+			t.Fatalf("err = %v, want domain.ErrPreconditionFailed", err)
+		}
+	})
+
+	t.Run("invisible_model_is_not_found", func(t *testing.T) {
+		ta := seedOneModel(t)
+		ta.models.byID["mdl-1"].restricted = true
+		ta.models.byID["mdl-1"].allowedGroups = []domain.GroupID{"grp-other"}
+		_, err := ta.PatchModel(ctx, userEditor, "mdl-1", 3, PatchRequest{Notes: &tooLong})
+		if !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("err = %v, want domain.ErrNotFound（不可见 = 不存在）", err)
+		}
+	})
+}
+
+// notes 是三态字段：nil = 不改动，空串 = 清空，非空 = 覆盖。
+// 用 string 无法区分"不改"与"清空"（PATCH 不带 notes 会抹掉既有备注）。
+func TestPatchNotesKeepsThreeStates(t *testing.T) {
+	ta := seedOneModel(t)
+	ctx := t.Context()
+	ta.models.byID["mdl-1"].notes = "引擎要求：≥ 1.20"
+
+	// 不带 notes：既有备注必须原样保留。
+	if _, err := ta.PatchModel(ctx, userEditor, "mdl-1", 3, PatchRequest{DisplayName: ptr("Miku 2.0")}); err != nil {
+		t.Fatalf("PatchModel: %v", err)
+	}
+	if got := ta.models.byID["mdl-1"].notes; got != "引擎要求：≥ 1.20" {
+		t.Fatalf("notes = %q, want 原备注不变", got)
+	}
+	// 不写 notes 就不该有 notes_update 审计（审计要能反映"谁改了什么"）。
+	if _, ok := ta.audit.find("model.notes_update"); ok {
+		t.Fatalf("未改 notes 却写了 model.notes_update: %v", ta.audit.actions())
+	}
+
+	// 显式空串：清空。
+	ta.models.byID["mdl-1"].rowVersion = 4
+	if _, err := ta.PatchModel(ctx, userEditor, "mdl-1", 4, PatchRequest{Notes: ptr("")}); err != nil {
+		t.Fatalf("PatchModel(clear): %v", err)
+	}
+	if got := ta.models.byID["mdl-1"].notes; got != "" {
+		t.Fatalf("notes = %q, want 空串（清空）", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// GET /models 的 grouped 解析与游标绑定（ADR 0003 §4.3）
+// ---------------------------------------------------------------------------
+
+func TestSearchGroupedFlagComesFromPlanner(t *testing.T) {
+	ta := newTestApp(t)
+	ctx := t.Context()
+
+	// 默认：收敛（SearchSpec.Ungrouped 零值 = 收敛，fail-closed 方向）。
+	if _, err := ta.Search(ctx, userRegular, SearchRequest{Query: "miku", Limit: 10}); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if ta.models.lastSpec == nil {
+		t.Fatalf("SearchVisible 未被调用")
+	}
+	if ta.models.lastSpec.Ungrouped {
+		t.Fatalf("默认应收敛，SearchSpec.Ungrouped = true")
+	}
+
+	// grouped=false → 解析产物 Ungrouped=true，且由 planner 产生（不是 httpapi 事后改）。
+	if _, err := ta.Search(ctx, userRegular, SearchRequest{Query: "miku", Limit: 10, Ungrouped: true}); err != nil {
+		t.Fatalf("Search(grouped=false): %v", err)
+	}
+	if !ta.models.lastSpec.Ungrouped {
+		t.Fatalf("grouped=false 时 SearchSpec.Ungrouped = false，收敛开关丢了")
+	}
+	if len(ta.planner.lastOpts) == 0 {
+		t.Fatalf("解析时未收到任何 SearchOption，grouped 没有进入解析")
+	}
+}
+
+// 游标必须绑定收敛模式：两种模式返回的集合不同（一行代表整组 vs 每版本一行），
+// 混用 (updated_at, id) 游标会静默漏行/重复。
+func TestSearchCursorBindsGroupedMode(t *testing.T) {
+	ta := newTestApp(t)
+	p := userRegular
+	ctx := t.Context()
+
+	// 前缀本身要有区分度：两种模式的绑定值必须不同，否则绑定等于没做。
+	if cursorModeHash("h", false) == cursorModeHash("h", true) {
+		t.Fatalf("收敛/逐版本的游标绑定值相同: %q", cursorModeHash("h", false))
+	}
+
+	mkCursor := func(hash string) string {
+		return ta.planner.Encode(domain.CursorPosition{
+			UpdatedAtMicro: fixedNow.UnixMicro(),
+			ModelID:        "mdl-1",
+			FilterHash:     hash,
+			UserID:         string(p.UserID),
+			PolicyEpoch:    ta.settings.policyEpoch,
+			CatalogEpoch:   ta.settings.catalogEpoch,
+		})
+	}
+	plain := ta.planner.FilterHash(domain.Filters{}, "miku")
+
+	// ① 同模式可续页（回归）：收敛游标用在收敛请求上必须被接受，且 After 交给持久层。
+	if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10,
+		Cursor: mkCursor(cursorModeHash(plain, false))}); err != nil {
+		t.Fatalf("收敛模式下续页应成功: %v", err)
+	}
+	if ta.models.lastSpec.After == nil {
+		t.Fatalf("游标没有传给持久层（SearchSpec.After = nil）")
+	}
+	// 逐版本同理。
+	if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10, Ungrouped: true,
+		Cursor: mkCursor(cursorModeHash(plain, true))}); err != nil {
+		t.Fatalf("逐版本模式下续页应成功: %v", err)
+	}
+
+	// ② 交叉使用必须失效：收敛 → 逐版本。
+	if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10, Ungrouped: true,
+		Cursor: mkCursor(cursorModeHash(plain, false))}); !errors.Is(err, domain.ErrCursorStale) {
+		t.Fatalf("收敛游标用在逐版本请求上: err = %v, want domain.ErrCursorStale", err)
+	}
+	// 逐版本 → 收敛。
+	if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10,
+		Cursor: mkCursor(cursorModeHash(plain, true))}); !errors.Is(err, domain.ErrCursorStale) {
+		t.Fatalf("逐版本游标用在收敛请求上: err = %v, want domain.ErrCursorStale", err)
+	}
+
+	// ③ 本改动之前签发的游标（哈希无模式前缀）一并保守失效，两种模式都不接受。
+	legacy := mkCursor(plain)
+	for _, ungrouped := range []bool{false, true} {
+		if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10, Ungrouped: ungrouped,
+			Cursor: legacy}); !errors.Is(err, domain.ErrCursorStale) {
+			t.Fatalf("旧游标(ungrouped=%v): err = %v, want domain.ErrCursorStale", ungrouped, err)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

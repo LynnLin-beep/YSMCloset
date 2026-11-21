@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/search"
 )
 
 // ---------------------------------------------------------------------------
@@ -491,31 +492,41 @@ func (a fakeAuthorizer) VisibleForReview(ctx context.Context, tx Tx, p domain.Pr
 	return ok && p.IsAdmin(), err
 }
 
+// fakePlanner 委托真实的 Parser/Codec（internal/search 不依赖本包，不会成环）。
+//
+// 为什么不用纯假件：游标的"绑定维度"（用户/筛选/代次/收敛模式哈希）是 codec 的真实行为，
+// 假成"永远返回 nil"就只能测到 app 有没有调用 Validate，测不到"交叉使用会不会失效"。
+// 这里只额外记录调用参数，供断言"解析产物唯一真相"。
 type fakePlanner struct {
+	parser *search.Parser
+	codec  *search.Codec
+
 	lastRaw   string
 	lastLimit int
 	lastOpts  []domain.SearchOption
+}
+
+func newFakePlanner() *fakePlanner {
+	return &fakePlanner{parser: search.NewParser(), codec: search.NewCodec()}
 }
 
 func (p *fakePlanner) Parse(raw string, f domain.Filters, limit int, opts ...domain.SearchOption) (domain.SearchSpec, error) {
 	p.lastRaw = raw
 	p.lastLimit = limit
 	p.lastOpts = opts
-	spec := domain.SearchSpec{Limit: limit}
-	for _, o := range opts {
-		o(&spec)
-	}
-	return spec, nil
+	return p.parser.Parse(raw, f, limit, opts...)
 }
 
-func (p *fakePlanner) Encode(pos domain.CursorPosition) string { return "cursor" }
+func (p *fakePlanner) Encode(pos domain.CursorPosition) string { return p.codec.Encode(pos) }
 func (p *fakePlanner) Decode(s string) (domain.CursorPosition, error) {
-	return domain.CursorPosition{}, nil
+	return p.codec.Decode(s)
 }
 func (p *fakePlanner) Validate(pos domain.CursorPosition, hash string, pr domain.Principal, pe, ce int64) error {
-	return nil
+	return p.codec.Validate(pos, hash, pr, pe, ce)
 }
-func (p *fakePlanner) FilterHash(f domain.Filters, rawQuery string) string { return "hash" }
+func (p *fakePlanner) FilterHash(f domain.Filters, rawQuery string) string {
+	return search.FilterHash(f, rawQuery)
+}
 
 // ---------------------------------------------------------------------------
 // 组装
@@ -590,7 +601,7 @@ func newTestApp(t *testing.T) *testApp {
 	t.Helper()
 	store := newFakeStore()
 	authorizer := fakeAuthorizer{models: store.tx.models}
-	planner := &fakePlanner{}
+	planner := newFakePlanner()
 	catalog := &fakeCatalog{}
 	application, err := New(Deps{
 		Store:      store,

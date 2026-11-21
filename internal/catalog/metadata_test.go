@@ -3,6 +3,7 @@ package catalog_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -207,5 +208,58 @@ func assertNoWrites(t *testing.T, f *fixture) {
 	}
 	if f.settings.catalogBumps != 0 {
 		t.Fatalf("不应递增目录代次: %d", f.settings.catalogBumps)
+	}
+}
+
+// TestPatchPersistsNotesThroughValidate 备注必须穿过 validatePatch 落到仓储。
+//
+// 为什么单独立一条：validatePatch 用**新构造**的 clean 结构体回写，漏搬 Notes 时
+// PATCH 仍然返回 200、详情里备注却不变，而且没有任何报错——这是"静默丢失"型缺陷，
+// 只有把"下发给仓储的补丁里确实带着备注"钉住才能拦住。
+func TestPatchPersistsNotesThroughValidate(t *testing.T) {
+	f := newFixture(t, true)
+	notes := "引擎要求：≥ 1.20"
+
+	got, err := f.svc.Patch(context.Background(), f.tx, f.editor, modelID, 3, domain.MetadataPatch{
+		Notes: &notes,
+	})
+	if err != nil {
+		t.Fatalf("Patch 返回错误: %v", err)
+	}
+	if got == nil {
+		t.Fatal("Patch 返回 nil 模型")
+	}
+	if len(f.tx.models.patchCalls) != 1 {
+		t.Fatalf("PatchMetadata 调用 %d 次, want 1", len(f.tx.models.patchCalls))
+	}
+	sent := f.tx.models.patchCalls[0].Patch
+	if sent.Notes == nil || *sent.Notes != notes {
+		t.Fatalf("下发给仓储的 Notes = %v, want %q", sent.Notes, notes)
+	}
+	// 只带备注时不得顺带改显示名（Notes 与 DisplayName 各自三态）。
+	if sent.DisplayName != nil {
+		t.Fatalf("DisplayName = %v, want nil", sent.DisplayName)
+	}
+}
+
+// TestPatchNotesLengthIsCallerOwned 钉住一个**设计边界**：notes 的长度（≤1000 字符）
+// 不由 catalog 校验，而由 app.PatchModel 校验。
+//
+// 原因（见 app/library.go 的 PatchModel 注释）：422 必须排在 404 → 403 → 412 之后，
+// 而 catalog.Patch 的 validatePatch 已经是这条链的最后一环；把长度规则放在 app 侧、
+// 排在可见性/权限/If-Match 判定之后，才能保持仓库统一的错误优先级。
+// 这条用例的作用是：一旦有人在 catalog 里再写一遍长度规则（两层各有口径），它会变红，
+// 迫使改动方先决定"规则到底归谁"。
+func TestPatchNotesLengthIsCallerOwned(t *testing.T) {
+	f := newFixture(t, true)
+	long := strings.Repeat("备", 1001) // 超过 1000 字符上限
+
+	if _, err := f.svc.Patch(context.Background(), f.tx, f.editor, modelID, 3, domain.MetadataPatch{
+		Notes: &long,
+	}); err != nil {
+		t.Fatalf("catalog 不应校验 notes 长度（规则在 app 层），得到 %v", err)
+	}
+	if got := f.tx.models.patchCalls[0].Patch.Notes; got == nil || *got != long {
+		t.Fatalf("Notes 未原样下发: %v", got)
 	}
 }

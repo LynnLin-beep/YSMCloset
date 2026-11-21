@@ -82,7 +82,7 @@ func TestValidateAcceptsMatchingCursor(t *testing.T) {
 	}
 }
 
-// TestValidateRejectsStaleCursors 四种失效：换用户、换筛选、策略代次、目录代次。
+// TestValidateRejectsStaleCursors 五种失效：换用户、换筛选/关键词、换收敛模式、策略代次、目录代次。
 func TestValidateRejectsStaleCursors(t *testing.T) {
 	pos := samplePosition()
 	other := samplePrincipal()
@@ -97,6 +97,10 @@ func TestValidateRejectsStaleCursors(t *testing.T) {
 		{name: "cross_user", pos: pos, hash: pos.FilterHash, prin: other, pe: pos.PolicyEpoch, ce: pos.CatalogEpoch},
 		{name: "cross_filter", pos: pos, hash: search.FilterHash(domain.Filters{Author: []domain.TagID{"b"}}, "miku"), prin: samplePrincipal(), pe: pos.PolicyEpoch, ce: pos.CatalogEpoch},
 		{name: "cross_query", pos: pos, hash: search.FilterHash(domain.Filters{Author: []domain.TagID{"a"}}, "kitsune"), prin: samplePrincipal(), pe: pos.PolicyEpoch, ce: pos.CatalogEpoch},
+		// 收敛模式维度：app 在过滤哈希前加 `g:`/`u:` 前缀把模式绑进游标，
+		// 因此模式一换哈希就不等（游标只在同模式内可续页）。这里直接验证前缀参与比较，
+		// 不依赖 app 包（catalog/search 不感知模式语义，只把哈希当不透明字符串）。
+		{name: "cross_grouped_mode", pos: pos, hash: "u:" + pos.FilterHash, prin: samplePrincipal(), pe: pos.PolicyEpoch, ce: pos.CatalogEpoch},
 		{name: "policy_epoch", pos: pos, hash: pos.FilterHash, prin: samplePrincipal(), pe: pos.PolicyEpoch + 1, ce: pos.CatalogEpoch},
 		{name: "catalog_epoch", pos: pos, hash: pos.FilterHash, prin: samplePrincipal(), pe: pos.PolicyEpoch, ce: pos.CatalogEpoch + 1},
 	}

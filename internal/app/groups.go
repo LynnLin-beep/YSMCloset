@@ -27,7 +27,12 @@ const (
 	// 与显示名同量级（catalog.MaxDisplayNameRunes = 200）；不能直接复用那个常量——
 	// catalog 依赖本包，反向 import 会成环。
 	maxGroupTitleRunes = 200
-	// splitTitleSuffix 是拆出新组的标题后缀（裁决 4）。
+	// splitTitleSuffix 是拆出新组的标题后缀（裁决：保留"（拆分）"）。
+	//
+	// 这是**用户可见的中文**，不是内部标识：它直接显示在组标题里。
+	// 为了 i18n（当前界面语言只有中文），文案硬编码在这里可以接受；但一旦引入多语言，
+	// 这里必须换成可翻译的文案键——它是产品文案，不是协议常量（不参与任何比较、
+	// 也不被解析回语义）。组**键**另带随机后缀，不依赖这个字符串的唯一性。
 	splitTitleSuffix = "（拆分）"
 	// maxSplitGroupKeyBase 是拆出新组时沿用原组键的上限。
 	//
@@ -64,7 +69,7 @@ func (a *App) ListGroups(ctx context.Context, p domain.Principal) ([]domain.Mode
 
 // MergeGroup 把模型并入目标组（编辑者及以上）。
 //
-// 校验顺序：403（角色）→ 404（组不可见）→ 404（目标模型不可见）
+// 校验顺序：403（角色）→ 422（数量上限）→ 404（组不可见）→ 404（目标模型不可见）
 // → 409（同组重复版本号）→ 写入。先全部判定再写，避免"写一半才发现冲突"。
 func (a *App) MergeGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error {
 	if !p.IsEditor() {
@@ -73,6 +78,9 @@ func (a *App) MergeGroup(ctx context.Context, p domain.Principal, groupID domain
 	// 空列表是空操作：不建组、不写审计、不碰 group_locked。
 	if len(modelIDs) == 0 {
 		return nil
+	}
+	if err := a.checkModelIDSBatch(modelIDs); err != nil {
+		return err
 	}
 	return a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		vis, err := a.authorizer.Resolve(ctx, tx, p)
@@ -118,6 +126,9 @@ func (a *App) SplitGroup(ctx context.Context, p domain.Principal, groupID domain
 	if len(modelIDs) == 0 {
 		return nil
 	}
+	if err := a.checkModelIDSBatch(modelIDs); err != nil {
+		return err
+	}
 	return a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		group, members, err := a.loadVisibleGroup(ctx, tx, p, groupID)
 		if err != nil {
@@ -156,29 +167,34 @@ func (a *App) SplitGroup(ctx context.Context, p domain.Principal, groupID domain
 
 // RenameGroup 改组标题（编辑者及以上）。
 //
+// 校验顺序：403（角色）→ 404（组不存在/对主体全不可见）→ 422（标题非法），
+// 与仓库统一的错误优先级一致：拿不到组时先报 404，而不是先挑标题的毛病。
 // 成功即 manual=1（GroupRepo.Rename 负责）：人工命名后自动分组不得再覆盖标题（spec §3.1）。
 func (a *App) RenameGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, title string) error {
 	if !p.IsEditor() {
 		return domain.ErrForbidden
 	}
-	// 先做无状态的入参校验（与 displayName 同口径：裁掉首尾空白，空白标题无意义）。
+	// 裁掉首尾空白在**任何判定之前**做：它是入参归一，不是校验（错误信息要针对归一后的值）。
 	clean := strings.TrimSpace(title)
-	if clean == "" {
-		return domain.NewValidation(domain.FieldError{Field: "title", Reason: "must not be blank"})
-	}
-	if utf8.RuneCountInString(clean) > maxGroupTitleRunes {
-		return domain.NewValidation(domain.FieldError{Field: "title", Reason: "too long"})
-	}
 	return a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
-		group, _, err := a.loadVisibleGroup(ctx, tx, p, groupID)
+		group, members, err := a.loadVisibleGroup(ctx, tx, p, groupID)
 		if err != nil {
 			return err
+		}
+		// 404 之后才判 422：空白/超长标题在"组根本不可见"的请求里不该抢在 404 前面。
+		if clean == "" {
+			return domain.NewValidation(domain.FieldError{Field: "title", Reason: "must not be blank"})
+		}
+		if utf8.RuneCountInString(clean) > maxGroupTitleRunes {
+			return domain.NewValidation(domain.FieldError{Field: "title", Reason: "too long"})
 		}
 		now := domain.Time(a.clock.Now())
 		if err := tx.Groups().Rename(ctx, group.ID, clean, now); err != nil {
 			return err
 		}
-		if err := a.audit(ctx, tx, p, "group.rename", "group", string(group.ID), clean); err != nil {
+		// 与 merge/split 同形状：group=<id> models=<n>，另带新标题（rename 的变更内容）。
+		detail := fmt.Sprintf("%s title=%s", groupAuditDetail(group.ID, len(members)), clean)
+		if err := a.audit(ctx, tx, p, "group.rename", "group", string(group.ID), detail); err != nil {
 			return err
 		}
 		// 标题是列表/详情里的展示字段，变更后旧游标所在的页可能整页换字，递增代次。
@@ -226,6 +242,19 @@ func (a *App) loadVisibleGroup(ctx context.Context, tx Tx, p domain.Principal, g
 		return nil, nil, domain.ErrNotFound
 	}
 	return group, members, nil
+}
+
+// checkModelIDSBatch 限制单次组操作的成员数。
+//
+// 为什么复用 BulkTagLimit：一条组操作里每个 ID 都要做"存在 + 可见"两次查询，随后
+// 还要整组扫描判重复版本号，全部在同一事务内——没有上限时一个请求可以把几万个 ID
+// 塞进来，长时间占住写事务（SQLite 单写者下等于全站写入停摆），而合法用法
+// （人工挑几个版本）远低于任何合理上限。上限值与批量打标同源，避免再造一个配置项。
+func (a *App) checkModelIDSBatch(modelIDs []domain.ModelID) error {
+	if len(modelIDs) > a.cfg.BulkTagLimit {
+		return domain.NewValidation(domain.FieldError{Field: "modelIds", Reason: "too many items"})
+	}
+	return nil
 }
 
 // requireVisibleModels 逐个确认模型存在且对主体可见；否则统一 domain.ErrNotFound。

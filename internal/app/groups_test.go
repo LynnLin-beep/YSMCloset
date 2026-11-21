@@ -295,8 +295,62 @@ func TestRenameGroupMarksManualAndAudits(t *testing.T) {
 	if !ok {
 		t.Fatalf("缺审计 group.rename: %v", ta.audit.actions())
 	}
-	if ev.ObjectID != string(miku) || !strings.Contains(ev.Detail, "初音未来") {
-		t.Fatalf("审计 = %+v, want 组 id 与新标题", ev)
+	if ev.ObjectType != "group" || ev.ObjectID != string(miku) {
+		t.Fatalf("审计对象 = %s/%s, want group/%s", ev.ObjectType, ev.ObjectID, miku)
+	}
+	// detail 与 merge/split 同形状：group=<id> models=<n>，另带新标题。
+	if !strings.Contains(ev.Detail, string(miku)) || !strings.Contains(ev.Detail, "models=1") {
+		t.Fatalf("审计 detail = %q, want 含组 id 与成员数", ev.Detail)
+	}
+	if !strings.Contains(ev.Detail, "初音未来") {
+		t.Fatalf("审计 detail = %q, want 含新标题", ev.Detail)
+	}
+}
+
+// 404 先于 422：组不可见时不该先挑标题的毛病（统一错误优先级 404 → 403 → 422）。
+func TestRenameGroupNotFoundBeforeBlankTitle(t *testing.T) {
+	ta, _, _ := seedTwoGroups(t)
+
+	err := ta.RenameGroup(t.Context(), userEditor, "mg-missing", "   ")
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want domain.ErrNotFound（404 先于 422）", err)
+	}
+}
+
+// 组操作同样受批量上限保护：没有上限时一个请求就能塞进任意多 ID，
+// 每个 ID 两次查询 + 整组扫描全在同一写事务里。
+func TestGroupOpsRejectOversizedBatch(t *testing.T) {
+	ta, miku, _ := seedTwoGroups(t)
+	ta.cfg.BulkTagLimit = 2
+	ids := func(n int) []domain.ModelID {
+		out := make([]domain.ModelID, n)
+		for i := range out {
+			out[i] = domain.ModelID("mdl-" + string(rune('a'+i)))
+		}
+		return out
+	}
+
+	// 超限 → 422，且不写库。
+	for name, fn := range map[string]func() error{
+		"merge": func() error { return ta.MergeGroup(t.Context(), userEditor, miku, ids(3)) },
+		"split": func() error { return ta.SplitGroup(t.Context(), userEditor, miku, ids(3)) },
+	} {
+		err := fn()
+		var ve *domain.ValidationError
+		if !errors.As(err, &ve) {
+			t.Fatalf("%s: err = %v, want *domain.ValidationError", name, err)
+		}
+		if len(ve.Fields) == 0 || ve.Fields[0].Field != "modelIds" || ve.Fields[0].Reason != "too many items" {
+			t.Fatalf("%s: fields = %+v, want {modelIds too many items}", name, ve.Fields)
+		}
+	}
+	if len(ta.groups.assigns) != 0 {
+		t.Fatalf("超限请求不得写库: %v", ta.groups.assigns)
+	}
+
+	// 边界值（= 上限）必须放行：不能把上限本身判成超限。
+	if err := ta.MergeGroup(t.Context(), userEditor, miku, []domain.ModelID{"mdl-rin-20", "mdl-miku-10"}); err != nil {
+		t.Fatalf("恰好上限的并入应通过，得到 %v", err)
 	}
 }
 

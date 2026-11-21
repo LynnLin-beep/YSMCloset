@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"unicode/utf8"
 
@@ -14,11 +15,35 @@ import (
 // 会直接报错（500），因此必须在用例层先拒。
 const maxNotesRunes = 1000
 
+// 游标的收敛模式前缀（grouped / ungrouped）。
+//
+// 为什么需要它：游标的过滤哈希只绑定"筛选 + 关键词"，而收敛模式改变了**返回集合本身**——
+// 收敛时一行代表整组、取的是代表版本的 updated_at，逐版本时每组有 N 行。
+// 不绑定模式的话，`grouped=true` 拿到的 (updated_at, id) 游标切到 `grouped=false`
+// 继续翻页会静默漏行/重复（两个集合的排序键没有可比性），且不报任何错。
+//
+// 形状选择在应用层加前缀而不是给 QueryPlanner.FilterHash 加参数：FilterHash 是 T2
+// 的冻结契约，codec 对哈希只做不透明字符串比较，加前缀即可让 游标↔模式 一一对应。
+// 代价：旧游标没有前缀 → 与当前哈希不等 → domain.ErrCursorStale（保守失效，
+// 客户端重新拉第一页），这是期望行为，不是兼容性事故。
+const (
+	cursorModePrefixGrouped   = "g:"
+	cursorModePrefixUngrouped = "u:"
+)
+
+// cursorModeHash 把过滤哈希与收敛模式绑成一个游标绑定值。
+func cursorModeHash(filterHash string, ungrouped bool) string {
+	if ungrouped {
+		return cursorModePrefixUngrouped + filterHash
+	}
+	return cursorModePrefixGrouped + filterHash
+}
+
 // Search 在可见集合内检索：关键词 + 分面 + 稳定游标。
 //
 // 不变量（设计稿 §4.1、§4.2）：
 //   - 一切计数与条目都来自 Resolve 产出的可见集，不接受调用方自造的可见集。
-//   - 游标绑定筛选条件、用户与两份代次；不匹配即 domain.ErrCursorStale。
+//   - 游标绑定筛选条件、收敛模式、用户与两份代次；不匹配即 domain.ErrCursorStale。
 func (a *App) Search(ctx context.Context, p domain.Principal, req SearchRequest) (*SearchResult, error) {
 	var out SearchResult
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
@@ -31,7 +56,9 @@ func (a *App) Search(ctx context.Context, p domain.Principal, req SearchRequest)
 			return err
 		}
 		limit := spec.Limit
-		hash := a.planner.FilterHash(req.Filters, req.Query)
+		// 哈希绑定收敛模式：同一逻辑查询在两种模式下签发的游标互不通用
+		// （交叉使用 → ErrCursorStale，见 cursorModeHash 的说明）。
+		hash := cursorModeHash(a.planner.FilterHash(req.Filters, req.Query), spec.Ungrouped)
 		if req.Cursor != "" {
 			pos, err := a.planner.Decode(req.Cursor)
 			if err != nil {
@@ -124,20 +151,27 @@ func (a *App) ModelDetail(ctx context.Context, p domain.Principal, id domain.Mod
 	return out, nil
 }
 
-// PatchModel 编辑普通字段。校验顺序：404 → 403 → 412 → 422（由 catalog 实现）。
+// PatchModel 编辑普通字段。校验顺序：404 → 403 → 412 → 422。
 //
-// notes 例外地在进入事务前做长度校验：它是纯请求体约束（不依赖被改对象的任何状态），
-// 先拒掉超长请求体可以少开一次事务；代价是"越权 + 超长"会先看到 422——
-// 422 只反映请求体本身，不泄露资源是否存在，因此不影响 404/403 的防泄漏口径。
+// notes 的长度校验在**事务内**、且排在 404/403/412 之后（ensurePatchable）：
+// 它是纯请求体约束，但若在权限/存在性/版本冲突判定之前报 422，越权或拿着旧版本号的
+// 调用方会先被引到"字段格式"上——同一个 PATCH 端点在两种失败原因下给出不同的首选
+// 提示，与仓库统一的错误优先级（404 → 403 → 412 → 422）不一致。
+// 代价是 app 侧先做一遍与 catalog 同源的判定；权威仍在 catalog.Patch（它会在同一事务
+// 里再判一次），这里只决定"该以哪个错误先返回"，不做任何写入。
 func (a *App) PatchModel(ctx context.Context, p domain.Principal, id domain.ModelID, expectedRowVersion int64, patch PatchRequest) (*domain.ModelDetail, error) {
-	if patch.Notes != nil {
-		// 按 rune 计：1000 个汉字是 3000 字节，按字节算会把合法的中文备注判成超长。
-		if utf8.RuneCountInString(*patch.Notes) > maxNotesRunes {
-			return nil, domain.NewValidation(domain.FieldError{Field: "notes", Reason: "too long"})
-		}
-	}
 	var out *domain.ModelDetail
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		// 顺序门：让 404/403/412 先于 422（规则与 catalog.Patch 同源，见函数注释）。
+		if err := a.ensurePatchable(ctx, tx, p, id, expectedRowVersion); err != nil {
+			return err
+		}
+		if patch.Notes != nil {
+			// 按 rune 计：1000 个汉字是 3000 字节，按字节算会把合法的中文备注判成超长。
+			if utf8.RuneCountInString(*patch.Notes) > maxNotesRunes {
+				return domain.NewValidation(domain.FieldError{Field: "notes", Reason: "too long"})
+			}
+		}
 		mp := domain.MetadataPatch{
 			DisplayName: patch.DisplayName,
 			AddTags:     patch.AddTags,
@@ -173,6 +207,42 @@ func (a *App) PatchModel(ctx context.Context, p domain.Principal, id domain.Mode
 		a.syncModelFilename(ctx, id)
 	}
 	return out, nil
+}
+
+// ensurePatchable 按仓库统一顺序做 PATCH 的前置判定：404 → 403 → 412。
+//
+// 三条规则与 catalog.Patch 完全同源，不引入第二套口径：
+//   - 不存在与不可见同形 → domain.ErrNotFound（走 Authorizer.Visible，与可见集同一判定）；
+//   - 不能编辑该模型 → domain.ErrForbidden（走 Authorizer.Editable：编辑者+ 且可见）；
+//   - row_version 不符 → domain.ErrPreconditionFailed（catalog 仍是 CAS 的权威）。
+//
+// 存在的意义只是**顺序**：没有它，notes 的 422 会抢在 404/403/412 前面。
+func (a *App) ensurePatchable(ctx context.Context, tx Tx, p domain.Principal, id domain.ModelID, expectedRowVersion int64) error {
+	m, err := tx.Models().Get(ctx, id)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return domain.ErrNotFound
+		}
+		return err
+	}
+	visible, err := a.authorizer.Visible(ctx, tx, p, m)
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return domain.ErrNotFound
+	}
+	editable, err := a.authorizer.Editable(ctx, tx, p, m)
+	if err != nil {
+		return err
+	}
+	if !editable {
+		return domain.ErrForbidden
+	}
+	if expectedRowVersion != m.RowVersion {
+		return domain.ErrPreconditionFailed
+	}
+	return nil
 }
 
 // notesAuditDetail 只记长度与"是否清空"，不复制备注全文。
