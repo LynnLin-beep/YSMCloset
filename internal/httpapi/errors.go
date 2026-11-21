@@ -13,17 +13,9 @@ import (
 // errPayloadTooLarge 是请求体超限的内部哨兵；映射为 413。
 var errPayloadTooLarge = errors.New("httpapi: payload too large")
 
-// errDuplicateVersion 是「并入后同组出现相同版本号」的对外码载体。
-//
-// 用例层（app.MergeGroup）只返回通用 domain.ErrConflict（T6 签名已冻结，错误不带码），
-// 而设计稿 §5.3 要求这个场景对外的码是 DUPLICATE_VERSION；merge 处理器因此把它包一层，
-// classify 再翻译成具体码。好处是"哪里能产生 409"仍由用例层决定，
-// 而稳定码（以及它们的先后顺序）集中在本文件，不散落在 handler 里。
-var errDuplicateVersion = fmt.Errorf("%w: duplicate version label in group", domain.ErrConflict)
-
 // errSourceUnavailable / errDownloadDisabled 是下载端点的两个具体码载体。
 //
-// 与 errDuplicateVersion 同一个套路：用例层只返回通用哨兵（T8 签名已冻结），
+// 与 domain.ErrDuplicateVersion 同一个套路：用例层只返回通用哨兵（T8 签名已冻结），
 // 由 handler 把它们包成"带稳定码"的错误，classify 再翻译。下载用例里
 //   - domain.ErrConflict 只有"源不可用"（未发布 / 来源非 active）一种含义；
 //   - domain.ErrForbidden 只有"下载未开启"（全局或根）一种含义。
@@ -103,8 +95,10 @@ func classify(err error) (status int, code, message string) {
 		return http.StatusPreconditionFailed, codePreconditionFailed, msgPreconditionFailed
 	case errors.Is(err, domain.ErrCursorStale):
 		return http.StatusConflict, codeCursorStale, msgCursorStale
-	// 具体码必须排在通用 ErrConflict 之前：errDuplicateVersion 自身也 Is(ErrConflict)。
-	case errors.Is(err, errDuplicateVersion):
+	// 具体码必须排在通用 ErrConflict 之前：ErrDuplicateVersion 自身也 Is(ErrConflict)。
+	// 版本号重复的判定在用例层（app.rejectDuplicateVersionLabels 返回专用哨兵），
+	// handler 不做宽匹配——否则 MergeGroup 新增任何 ErrConflict 来源都会被误报。
+	case errors.Is(err, domain.ErrDuplicateVersion):
 		return http.StatusConflict, codeDuplicateVersion, msgDuplicateVersion
 	case errors.Is(err, errSourceUnavailable):
 		return http.StatusConflict, codeSourceUnavailable, msgSourceUnavailable

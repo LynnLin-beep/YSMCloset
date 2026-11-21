@@ -33,6 +33,15 @@ var (
 	// 必须先改变资源状态（改版本号、恢复来源、重新发布）。混用会让前端的
 	// "刷新后重试" 提示给出错误指引。
 	ErrConflict = errors.New("conflict")
+	// ErrDuplicateVersion：组并入时同组已存在相同版本号（ADR 0003 §9）。对外 409 DUPLICATE_VERSION。
+	//
+	// 为什么不复用 ErrConflict：状态码相同但**处置不同**——DUPLICATE_VERSION 要求客户端
+	// 改掉其中一个版本号再重试，CONFLICT 往往是"资源状态变了，刷新再看"。
+	// 若共用一个哨兵，任何新增的 ErrConflict 来源都会被误报成"版本号重复"，
+	// 前端照着提示操作只会反复失败。
+	//
+	// 仍然包一层 ErrConflict：不关心细分码的调用方（含既有用例测试）可以继续按 409 处理。
+	ErrDuplicateVersion = fmt.Errorf("%w: duplicate version label", ErrConflict)
 	// ErrPayloadTooLarge：要返回的数据规模超过配置上限。对外 413。
 	//
 	// 谁返回：原包下载用例（目录估算或文件大小超过 Config.PackageMaxBytes → 413

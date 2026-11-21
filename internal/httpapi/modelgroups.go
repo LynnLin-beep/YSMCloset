@@ -13,7 +13,6 @@ package httpapi
 //   - 并入导致同组重复版本号 → 409 DUPLICATE_VERSION（由 mergeGroup 补具体码）。
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -110,12 +109,10 @@ func (s *server) mergeModelGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.svc.MergeGroup(r.Context(), *p, id, modelIDs); err != nil {
-		// 并入里 ErrConflict 只有一种含义：并入后同组出现相同版本号（ADR 0003 §9）。
-		// 具体码由这里补，classify 仍保持"一个哨兵一处映射"。
-		if errors.Is(err, domain.ErrConflict) {
-			s.fail(w, r, errDuplicateVersion)
-			return
-		}
+		// 不做宽匹配：具体码由用例层给出（重复版本号 → domain.ErrDuplicateVersion，
+		// 其余冲突 → 通用 CONFLICT），handler 原样交给 classify 翻译。
+		// 在这里按 errors.Is(err, domain.ErrConflict) 改码，会把 MergeGroup 将来
+		// 新增的任何冲突都误报成"版本号重复"。
 		s.fail(w, r, err)
 		return
 	}

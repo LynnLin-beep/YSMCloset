@@ -304,9 +304,11 @@ func (a *App) rejectDuplicateVersionLabels(ctx context.Context, tx Tx, vis domai
 			continue
 		}
 		if _, ok := seen[label]; ok {
-			// 不把冲突双方写进错误串：httpapi 只需映射 409 DUPLICATE_VERSION，
-			// 细节留给管理端自己看列表（避免错误体里带出不可见模型的 ID）。
-			return domain.ErrConflict
+			// 不把冲突双方写进错误串：细节留给管理端自己看列表（避免错误体里带出
+			// 不可见模型的 ID）。返回专用哨兵而不是通用 ErrConflict：
+			// 对外码要能区分"改版本号重试"与"刷新再看"（domain.ErrDuplicateVersion
+			// 内部包了一层 ErrConflict，不关心细分码的调用方仍按 409 处理）。
+			return domain.ErrDuplicateVersion
 		}
 		seen[label] = id
 	}

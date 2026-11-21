@@ -59,8 +59,9 @@ func TestListModelGroupsForbidden(t *testing.T) {
 
 // TestMergeModelGroupDuplicateVersion409 断言「并入后同组出现相同版本号」的对外码。
 //
-// 用例层只返回通用 domain.ErrConflict（T6 签名已冻结，不带码），而设计稿 §5.3 要求
-// 这个场景给 DUPLICATE_VERSION：具体语义由 merge 处理器补码，classify 仍是单点映射。
+// 用例层返回专用哨兵 domain.ErrDuplicateVersion（它包了一层 ErrConflict），
+// classify 在通用 ErrConflict 之前翻译成 DUPLICATE_VERSION：具体码由用例层决定，
+// 与"哪个处理器调用了哪个用例"无关（handler 不再做宽匹配）。
 func TestMergeModelGroupDuplicateVersion409(t *testing.T) {
 	var gotGroupID domain.ModelGroupID
 	var gotModelIDs []domain.ModelID
@@ -68,7 +69,7 @@ func TestMergeModelGroupDuplicateVersion409(t *testing.T) {
 	svc.principalFn = allowPrincipal(testAdmin())
 	svc.mergeGroupFn = func(_ context.Context, _ domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error {
 		gotGroupID, gotModelIDs = groupID, modelIDs
-		return domain.ErrConflict
+		return domain.ErrDuplicateVersion
 	}
 	h := httpapi.New(svc, httpapi.Config{})
 
@@ -85,6 +86,64 @@ func TestMergeModelGroupDuplicateVersion409(t *testing.T) {
 	}
 	if len(gotModelIDs) != 2 || gotModelIDs[0] != "m1" || gotModelIDs[1] != "m2" {
 		t.Errorf("modelIDs = %v", gotModelIDs)
+	}
+}
+
+// TestMergeModelGroupBareConflict409 断言并入路径上的**裸** domain.ErrConflict
+// 不会被误报成 DUPLICATE_VERSION。
+//
+// 这条与上一条互为对照：若 merge 处理器（或 classify）用宽匹配把"是 ErrConflict
+// 就报版本号重复"，将来 MergeGroup 新增任何冲突来源（例如批次上限、权限边界）
+// 都会给出错误的处置指引——客户端会去改一个本来没问题的版本号。
+func TestMergeModelGroupBareConflict409(t *testing.T) {
+	svc := &fakeService{}
+	svc.principalFn = allowPrincipal(testAdmin())
+	svc.mergeGroupFn = func(context.Context, domain.Principal, domain.ModelGroupID, []domain.ModelID) error {
+		return domain.ErrConflict
+	}
+	h := httpapi.New(svc, httpapi.Config{})
+
+	rec := serve(h, http.MethodPost, "/api/v1/admin/model-groups/g1/members",
+		`{"modelIds":["m1"]}`, authed()...)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeError(t, rec); body.Code != "CONFLICT" {
+		t.Errorf("code = %q, want CONFLICT（裸 ErrConflict 不得被报成 DUPLICATE_VERSION）", body.Code)
+	}
+}
+
+// TestModelGroupMembersRejectsNullModelIDs 断言 `{"modelIds":null}` 是 422 而不是空操作。
+//
+// null 与缺失同形：两者都没有表达"这些模型"的意图。若当成空数组放行，
+// 客户端的一个序列化 bug（nil slice → null）会静默变成"什么都没做"的成功响应。
+func TestModelGroupMembersRejectsNullModelIDs(t *testing.T) {
+	for _, path := range []string{
+		"/api/v1/admin/model-groups/g1/members",
+		"/api/v1/admin/model-groups/g1/split",
+	} {
+		t.Run(path, func(t *testing.T) {
+			svc := &fakeService{}
+			svc.principalFn = allowPrincipal(testAdmin())
+			svc.mergeGroupFn = func(context.Context, domain.Principal, domain.ModelGroupID, []domain.ModelID) error {
+				t.Error("modelIds=null 不应触达用例层")
+				return nil
+			}
+			svc.splitGroupFn = func(context.Context, domain.Principal, domain.ModelGroupID, []domain.ModelID) error {
+				t.Error("modelIds=null 不应触达用例层")
+				return nil
+			}
+			h := httpapi.New(svc, httpapi.Config{})
+
+			rec := serve(h, http.MethodPost, path, `{"modelIds":null}`, authed()...)
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+			}
+			body := decodeError(t, rec)
+			if len(body.Details) != 1 || body.Details[0].Field != "modelIds" {
+				t.Fatalf("details = %+v, want [{modelIds ...}]", body.Details)
+			}
+		})
 	}
 }
 
