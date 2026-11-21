@@ -426,3 +426,188 @@ curl -b cookie -X POST /api/v1/admin/roots/<rootId>/filename-sync \
 - 单实例假设：两个实例同时开同一根会互相抢着改名。
 - 审计里查 `source.rename` 可追溯每一次改名。
 - 受限标签（rating 等）**不参与**文件名同步：它们只在库里。
+
+---
+
+# 版本组与原包下载（ADR 0003，2026-11-21 追加）
+
+## 20. 怎么看一个模型有哪些版本
+
+三个入口，口径一致（同一套可见性与排序规则）：
+
+| 入口 | 位置 | 说明 |
+|---|---|---|
+| 列表（默认） | `GET /api/v1/models` | **每组一条**（代表版本）。`versionCount` = 该组当前主体可见的版本数 |
+| 列表（逐版本） | `GET /api/v1/models?grouped=false` | 每条模型一行，`versionCount` 恒为 1（兼容开关，给老客户端与排障用） |
+| 版本清单 | `GET /api/v1/models/{id}/versions` | 该模型所在组内**当前主体可见**的版本，按版本号降序 |
+| CLI | `ymm groups list [--json]` | 组 id / 标题 / 成员数 / 各成员版本号（降序） |
+
+- 「代表版本」= 组内版本号最大的那条（`version_sort` 降序，同号取 `updated_at` 最新，再同则 `id` 最小）。
+- 版本号排序是**数值键**（`1.10` 在 `1.9` 之后），不是字符串比较；没有版本词元的模型 `versionLabel` 为空串，CLI 显示「未标版本」。
+- 逐版本模式与默认模式的游标**互不通用**：切换模式后旧游标一律 `CURSOR_STALE`，需要重新拉第一页（这是有意的：否则会静默返回错页）。
+
+实测（临时库：2,000 模型、1,000 个组、每组 2 个版本）：
+
+```text
+$ ymm groups list --db-dsn "$CLI_DSN"
+组 id       标题           成员数  版本（降序）
+mg-000001  初音未来 000001  2    2.0 [model-0000001] · 1.0 [model-0000000]
+mg-000003  初音未来 000003  2    2.0 [model-0000005] · 1.0 [model-0000004]
+mg-000004  初音未来 000004  2    2.0 [model-0000007] · 1.0 [model-0000006]
+mg-000005  初音未来 000005  2    2.0 [model-0000009] · 1.0 [model-0000008]
+...
+共 1000 个组，成员合计 2000 条（每行一次模型版本；标题带「（人工）」表示 manual=1，改名后自动分组不再覆盖它）
+```
+
+`--json` 输出与 HTTP 的 `GET /admin/model-groups` 同字段（`id/groupKey/title/manual/memberCount`），另加 `members[]`：
+
+```json
+[
+  {
+    "id": "mg-000003",
+    "groupKey": "gk-000003",
+    "title": "初音未来 000003",
+    "manual": false,
+    "memberCount": 2,
+    "members": [
+      { "modelId": "model-0000005", "displayName": "Hatsune 初音ミク 0005", "versionLabel": "2.0", "versionSort": 2 },
+      { "modelId": "model-0000004", "displayName": "Neko 初音ミク 0004", "versionLabel": "1.0", "versionSort": 1 }
+    ]
+  }
+]
+```
+
+## 21. 人工拆并：`ymm groups merge|split|rename`
+
+三条命令与 HTTP 端点**是同一套用例**（`MergeGroup/SplitGroup/RenameGroup`），校验顺序、
+`group_locked`、审计、目录代次递增完全一致，改哪边都不会出现两套规则：
+
+| CLI | HTTP | 作用 |
+|---|---|---|
+| `ymm groups merge <groupId> <modelId>...` | `POST /admin/model-groups/{id}/members` | 把模型并入组 |
+| `ymm groups split <groupId> <modelId>...` | `POST /admin/model-groups/{id}/split` | 把组内模型拆到一个新组 |
+| `ymm groups rename <groupId> "新标题"` | `PATCH /admin/model-groups/{id}` | 改组标题 |
+
+必须知道的语义：
+
+- **人工并入/拆出一律写 `group_locked=1`**：此后自动分组（扫描/导入）不再改动这些行的归属。
+  本版没有"交回自动分组"的命令，要撤销只能由管理员在库里把 `group_locked` 放回 0 后重新对账。
+- `split` 建的新组：标题 = 原标题 + `（拆分）`，组键带随机后缀（多次拆分各得新组，不会被合回同一个组）。
+- `rename` 成功后 `manual=1`：自动分组不再覆盖标题。
+- 并入后同组出现**相同且非空**的 `version_label` → 拒绝（HTTP 409 `DUPLICATE_VERSION`，CLI 提示"先改版本号再并"）。
+  空版本号不参与该判定：同一组里多个"未标版本"是正常形态。
+- **身份**：CLI 用库里的真实管理员账户（默认第一个启用中的 admin，`--as <用户名>` 指定），
+  审计 `actor_user_id` 与 HTTP 同源；受限标签的可见性按该账户的实际组成员判定
+  （管理员**不**因此获得受限资产读取权）。库里没有管理员时命令直接报错——先 `ymm user-init`。
+
+实测（同一临时库）：
+
+```text
+$ ymm groups rename mg-000001 "初音未来 全年龄版" --db-dsn "$CLI_DSN"
+已改组 mg-000001 的标题为 "初音未来 全年龄版"（manual=1，自动分组不再覆盖）
+
+$ ymm groups split mg-000001 model-0000000 --db-dsn "$CLI_DSN"
+已从 mg-000001 拆出 1 个模型到新组（标题为原标题 + 「（拆分）」；用 ymm groups list 查新组 id）
+
+$ ymm groups list --db-dsn "$CLI_DSN" | grep -E "全年龄版|共 "
+mg-000001                            初音未来 全年龄版（人工）  1    2.0 [model-0000001]
+mg_bc70cdf7c95a6909680a21b965fe6e6f  初音未来 全年龄版（拆分）  1    1.0 [model-0000000]
+共 1001 个组，成员合计 2000 条（…）
+
+$ ymm groups merge mg-000002 model-0000004 --db-dsn "$CLI_DSN"   # 该组已有 1.0
+ymm groups: 并入后同一组会出现重复版本号（先改版本号再并）: conflict: duplicate version label
+exit=1
+
+$ ymm groups merge mg-000002 model-0000000 --db-dsn "$CLI_DSN"   # 版本号改成 3.0 后再并
+已并入 mg-000002：1 个模型（归属已锁定，自动分组不再改动）
+mg-000002                            镜音铃 全年龄        3    3.0 [model-0000000] · 2.0 [model-0000003] · 1.0 [model-0000002]
+```
+
+审计（与 HTTP 同一张表，`detail` 形状 `group=<id> models=<n> [split=<新组>|title=<标题>]`）：
+
+```text
+actor_user_id                    action        object_id  detail
+usr_fyk25nr65egos43ygnkt56mf2i   group.merge   mg-000002  group=mg-000002 models=1
+usr_fyk25nr65egos43ygnkt56mf2i   group.split   mg-000001  group=mg-000001 models=1 split=mg_bc70cdf7c95a6909680a21b965fe6e6f
+usr_fyk25nr65egos43ygnkt56mf2i   group.rename  mg-000001  group=mg-000001 models=2 title=初音未来 全年龄版
+```
+
+## 22. 升级：用 `ymm backfill-groups` 回填历史模型
+
+引入版本组之前入库的模型没有 `group_id/version_label/version_sort`。回填把它们补齐：
+
+```bash
+# 0) 先备份（回填只写派生列，但"能回滚"比"应该没问题"重要）
+bin/ymm backup --out /backup/ymm-$(date +%F).sql
+
+# 1) 预演：只统计，不写库
+bin/ymm backfill-groups --dry-run
+
+# 2) 真跑（幂等，可重复执行）
+bin/ymm backfill-groups
+
+# 3) 复核：看组与成员版本号是否符合预期
+bin/ymm groups list | head
+```
+
+- **它不在启动时自动跑**（早期任务书里"启动时也会自动跑一次"的说法不成立）：
+  对无版本号的模型，`group_id IS NULL AND group_locked = 0` 永远成立，自动回填会让每次启动
+  都全表重写且永远收敛不了。回填因此是一次**显式运维动作**。
+- 幂等：可重复执行；中途中断（Ctrl-C / 断连 / 库重启）后直接重跑，未提交的批次已回滚。
+- 只在**没有版本词元**的模型上留下 `skipped`：它们本就不该入组，所以每次运行都会看到这个数字。
+- `--batch N`：一个事务写多少条来源（默认 500）。`--limit N`：本次最多处理多少个模型，
+  **每次运行都从最小来源 ID 重新开始**，不会续跑到表尾——它用于"先看前 N 条的效果"。
+- `--json` 给脚本用（`scanned/assigned/detached/groups/skipped/failed`）。
+  有模型分组失败（`failed > 0`）时退出码非零：定时脚本不要把它当成功。
+- 回填后仍建议人工看一眼 `ymm groups list`：自动分组只保证"同名同组"，把不该合并的合成一组
+  要用 `ymm groups split` 拆开（见 §21）。
+
+## 23. 原包下载：两个开关、临时磁盘与 HEAD 的代价
+
+**默认关闭**。要下载原包，必须同时满足两道开关：
+
+| 开关 | 位置 | 默认 | 打开方式 |
+|---|---|---|---|
+| 全局总开关 | 环境变量 `YMM_ALLOW_PACKAGE_DOWNLOAD` | 关 | 启动服务时设为 `1`/`true`/`yes`/`on` |
+| 单根收紧 | `roots.download_enabled` | `true`（不额外限制） | `PATCH /api/v1/admin/roots/{id}` body `{"downloadEnabled": true}`（写审计 `root.download_enabled`） |
+
+守卫顺序（`OpenPackage`，全部在开始写响应体之前完成，所以错误码是可信的）：
+
+1. 不可见 / 不存在 → **404**（不泄露存在性）；
+2. 未发布或来源非 active → **409** `SOURCE_UNAVAILABLE`；
+3. 全局开关关闭 → **403** `DOWNLOAD_DISABLED`；
+4. 根已停用、或该根 `downloadEnabled=false` → **403** `DOWNLOAD_DISABLED`（同码同状态：语义是"这里不提供下载"）；
+5. 路径守卫（`os.OpenRoot`，拒绝 `..`／绝对路径／指向根外的符号链接；额外拒绝 Windows 非法名与保留名）；
+6. 大小与条目上限 → **413**（包过大 / 条目过多，两种文案分开）。
+
+上限：`YMM_PACKAGE_MAX_BYTES`（默认 512 MiB，按"净内容 + 每条目约 200B 头开销"估算，打包过程中复查）；
+条目数硬上限 10,000（常量，不是配置项——它是资源保护，改它要改代码）。
+
+### 磁盘与并发的硬约束
+
+- 每**一个**下载请求都会在 `<data-dir>/tmp` 落一份**完整 zip**（目录型来源现场打包），读完或客户端断开即删。
+- **没有并发配额**：N 个并发下载 = N 份临时 zip 同时在盘上。运维约束（代码里不做隐式限流）：
+  - `<data-dir>` 可用空间 ≥ 单个最大包体积 × 预期最大并发数（留余量）；
+  - 并发下载数由反代/前置限流控制，不要直接对公网开放 `/models/{id}/package`；
+  - 清理兜底：进程崩溃可能留下 `pkg-*.zip`，可按前缀手工清理（`<data-dir>/tmp/pkg-*`）。
+- 前端详情页用 fetch + blob 取件（为了区分离散的 403），**整包进内存**；数百 MiB 的包请用
+  `curl -OJ` 或浏览器直连 URL，不要点详情页按钮。
+
+### HEAD 也会完整打包（已知代价）
+
+`GET /models/{id}/package` 在 Go 1.22+ 的路由里同时匹配 HEAD，因此 **HEAD 请求会走到同一套
+守卫与打包逻辑**（大目录可能是数十秒 CPU + 一份临时 zip），只是响应体被丢弃、且**不写**
+`model.package_download` 审计（`app.WithPackageProbe`）。
+
+因此：
+
+- 探活用 `GET /healthz`，不要用下载端点；
+- "这个版本能不能下"不要在探测面反复试——命中 403 才说明关着；
+- 下载审计记的是"有人取走了包"，成功取件才有 `model.package_download` 一条。
+
+### 下载相关的限制（本版未解决）
+
+- 详情页的下载按钮**不做能力预判**：开关关着时按钮仍会出现，点下去拿到 403 后隐藏，**刷新后会重新出现**。
+- 非 ASCII 文件名（`Content-Disposition` 的 `filename*=UTF-8''…`）在 headless 浏览器下**未验证**。
+- 包内文件名含 Windows 非法字符/保留名（如 `CON`、`a:b`）时**整包拒绝**：扫描器可能登记成功而下载被拒，
+  这是有意的单向差异（下载侧要产出跨平台可解压的 zip）。

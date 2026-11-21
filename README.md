@@ -48,6 +48,8 @@ bin/ymm serve --sqlite .data/ymm.db --data-dir .data
 | `ymm restore --in x.sql` | 恢复（默认先备份现场） |
 | `ymm user-init` | 创建初始管理员（一次性口令） |
 | `ymm tags-sync --root <路径> [--apply]` | 文件名 ↔ 自定义标签同步（默认预演；会重命名源文件，需先开启该根） |
+| `ymm groups <list\|merge\|split\|rename>` | 模型版本组：列出各组与成员版本号、人工拆/并、改标题（与 `/admin/model-groups` 同一用例） |
+| `ymm backfill-groups [--dry-run] [--batch N] [--limit N]` | 给引入版本组之前入库的模型回填组归属（幂等，可重复执行） |
 
 
 所有命令都需要存储后端：`--db-dsn` / `YMM_DB_DSN`，或 `--sqlite` / `YMM_SQLITE_PATH`。

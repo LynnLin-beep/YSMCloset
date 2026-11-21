@@ -9,6 +9,7 @@
 //	restore    从备份恢复（默认先备份现场；恢复后需重新对账源目录）
 //	user-init  创建初始管理员并打印一次性口令
 //	backfill-groups  回填历史模型的版本组归属（幂等，可重复执行）
+//	groups     手工查看与整理模型版本组（list/merge/split/rename）
 package main
 
 import (
@@ -74,6 +75,8 @@ func main() {
 		err = runMigrateToSQLite(args)
 	case "backfill-groups":
 		err = runBackfillGroups(args)
+	case "groups":
+		err = runGroups(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -92,7 +95,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `用法: ymm <serve|scan|doctor|backup|restore|user-init|migrate-from-sqlite|migrate-to-sqlite|backfill-groups> [flags]
+	fmt.Fprint(os.Stderr, `用法: ymm <serve|scan|doctor|backup|restore|user-init|migrate-from-sqlite|migrate-to-sqlite|tags-sync|backfill-groups|groups> [flags]
 
   serve      启动 Web 服务（默认只监听 127.0.0.1）
   scan       对根目录执行一次对账
@@ -104,6 +107,7 @@ func usage() {
   migrate-to-sqlite    MariaDB → SQLite（回滚路径）
   tags-sync            文件名 ↔ 自定义标签同步（默认预演，--apply 才改文件）
   backfill-groups      回填历史模型的版本组归属（幂等，可重复执行）
+  groups               模型版本组：list 看版本、merge/split 人工拆并、rename 改标题
 
 `)
 }
