@@ -331,3 +331,67 @@ func TestBackfillStatsNotDoubledByTransactionRetry(t *testing.T) {
 		t.Fatalf("回填后组数=%d want 1，实际：%v", len(groups), keysOf(groups))
 	}
 }
+
+// TestBackfillGroupsLimitWithLargeBatchKeepsStats 钉住"达到 --limit 提前结束也要交付统计"。
+//
+// Batch > Limit（含默认 Batch=500 配小 Limit）时，页内在第 Limit 条之后 break 结束；
+// 如果这里写成早退（return nil）跳过循环后的 `stats = s`，会同时坏两件事：
+//   - res.Scanned/Assigned/Detached/Skipped/Failed 全是 0，而 Groups 由组键集合算出、有值，
+//     报告自相矛盾（运维会以为"什么都没处理，却建了组"）；
+//   - 外层 `res.Scanned >= opt.Limit` 永不成立 → --limit 不再限制总量，整库都会被跑完。
+func TestBackfillGroupsLimitWithLargeBatchKeepsStats(t *testing.T) {
+	f := newFixture(t)
+	// 顺序按来源 ID（src-<name>）升序，所以前两个必然是 Alpha/Beta → 两个不同组键。
+	for _, name := range []string{"Alpha_1.0", "Beta_1.0", "Gamma_1.0", "Delta_1.0", "Epsilon_1.0"} {
+		f.seedModel(f.addSource(name, ""))
+	}
+
+	res := f.backfill(BackfillOptions{Batch: 10, Limit: 2})
+
+	if res.Scanned != 2 || res.Assigned != 2 || res.Detached != 0 || res.Skipped != 0 || res.Failed != 0 {
+		t.Fatalf("统计=%+v want scanned=2 assigned=2（Batch>Limit 时提前结束也不得把统计归零）", res)
+	}
+	if res.Groups != 2 {
+		t.Fatalf("涉及的组数=%d want 2", res.Groups)
+	}
+	if got := len(f.groups()); got != 2 {
+		t.Fatalf("库里组数=%d want 2（Limit 之后的来源不得被处理），实际：%v", got, keysOf(f.groups()))
+	}
+}
+
+// TestBackfillGroupsLimitStopsAfterOneBatch 钉住 --limit 的**总量**语义：
+// Batch=2、Limit=1 时只处理 1 个来源就整体停止，不是"每页 1 个、把全库跑一遍"。
+func TestBackfillGroupsLimitStopsAfterOneBatch(t *testing.T) {
+	f := newFixture(t)
+	var firstModel domain.ModelID
+	for i, name := range []string{"Alpha_1.0", "Beta_1.0", "Gamma_1.0", "Delta_1.0", "Epsilon_1.0", "Zeta_1.0"} {
+		id := f.seedModel(f.addSource(name, ""))
+		if i == 0 {
+			firstModel = id
+		}
+	}
+
+	res := f.backfill(BackfillOptions{Batch: 2, Limit: 1})
+
+	if res.Scanned != 1 {
+		t.Fatalf("处理条数=%d want 1（--limit 是整次运行的上限，不是每页上限）", res.Scanned)
+	}
+	if res.Groups != 1 {
+		t.Fatalf("涉及的组数=%d want 1", res.Groups)
+	}
+	// model_groups 行数：Groups().List 会过滤 0 成员组（3c281e5），而本路径的组与成员的
+	// 写入在同一个事务里、组必然有成员，所以这里的条数等于表的行数。
+	groups := f.groups()
+	if len(groups) != 1 {
+		t.Fatalf("库里组数=%d want 1（多出来的组只能是「每页再处理一条」造成的），实际：%v", len(groups), keysOf(groups))
+	}
+	for _, g := range groups {
+		members := f.members(g.ID)
+		if len(members) != 1 {
+			t.Fatalf("组 %s 成员数=%d want 1", g.GroupKey, len(members))
+		}
+		if _, ok := members[firstModel]; !ok {
+			t.Fatalf("组 %s 的成员不是首个来源的模型（实际 %v，want %s）", g.GroupKey, members, firstModel)
+		}
+	}
+}

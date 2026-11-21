@@ -138,7 +138,11 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 			// Limit 是"整次运行"的上限：本页已计入 res 的条数 + 本轮累计。
 			// 重跑时 s 归零、res 不变，判定仍等于真实的累计进度。
 			if opt.Limit > 0 && res.Scanned+s.scanned >= opt.Limit {
-				return nil
+				// 用 break 而不是 return nil：达到上限是**正常结束**，必须走到循环后的
+				// `stats = s`。早退会跳过统计交付——res 全为 0（Groups 却由 key 算出、有值，
+				// 自相矛盾），外层 `res.Scanned >= opt.Limit` 也就永不成立，--limit 退化成
+				// "每页各处理 limit 条"，整库照样被跑完。
+				break
 			}
 			m, err := tx.Models().BySource(ctx, src.ID)
 			switch {
@@ -183,6 +187,8 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 			}
 		}
 		// 成功离开回调前交付本轮统计：赋值不是自增，重跑时用新的一轮覆盖。
+		// **所有**成功路径都必须经过这里（包括达到 --limit 的提前结束，它用 break 而不是
+		// return），否则统计会被静默归零——见上面 Limit 判定处的注释。
 		stats = s
 		return nil
 	})

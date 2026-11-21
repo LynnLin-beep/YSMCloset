@@ -570,10 +570,14 @@ bin/ymm groups list | head
 - `--batch N`：一个事务写多少条来源（默认 500）。`--limit N`：本次最多处理多少个模型，
   **每次运行都从最小来源 ID 重新开始**，不会续跑到表尾——它用于"先看前 N 条的效果"。
 - `--json` 给脚本用（`dryRun/scanned/assigned/detached/groups/skipped/failed/durationMs/interrupted`）。
-  **无论成功还是中断，结果都是 stdout 上的**一条** JSON**（没有中文前缀行）；中断只体现在
-  `interrupted: true` 上，脚本据此判断这次有没有跑完。stderr 只有一行错误
-  （`ymm backfill-groups: <err>`），所以可以直接写
-  `bin/ymm backfill-groups --json >stats.json 2>err.log`（或 `--json 2>/dev/null >stats.json`）再 `jq`。
+  命令**跑起来之后**，无论成功还是中断，结果 JSON 都只出现在 stdout（一条文档、没有中文前缀行；
+  中断只体现在 `interrupted: true`），所以 `bin/ymm backfill-groups --json >stats.json 2>err.log`
+  （或 `--json 2>/dev/null >stats.json`）这条管道成立，`jq` 只需读 stdout。
+  但 stderr 不是"只有一行错误"那么干净：它是**诊断流**，除 main 的错误行
+  （`ymm backfill-groups: <err>`）外，`slog` 的 warning（组键推导失败、单个模型分组失败）也会落在这里。
+  另有**跑之前**就失败的路径（`--batch/--limit` 取值不合法、DSN/存储装配失败）：那种情况**没有** JSON，
+  只有 stderr 的错误行。脚本要按"先看退出码 → 再看 `interrupted`/`failed` → 最后才解析 stdout"的顺序判断，
+  不要假设"stdout 一定有 JSON"或"stderr 只有一行"。
   非 `--json` 时人读统计落 stdout（中断时标题为「回填统计（部分）」）、中断说明落 stderr。
   有模型分组失败（`failed > 0`）时退出码非零：定时脚本不要把它当成功。
 - **回填后请重拉第一页**：回填只写派生列（`group_id/version_label/version_sort`），
