@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -350,3 +351,83 @@ func facetCount(counts []domain.FacetCount, id domain.TagID) int {
 }
 
 func minutes(n int) time.Duration { return time.Duration(n) * time.Minute }
+
+// TestHasAnyGroupProbe 钉住探测 SQL 本身：空库/无组库为 false，一旦有行带 group_id 即为 true。
+//
+// 这条探测决定默认模式走收敛还是逐版本（见 search.go 的 hasAnyGroup）：
+// 反过来（有组却返回 false）会让同组多个版本各自成行；正过去错（无组却返回 true）
+// 只是白付聚合代价、结果仍对——但两个方向都用例钉住更省心。
+func TestHasAnyGroupProbe(t *testing.T) {
+	f := newSearchFixture(t) // 该 fixture 从不调 AssignGroup：整个库没有组
+	ctx := context.Background()
+	repo := &modelRepo{q: f.db.sql}
+
+	if got, err := repo.hasAnyGroup(ctx); err != nil {
+		t.Fatalf("hasAnyGroup (empty): %v", err)
+	} else if got {
+		t.Fatal("hasAnyGroup = true on a catalog without groups")
+	}
+
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, f.m1, "probe group", "Probe", "1.0", 1_000_000_000_000, testNow)
+	}); err != nil {
+		t.Fatalf("AssignGroup: %v", err)
+	}
+
+	if got, err := repo.hasAnyGroup(ctx); err != nil {
+		t.Fatalf("hasAnyGroup (after assign): %v", err)
+	} else if !got {
+		t.Fatal("hasAnyGroup = false after a model was assigned to a group")
+	}
+}
+
+// TestSearchWithoutGroupsMatchesUngrouped 钉住「库里没有任何组时，默认（收敛）模式与
+// 逐版本模式逐字段相同」。
+//
+// 为什么必须一样：入口的探测（hasAnyGroup）在无组时直接把默认模式改走逐版本快路径
+// ——那是恒等变换的等价替换（T11 的性能裁决）。若哪天有人把这条快路径改成"少算一点"
+// （例如顺手跳过分面），这里会立刻红。
+func TestSearchWithoutGroupsMatchesUngrouped(t *testing.T) {
+	f := newSearchFixture(t) // 整个库没有组：收敛是恒等变换
+	vis := f.vis()
+
+	def := f.search(t, vis, domain.SearchSpec{Limit: 10})
+	ung := f.search(t, vis, domain.SearchSpec{Limit: 10, Ungrouped: true})
+
+	if len(def.Items) == 0 {
+		t.Fatal("fixture has no visible models")
+	}
+	if len(def.Items) != len(ung.Items) {
+		t.Fatalf("items = %d vs %d (default vs ungrouped)", len(def.Items), len(ung.Items))
+	}
+	for i := range def.Items {
+		if !reflect.DeepEqual(def.Items[i], ung.Items[i]) {
+			t.Fatalf("items[%d] differ:\n default   = %+v\n ungrouped = %+v", i, def.Items[i], ung.Items[i])
+		}
+	}
+	if !reflect.DeepEqual(def.Facets, ung.Facets) {
+		t.Fatalf("facets differ:\n default   = %+v\n ungrouped = %+v", def.Facets, ung.Facets)
+	}
+	if def.TotalEstimate != ung.TotalEstimate {
+		t.Fatalf("total = %d vs %d (default vs ungrouped)", def.TotalEstimate, ung.TotalEstimate)
+	}
+
+	// 无组时每行自成一组：组键是 model:<id>、versionCount 恰好 1（这也是"收敛恒等"的
+	// 直接表述，顺带证明默认模式确实没把两行并成一行）。
+	for _, it := range def.Items {
+		if want := "model:" + string(it.ID); it.GroupKey != want {
+			t.Fatalf("%s groupKey = %q, want %q", it.ID, it.GroupKey, want)
+		}
+		if it.VersionCount != 1 {
+			t.Fatalf("%s versionCount = %d, want 1 (no groups in the catalog)", it.ID, it.VersionCount)
+		}
+	}
+
+	// 关键词 / 分面筛选路径同样要一致（它们各自走一次 visibleSetSQL）。
+	kw := domain.SearchSpec{PrefixTerms: []string{"mik"}, Limit: 10}
+	kwUng := domain.SearchSpec{PrefixTerms: []string{"mik"}, Limit: 10, Ungrouped: true}
+	if a, b := f.search(t, vis, kw), f.search(t, vis, kwUng); !reflect.DeepEqual(a.Items, b.Items) ||
+		!reflect.DeepEqual(a.Facets, b.Facets) || a.TotalEstimate != b.TotalEstimate {
+		t.Fatalf("keyword path differs:\n default   = %+v\n ungrouped = %+v", a, b)
+	}
+}

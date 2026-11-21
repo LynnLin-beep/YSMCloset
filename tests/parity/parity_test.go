@@ -1310,3 +1310,165 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 		}
 	}
 }
+
+// noGroupSnap 是「库里没有任何组」这一场景的行为快照。
+type noGroupSnap struct {
+	// Default / Ungrouped 是按返回顺序串接的 modelRowString（见 modelRowString）。
+	Default   string
+	Ungrouped string
+	Facets    map[string]map[string]int
+	Total     int
+}
+
+// TestNoGroupCatalogParity 钉住「库里没有任何版本组时」两个后端的行为。
+//
+// 为什么单列一个用例：检索入口在"全库没有组"时会跳过收敛（T11 的性能裁决，见
+// internal/persistence/sqlite/search.go 的 hasAnyGroup）。无组时收敛是恒等变换
+// ——每行自成一组、versionCount 恒 1、组键都是 model:<id>——但"恒等"必须由测试证明：
+// 少算/多算收敛字段、分面口径变化、两个后端谁只改了一半，都会在这里红。
+//
+// 现有（有组的）seed 覆盖的是收敛路径本身；这里用一份**全新、无组**的数据集，
+// 因此不受 runScenario 的种子影响。
+func TestNoGroupCatalogParity(t *testing.T) {
+	backends := openBackends(t)
+
+	run := func(t *testing.T, store app.Store) noGroupSnap {
+		t.Helper()
+		ctx := context.Background()
+		base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+		// 种子：3 个已发布模型、互不分组；两个 author 标签让分面有内容。
+		if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			if err := tx.Roots().Create(ctx, domain.Root{
+				ID: "root_ng", Path: "/nogroup", Label: "ng", Enabled: true, CreatedAt: base,
+			}); err != nil {
+				return err
+			}
+			for _, tg := range []domain.Tag{
+				{ID: "tag_ng_a", Type: domain.TagAuthor, Name: "Alpha", Canonical: "alpha"},
+				{ID: "tag_ng_b", Type: domain.TagAuthor, Name: "Beta", Canonical: "beta"},
+			} {
+				if err := tx.Tags().Create(ctx, tg); err != nil {
+					return err
+				}
+			}
+			seeds := []struct {
+				key   string
+				name  string
+				tags  []domain.TagID
+				stamp int
+			}{
+				{"alpha", "Alpha Model", []domain.TagID{"tag_ng_a"}, 0},
+				{"beta", "Beta Model", []domain.TagID{"tag_ng_a"}, 1},
+				{"gamma", "Gamma Model", []domain.TagID{"tag_ng_b"}, 2},
+			}
+			for _, s := range seeds {
+				at := base.Add(time.Duration(s.stamp) * time.Second)
+				srcID := domain.SourceID("src_ng_" + s.key)
+				if _, err := tx.Sources().Upsert(ctx, domain.Source{
+					ID: srcID, RootID: "root_ng", RelPath: s.key, FileKind: domain.FileDir,
+					Status: domain.SourceActive, Generation: 1, ScanGeneration: 1,
+					ContentDigest: "digest-ng-" + s.key, CreatedAt: at, UpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				modelID := domain.ModelID("mdl_ng_" + s.key)
+				if _, err := tx.Models().Create(ctx, domain.Model{
+					ID: modelID, SourceID: srcID, DisplayName: s.name,
+					SearchKey: search.SearchKey(s.name), State: domain.ModelPendingReview,
+					RowVersion: 1, CreatedAt: at, UpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				if _, err := tx.Models().PatchMetadata(ctx, modelID, 1,
+					domain.MetadataPatch{AddTags: s.tags}, at); err != nil {
+					return err
+				}
+				revID := domain.RevisionID("rev_ng_" + s.key)
+				if err := tx.Revisions().Create(ctx, domain.ModelRevision{
+					RevisionSummary: domain.RevisionSummary{
+						ID: revID, ModelID: modelID, Generation: 1,
+						Capability: domain.CapabilitySet{Indexed: domain.CapabilityOK, Static: domain.CapabilityUnavailable, Wheel: domain.CapabilityUnavailable},
+						CreatedAt:  at,
+					},
+					InputDigest: "digest-ng-" + s.key,
+				}); err != nil {
+					return err
+				}
+				if err := tx.Models().SetState(ctx, modelID, domain.ModelPublished, &revID, nil, at); err != nil {
+					return err
+				}
+				// 有意**不**调 AssignGroup：整个库没有任何组。
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("no-group seed: %v", err)
+		}
+
+		vis := domain.VisibilityFilter{UserID: "u-ng", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+		collect := func(spec domain.SearchSpec) (string, map[string]map[string]int, int) {
+			t.Helper()
+			var (
+				rows   []string
+				facets map[string]map[string]int
+				total  int
+			)
+			if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				res, err := tx.Models().SearchVisible(ctx, vis, spec)
+				if err != nil {
+					return err
+				}
+				for _, it := range res.Items {
+					rows = append(rows, modelRowString(it))
+				}
+				facets = map[string]map[string]int{}
+				for _, ft := range domain.FacetTypes {
+					m := map[string]int{}
+					for _, fc := range res.Facets.ForType(ft) {
+						m[string(fc.TagID)] = fc.Count
+					}
+					facets[string(ft)] = m
+				}
+				total = res.TotalEstimate
+				return nil
+			}); err != nil {
+				t.Fatalf("no-group search: %v", err)
+			}
+			return strings.Join(rows, " > "), facets, total
+		}
+
+		defRows, defFacets, defTotal := collect(domain.SearchSpec{Limit: 10})
+		ungRows, _, _ := collect(domain.SearchSpec{Limit: 10, Ungrouped: true})
+		return noGroupSnap{Default: defRows, Ungrouped: ungRows, Facets: defFacets, Total: defTotal}
+	}
+
+	snaps := map[string]noGroupSnap{}
+	for _, b := range backends {
+		snaps[b.name] = run(t, b.store)
+	}
+
+	// 1) 无组库上，默认模式必须与逐版本模式逐字段相同（含 versionCount=1）。
+	sqliteSnap := snaps["sqlite"]
+	if sqliteSnap.Default == "" {
+		t.Fatal("no-group catalog returned no rows")
+	}
+	if sqliteSnap.Default != sqliteSnap.Ungrouped {
+		t.Fatalf("默认（收敛）与逐版本在无组库上不一致：\n default   = %s\n ungrouped = %s",
+			sqliteSnap.Default, sqliteSnap.Ungrouped)
+	}
+	for _, row := range splitRows(sqliteSnap.Default) {
+		if row[1] != "model:"+row[0] {
+			t.Fatalf("row %v: groupKey 应为 model:<id>（全库无组）", row)
+		}
+		if row[5] != "1" {
+			t.Fatalf("row %v: versionCount = %s, want 1（每行自成一组）", row, row[5])
+		}
+	}
+
+	// 2) 两个后端在无组库上的默认结果必须一致。
+	if !reflect.DeepEqual(snaps["sqlite"], snaps["mariadb"]) {
+		aj, _ := json.Marshal(snaps["sqlite"])
+		bj, _ := json.Marshal(snaps["mariadb"])
+		t.Fatalf("无组库上 sqlite 与 mariadb 不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
+	}
+}

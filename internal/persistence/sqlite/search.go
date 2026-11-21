@@ -90,6 +90,30 @@ func collapsedGroupsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, ski
 	return b.String(), args
 }
 
+// hasAnyGroup 报告库里是否**存在任何**版本组（即有没有 models.group_id 非空的行）。
+//
+// 为什么需要这次探测（T11 实测的性能裁决）：收敛（按组聚合 + 主键回表）在"库里还没有
+// 任何组"时是**恒等变换**——每行的组键都是 `model:<id>`，每组恰好一行，
+// version_count 恒为 1——但代价不是恒等变换：同一请求里列表/计数/分面各算一次派生表，
+// 每次都要全扫可见集再分组，`ORDER BY updated_at LIMIT` 因此失去提前停止能力
+// （MariaDB 侧 20k 无组模型实测：默认收敛模式 p95 920–1074 ms，逐版本 143.6 ms）。
+//
+// 所以入口先做一次 EXISTS：整个库一个组都没有时直接走逐版本路径，结果逐字段不变。
+// 探测与后续查询在**同一个事务**里（SearchVisible 只经由 Tx 调用），所以"此刻没有组"
+// 这个判断与随后的结果集是同一快照，不会出现"探测 false 但查询时已有组"的错位。
+//
+// 走什么索引：`(group_id, version_sort)`（迁移 0006 的 idx_models_group_version）。
+// SQLite 对 `WHERE group_id IS NOT NULL LIMIT 1` 可以用该索引做"从非 NULL 端往前找一行"，
+// 见 task-4-report 里贴的 EXPLAIN QUERY PLAN。
+func (r *modelRepo) hasAnyGroup(ctx context.Context) (bool, error) {
+	var exists int
+	if err := r.q.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL LIMIT 1)`).Scan(&exists); err != nil {
+		return false, fmt.Errorf("sqlite: probe model groups: %w", err)
+	}
+	return exists != 0, nil
+}
+
 // visibleSetSQL 构造「可见集（默认按组收敛）」派生表，返回含外层括号的 SQL 与参数。
 //
 // 收敛语义（ADR 0003 §3、设计稿 §4.1；与 MariaDB 版同一条）：
@@ -101,10 +125,10 @@ func collapsedGroupsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, ski
 //   - summary：收敛 → 按 rep_id 主键回表取整行；
 //   - id-only：只投影 rep_id，计数与分面用它，省掉回表与模型/组/版本三次 JOIN。
 //
-// spec.Ungrouped 为真时**完全不加收敛**（逐版本返回，兼容 ?grouped=false）：形状与
-// 改动前的查询一致（ORDER BY updated_at + LIMIT 可提前停止），version_count 固定为 1
-// ——逐版本模式下每行就是它自己，收敛信息没有意义，为它多扫一遍全量可见集不值得
-// （与 MariaDB 版同一取舍，T4 必须照抄，否则 parity 的 versionCount 会不一致）。
+// spec.Ungrouped 为真时**完全不加收敛**（逐版本返回，兼容 ?grouped=false，也用于
+// "库里没有任何组"的情况，见 SearchVisible 的探测）：形状与改动前的查询一致
+// （ORDER BY updated_at + LIMIT 可提前停止），version_count 固定为 1——逐版本模式下
+// 每行就是它自己，收敛信息没有意义，为它多扫一遍全量可见集不值得。
 func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *domain.TagType, opts visibleSetOpts) (string, []any) {
 	if spec.Ungrouped {
 		where, args := searchWhere(vis, spec, skip)
@@ -153,9 +177,22 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 //   - 分面筛选：同一类型多选为 OR，类型之间为 AND。
 //   - 分面计数忽略自身分面的筛选，保留关键词与其他分面，且只统计可见集合。
 //   - 默认按组收敛（同组只出代表版本，见 visibleSetSQL）；spec.Ungrouped 时逐版本。
+//   - 库里一个组都没有时**不收敛**（探测见 hasAnyGroup）：那是恒等变换，白付三次聚合。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
+	// 一次探测，三处共用：下面的列表/计数/分面都会用这份 spec，所以探测只做一次。
+	// 无组时把 spec.Ungrouped 置真 = 走与 ?grouped=false 完全相同的快路径
+	// （每行自成一组、versionCount 恒 1、组键都是 model:<id>，逐字段等价）。
+	grouped, err := r.hasAnyGroup(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !grouped {
+		// spec 是值类型，这里改的是本地副本：不改调用方的 SearchSpec，也不改契约。
+		spec.Ungrouped = true
+	}
+
 	limit := normalizeLimit(spec.Limit)
 	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{summary: true})
 
