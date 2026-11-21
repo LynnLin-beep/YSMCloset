@@ -142,11 +142,14 @@ func (a *App) resolvePackage(ctx context.Context, p domain.Principal, modelID do
 			}
 			return err
 		}
-		// 根被整体停用后，其内容既不参与对账也不该继续对外提供（按"源不可用"报）；
-		// 根下载开关则是第二道**下载**收紧，报 DOWNLOAD_DISABLED。
+		// 根级的两道"不允许"统一走 DOWNLOAD_DISABLED（403），与全局开关同码同状态：
+		// 语义是"这里不提供下载"，而不是"资源状态冲突"（409 专指状态不允许，
+		// 例如版本未发布 / 来源非 active）。
+		//   - root.Enabled=false：根被整体停用，其内容既不参与对账也不该继续对外提供；
+		//   - root.DownloadEnabled=false：二道收紧（设计稿 §6）。
 		// 前者是本任务在 brief 之外补的一条收紧，见任务报告的"偏差"一节。
 		if !root.Enabled {
-			return domain.ErrConflict
+			return domain.ErrForbidden
 		}
 		if !root.DownloadEnabled {
 			return domain.ErrForbidden

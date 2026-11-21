@@ -16,8 +16,16 @@ import (
 //   - 一旦调用 WriteHeader 就不能再改成错误响应（半截 zip 比 500 更难排查），
 //     所以"是否允许下载/包多大"必须由 OpenPackage 在返回流之前决定；
 //   - 具体错误码集中在本文件（先例：errDuplicateVersion）：下载用例里的
-//     ErrConflict 只有"源不可用"一种含义，ErrForbidden 只有"下载未开启"一种含义，
-//     在这里翻译成稳定码不会与其它用例的 409/403 混淆。
+//     ErrConflict 只有"源状态不可用"一种含义，ErrForbidden 只有"下载未开启"
+//     （全局开关、根级开关、根停用）一种含义，在这里翻译成稳定码不会与其它用例
+//     的 409/403 混淆。
+//
+// 已知代价（fix round 1 裁决：保持现状、不额外优化）：
+//   - Go 1.22+ 的方法+路径路由里 "GET" 同时匹配 HEAD，因此 HEAD 请求也会触发
+//     完整打包（大目录 = 数十秒 CPU + 一份临时磁盘），随后响应体被 net/http 丢弃。
+//     这不影响安全，只影响资源占用；若要优化，应显式注册 HEAD 并返回 405。
+//   - 并发下载不设全局临时磁盘配额：N 个并发就是 N 份临时 zip，
+//     运维约束写进 runbook（Task 11），不在代码里加隐式限流。
 func (s *server) downloadPackage(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principal(w, r)
 	if !ok {

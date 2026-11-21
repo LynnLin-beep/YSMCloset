@@ -180,8 +180,14 @@ paths:
         目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径），
         不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。
         任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。
-        注意：当前可见性谓词已包含「已发布 + 来源 active」，因此未发布与来源 missing
-        的版本与"不存在"同形（404），409 只在"可见但源已不可用（如根被停用）"时出现。
+        错误语义（对外契约）：
+        - 不可见 / 未发布 / 来源不活跃一律 **404**（不可见即不存在，不泄露评审阶段）；
+        - 下载未开启（全局开关或根级开关关闭、根已停用）一律 **403 DOWNLOAD_DISABLED**，
+          语义是"这里不提供下载"，不是状态冲突；
+        - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**；
+        - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。
+        HEAD 请求会与 GET 一样触发完整打包（Go 1.22+ 的 GET 路由同时匹配 HEAD），
+        这是已知代价，暂不做额外优化。
       responses:
         '200':
           description: 源包字节流（单文件直传，或目录现场打包的 zip）
@@ -201,17 +207,25 @@ paths:
               schema: { type: string, format: binary }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403':
-          description: 下载未开启（全局开关或根开关关闭），code = DOWNLOAD_DISABLED
+          description: >-
+            下载未开启（全局开关关闭、根级开关 roots.download_enabled 关闭、或根已停用），
+            code = DOWNLOAD_DISABLED。语义是"这里不提供下载"，不是状态冲突。
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '404':
-          description: 不可见、不存在，或目标路径未通过路径守卫（含符号链接与根外路径）
+          description: >-
+            不可见、不存在、未发布或来源不活跃（与"不存在"同形），
+            或目标路径未通过路径守卫（根外、符号链接、非普通文件或目录、目标消失）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '409':
-          description: 源不可用（版本未发布、来源非 active、根已停用），code = SOURCE_UNAVAILABLE
+          description: >-
+            源状态不可用（版本未发布 / 来源非 active），code = SOURCE_UNAVAILABLE。
+            当前可见性谓词（published + 来源 active + ACL）已把这两项折进可见性，
+            因此对现有适配器实际表现为 404；保留此码给只做 ACL 判定的适配器，
+            用例层（app.OpenPackage）仍按此语义返回。
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

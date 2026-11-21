@@ -138,9 +138,11 @@ func TestOpenPackageGuardMatrix(t *testing.T) {
 			want:    domain.ErrForbidden,
 		},
 		{
+			// 根级"不允许"与全局开关同码（DOWNLOAD_DISABLED / 403），不是 409：
+			// 409 专指资源状态（未发布 / 来源非 active）。
 			name:    "root disabled",
 			breakIt: func(t *testing.T, f *downloadFixture) { f.ta.roots.byID[f.root].Enabled = false },
-			want:    domain.ErrConflict,
+			want:    domain.ErrForbidden,
 		},
 		{
 			name:    "rel path traversal",

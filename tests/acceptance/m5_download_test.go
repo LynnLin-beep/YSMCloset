@@ -370,7 +370,8 @@ func TestPackageDownloadInvisibleReturns404(t *testing.T) {
 //	等于给任何登录用户一个探测待审模型的侧信道——比少一个 409 危险得多。
 //
 // 用例层的守卫顺序（含 409 分支）由 internal/app/download_test.go 用 ACL-only 的
-// 假件逐条锁定；HTTP 侧可达的 409（根被停用）见 TestPackageDownloadRootDisabledReturns409。
+// 假件逐条锁定；HTTP 侧"根级不允许"统一是 403 DOWNLOAD_DISABLED
+// （见 TestPackageDownloadRootDisabledReturns403 / TestPackageDownloadRootSwitchReturns403）。
 // 详见任务报告「与 brief/裁决的偏差」。
 
 // TestPackageDownloadUnpublishedReturns404 断言未发布版本不可下载（当前语义：404）。
@@ -412,12 +413,14 @@ func TestPackageDownloadSourceMissingReturns404(t *testing.T) {
 	}
 }
 
-// TestPackageDownloadRootDisabledReturns409 是 HTTP 侧**可达**的 409：
-// 版本已发布、来源 active（因此可见），但所在的根被整体停用 → 409 SOURCE_UNAVAILABLE。
+// TestPackageDownloadRootDisabledReturns403：版本已发布、来源 active（因此可见），
+// 但所在的根被整体停用 → 403 DOWNLOAD_DISABLED。
 //
-// 这条同时证明 409 的对外码不是通用 CONFLICT：classify 里 SOURCE_UNAVAILABLE
-// 排在 domain.ErrConflict 之前（与 DUPLICATE_VERSION 同一个套路）。
-func TestPackageDownloadRootDisabledReturns409(t *testing.T) {
+// 裁决（fix round 1）：根级的两道"不允许"（根停用、根下载开关关闭）与全局开关同码，
+// 都是 403 DOWNLOAD_DISABLED——语义是"这里不提供下载"，而不是"资源状态冲突"。
+// 409 SOURCE_UNAVAILABLE 只留给"可见但源的状态不允许"（用例层守卫，HTTP 侧因可见性
+// 谓词折叠而表现为 404，见上面的说明）。
+func TestPackageDownloadRootDisabledReturns403(t *testing.T) {
 	e := newDownloadEnv(t, true, 0)
 	e.seedAdmin(t)
 	admin := e.login("admin", "admin-password-123")
@@ -438,9 +441,9 @@ func TestPackageDownloadRootDisabledReturns409(t *testing.T) {
 	}
 
 	r := admin.Do(http.MethodGet, "/api/v1/models/"+string(modelID)+"/package", nil)
-	r.mustStatus(t, http.StatusConflict, "根已停用")
-	if code := apiErrorCode(t, r); code != "SOURCE_UNAVAILABLE" {
-		t.Fatalf("code=%q want SOURCE_UNAVAILABLE（不能落到通用 CONFLICT）", code)
+	r.mustStatus(t, http.StatusForbidden, "根已停用")
+	if code := apiErrorCode(t, r); code != "DOWNLOAD_DISABLED" {
+		t.Fatalf("code=%q want DOWNLOAD_DISABLED（根级不允许与全局开关同码）", code)
 	}
 }
 
