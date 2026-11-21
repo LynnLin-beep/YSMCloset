@@ -175,6 +175,11 @@ func (a *App) resolvePackage(ctx context.Context, p domain.Principal, modelID do
 		}
 		// Detail 已经内含"不存在与不可见同形"：失败即 404，不再分类，避免侧信道。
 		model, err := tx.Models().Detail(ctx, vis, modelID)
+		if vs, vErr := tx.Models().Versions(ctx, vis, modelID); vErr == nil && len(vs) > 0 {
+			if m2, dErr := tx.Models().Detail(ctx, vis, vs[0].ModelID); dErr == nil {
+				model = m2
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -558,6 +563,7 @@ func (a *App) collectPackageEntries(ctx context.Context, root *os.Root, rel, bas
 	}
 	return entries, total, nil
 }
+
 // cleanPackageRel 校验来源 rel_path 是"根内相对路径"，返回原值（不改写落盘路径）。
 //
 // 规则以 internal/scanner 的 validName/validRelPath 为底，**再加** Windows 非法形态
