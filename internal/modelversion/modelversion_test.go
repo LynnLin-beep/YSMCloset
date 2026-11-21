@@ -1,32 +1,38 @@
 package modelversion
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseRecognizesExplicitVersions(t *testing.T) {
 	p := DefaultPolicy()
 	cases := []struct {
+		name    string
 		base    string
 		title   string
 		label   string
 		sortKey int64
 		has     bool
 	}{
-		{"初音_未来_1.0.ysm", "初音_未来", "1.0", 1_000_000_000_000, true},
-		{"初音_未来_1.10.ysm", "初音_未来", "1.10", 1_000_010_000_000, true},
-		{"初音_未来_1.9.zip", "初音_未来", "1.9", 1_000_009_000_000, true},
-		{"Miku_v2", "Miku", "v2", 2_000_000_000_000, true},
-		{"Miku_VER3.1.4", "Miku", "VER3.1.4", 3_000_001_000_004, true},
-		{"模型 2.10", "模型", "2.10", 2_000_010_000_000, true},
-		{"初音_未来 002", "初音_未来 002", "", 0, false},
-		{"初音未来", "初音未来", "", 0, false},
-		{"1.0.ysm", "1.0", "", 0, false}, // 整名即版本 → 不分组（见 ledger 冲突①）
+		// sortKey 期望值 = major*1e12 + minor*1e6 + patch（段宽 1e6，见 SortKey 注释）。
+		{"显式两位版本+扩展名", "初音_未来_1.0.ysm", "初音_未来", "1.0", 1_000_000_000_000, true},
+		{"小数位按数值比较", "初音_未来_1.10.ysm", "初音_未来", "1.10", 1_000_010_000_000, true},
+		{"另一位小数", "初音_未来_1.9.zip", "初音_未来", "1.9", 1_000_009_000_000, true},
+		{"v 前缀单段", "Miku_v2", "Miku", "v2", 2_000_000_000_000, true},
+		{"ver 前缀三段", "Miku_VER3.1.4", "Miku", "VER3.1.4", 3_000_001_000_004, true},
+		{"空格分隔", "模型 2.10", "模型", "2.10", 2_000_010_000_000, true},
+		{"纯整数编号不算版本", "初音_未来 002", "初音_未来 002", "", 0, false},
+		{"无版本词元", "初音未来", "初音未来", "", 0, false},
+		{"整名即版本", "1.0.ysm", "1.0", "", 0, false}, // 整名即版本 → 不分组（见 ledger 冲突①）
 	}
-	// sortKey 期望值 = major*1e12 + minor*1e6 + patch（段宽 1e6，见 SortKey 注释）。
 	for _, c := range cases {
-		got := Parse(p, c.base)
-		if got.Title != c.title || got.VersionLabel != c.label || got.VersionSort != c.sortKey || got.HasVersion != c.has {
-			t.Fatalf("Parse(%q) = %+v, want title=%q label=%q sort=%d has=%v", c.base, got, c.title, c.label, c.sortKey, c.has)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			got := Parse(p, c.base)
+			if got.Title != c.title || got.VersionLabel != c.label || got.VersionSort != c.sortKey || got.HasVersion != c.has {
+				t.Fatalf("Parse(%q) = %+v, want title=%q label=%q sort=%d has=%v", c.base, got, c.title, c.label, c.sortKey, c.has)
+			}
+		})
 	}
 }
 
@@ -66,14 +72,16 @@ func TestParseRejectsTrailingJunk(t *testing.T) {
 // 因此这类名称按普通名称处理，宁可少分组也不能造出空组键。
 func TestParseNeverProducesEmptyTitle(t *testing.T) {
 	p := DefaultPolicy()
-	for _, base := range []string{"_1.0.ysm", "-v2", " 2.10"} {
-		got := Parse(p, base)
-		if got.HasVersion {
-			t.Fatalf("Parse(%q) 不应识别为版本：%+v", base, got)
-		}
-		if got.Title == "" || got.GroupKey == "" {
-			t.Fatalf("Parse(%q) 产生空标题或空组键：%+v", base, got)
-		}
+	for _, base := range []string{"_1.0.ysm", "-v2", " 2.10", "__"} {
+		t.Run(base, func(t *testing.T) {
+			got := Parse(p, base)
+			if got.HasVersion {
+				t.Fatalf("Parse(%q) 不应识别为版本：%+v", base, got)
+			}
+			if got.Title == "" || got.GroupKey == "" {
+				t.Fatalf("Parse(%q) 产生空标题或空组键：%+v", base, got)
+			}
+		})
 	}
 }
 
@@ -83,6 +91,124 @@ func TestParseTreatsTabAsSeparator(t *testing.T) {
 	got := Parse(DefaultPolicy(), "模型\t1.0")
 	if !got.HasVersion || got.Title != "模型" || got.VersionLabel != "1.0" {
 		t.Fatalf("tab 分隔应识别为版本：%+v", got)
+	}
+}
+
+// I1：全角空格（U+3000）与全角 ASCII（U+FF01–U+FF5E）必须先折成 ASCII 再解析。
+//
+// 导出工具经常把 "模型 1.0" 写成 "模型　1.0"（U+3000）：不做宽度归一，
+// 同一个模型会因为一个空格宽度不同而被拆成两个组（Parse 返回 HasVersion=false，
+// 组键变成 "模型_1.0"）。全角数字 １.０ 同理。
+//
+// 宽度归一必须自己做，不能用 textnorm.Normalize——它会 casefold，
+// 标题就丢大小写（"Ｍｉｋｕ" 会变成 "miku" 而不是 "Miku"）。
+func TestParseNormalizesWidth(t *testing.T) {
+	p := DefaultPolicy()
+	ascii := Parse(p, "模型 1.0")
+
+	cases := []struct {
+		name  string
+		base  string
+		title string
+		label string
+	}{
+		// \u3000 = 全角空格
+		{"全角空格分隔", "模型\u30001.0", "模型", "1.0"},
+		// \uFF11\uFF0E\uFF10 = 全角 "1.0"（含全角句点 U+FF0E）
+		{"全角数字与句点", "模型_\uFF11\uFF0E\uFF10", "模型", "1.0"},
+		{"全角字母保留大小写", "Ｍｉｋｕ_v2", "Miku", "v2"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := Parse(p, c.base)
+			if !got.HasVersion {
+				t.Fatalf("Parse(%q) 应识别为版本：%+v", c.base, got)
+			}
+			if got.Title != c.title || got.VersionLabel != c.label {
+				t.Fatalf("Parse(%q) = %+v, want title=%q label=%q", c.base, got, c.title, c.label)
+			}
+		})
+	}
+
+	if got := Parse(p, "模型\u30001.0"); got.GroupKey != ascii.GroupKey {
+		t.Fatalf("全角空格版本与半角版本必须同组：%q vs %q", got.GroupKey, ascii.GroupKey)
+	}
+}
+
+// I2：标题必须裁掉尾部**所有**分隔符，而不只是最后一个。
+// "模型 -1.0" 与 "模型_ 1.0" 的分隔符是连续的，只裁一个会把另一个留在标题里，
+// 用户会在列表里看到 "模型 " / "模型_" 这种带尾随符号的标题。
+func TestParseTitleHasNoTrailingSeparator(t *testing.T) {
+	p := DefaultPolicy()
+	cases := []struct {
+		base  string
+		label string
+	}{
+		{"模型 -1.0", "1.0"},
+		{"模型_ 1.0", "1.0"},
+		{"模型-  1.0", "1.0"},
+		{"模型_-\t1.0", "1.0"},
+	}
+	for _, c := range cases {
+		t.Run(c.base, func(t *testing.T) {
+			got := Parse(p, c.base)
+			if !got.HasVersion || got.VersionLabel != c.label {
+				t.Fatalf("Parse(%q) 应识别为版本 %q：%+v", c.base, c.label, got)
+			}
+			if got.Title != "模型" || got.GroupKey != "模型" {
+				t.Fatalf("Parse(%q) 标题残留分隔符：title=%q groupKey=%q", c.base, got.Title, got.GroupKey)
+			}
+			if strings.TrimRightFunc(got.Title, isSeparator) != got.Title {
+				t.Fatalf("Parse(%q) 标题仍以分隔符结尾：%q", c.base, got.Title)
+			}
+		})
+	}
+}
+
+// NormalizeTitle 的三件事：连续分隔符折叠成单个 "_"、首尾分隔符裁掉、大小写折叠。
+// 大小写折叠只影响组键，不影响 Title（Title 保留原文大小写）。
+func TestNormalizeTitle(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"初音  未来", "初音_未来"},       // 连续空格
+		{"初音__未来", "初音_未来"},       // 连续下划线
+		{"初音 - \t未来", "初音_未来"},    // 混合分隔符
+		{"- 初音 -- 未来 -", "初音_未来"}, // 首尾都要裁
+		{"__初音未来__", "初音未来"},      // 首尾下划线
+		{"Miku", "miku"},          // casefold
+		{"ＭＩＫＵ", "miku"},          // 全角 + casefold（textnorm 的 NFKC）
+		{"", ""},                  // 空串
+	}
+	for _, c := range cases {
+		t.Run(c.in, func(t *testing.T) {
+			if got := NormalizeTitle(c.in); got != c.want {
+				t.Fatalf("NormalizeTitle(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
+	}
+}
+
+// MaxLabelLen 必须是生效的边界，而且是策略可调的：
+// 16 字符的版本词元认得，17 字符不认（长度上限先于数字解析生效，与段数/位数无关）。
+func TestMaxLabelLenBoundary(t *testing.T) {
+	p := DefaultPolicy()
+	if p.MaxLabelLen != 16 {
+		t.Fatalf("默认 MaxLabelLen 变了：%d", p.MaxLabelLen)
+	}
+	// 6+1+5+1+3 = 16 个字符，恰好等于上限。
+	if got := Parse(p, "模型_123456.12345.123"); !got.HasVersion || got.VersionLabel != "123456.12345.123" {
+		t.Fatalf("恰好 16 字符的标签应被识别：%+v", got)
+	}
+	// 6+1+6+1+3 = 17 个字符：段数与每段位数都合法，只有长度越界，必须拒绝。
+	over := "模型_123456.123456.123"
+	if got := Parse(p, over); got.HasVersion {
+		t.Fatalf("17 字符的标签不应被识别：%+v", got)
+	}
+	// 同一条标签在更宽松的策略下应被接受，证明边界来自 Policy 而不是硬编码。
+	if got := Parse(Policy{MaxLabelLen: 17}, over); !got.HasVersion {
+		t.Fatalf("MaxLabelLen=17 时应接受 17 字符标签：%+v", got)
 	}
 }
 
@@ -100,10 +226,10 @@ func TestStripExtUsesAllowlist(t *testing.T) {
 	}
 }
 
-// 段数不足按 0 补齐：1 与 1.0 必须排在同一位次（否则同一版本会有两个排序值）。
+// 段数不足按 0 补齐：2 与 2.0.0 必须排在同一位次（否则同一版本会有两个排序值）。
 func TestSortKeyPadsMissingSegments(t *testing.T) {
 	if SortKey([]int{2}) != SortKey([]int{2, 0, 0}) {
-		t.Fatalf("1 与 1.0 应等值：%d vs %d", SortKey([]int{2}), SortKey([]int{2, 0, 0}))
+		t.Fatalf("2 与 2.0.0 应等值：%d vs %d", SortKey([]int{2}), SortKey([]int{2, 0, 0}))
 	}
 }
 

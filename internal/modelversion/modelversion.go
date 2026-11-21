@@ -32,6 +32,11 @@ type Parsed struct {
 
 // Parse 解析文件名（可带扩展名）或目录名。
 //
+// 输入先做**宽度归一**（全角 → ASCII），再做扩展名剥离与版本识别：
+// 导出工具经常把 "模型 1.0" 写成 "模型　1.0"（U+3000）或 "模型_１.０"（全角数字），
+// 不折宽度的话同一个模型会因一个字符宽度不同被拆成两个组。
+// 归一结果同时用于 Title（展示）与版本识别，所以 Title 是宽度归一的写法。
+//
 // base 必须是**单个路径段**：传 "dir/模型_1.0.ysm" 不会报错，但 "/" 不是分隔符，
 // 整串会被当成名称，Title 因此带上目录名、组键随之算错。取末段是调用方的事
 // （ingest 从来源相对路径取最后一段）。
@@ -39,17 +44,20 @@ func Parse(p Policy, base string) Parsed {
 	if p.MaxLabelLen <= 0 {
 		p = DefaultPolicy()
 	}
-	name := stripExt(base)
-	sep, idx := trailingSeparator(name)
-	if idx < 0 {
+	name := stripExt(widthNormalize(base))
+	// 用 start/size 切分而不是 idx+1：分隔符不一定是单字节字符。
+	_, start, size := trailingSeparator(name)
+	if start < 0 {
 		return plain(name)
 	}
-	token := name[idx+1:]
+	token := name[start+size:]
 	label, parts, ok := parseVersionToken(p, token)
 	if !ok {
 		return plain(name)
 	}
-	title := strings.TrimRight(name[:idx], string(sep))
+	// 裁掉尾部**所有**分隔符：分隔符可能连续出现（"模型 -1.0"、"模型_ 1.0"），
+	// 只裁最后一个会把另一个留在标题里，用户会在列表里看到 "模型 " / "模型_"。
+	title := strings.TrimRightFunc(name[:start], isSeparator)
 	key := NormalizeTitle(title)
 	// 整名就是版本（"1.0.ysm"）或标题被剥空（"_1.0"、" 2.10"）时不分组：
 	// 空标题只会归一成空组键，把所有这类文件并进同一个组，风险大于收益
@@ -72,11 +80,14 @@ func plain(name string) Parsed {
 	return Parsed{Title: name, GroupKey: groupKey(name)}
 }
 
-// groupKey 归一标题，并保证结果非空。
+// groupKey 归一标题；仅在归一结果为空时退回原文。
 //
 // 归一会吃掉分隔符："_ _" 归一后是空串。若把空串当组键，
-// 所有"只有分隔符"的名字会被并成一组（且组标题为空），所以退回原文——
-// 原文不同的名字至少不会互相误并。
+// 所有"只有分隔符"的名字会被并成一个组（且组标题为空），所以退回原文，
+// 至少保证组键非空、且这类退化名字各自成键。
+//
+// 注意边界：这只保证"非空"，**不**保证"原文不同的名字一定不会同组"——
+// "初音 未来" 与 "初音_未来" 本就应当同组，同组是归一的目的而不是缺陷。
 func groupKey(s string) string {
 	if key := NormalizeTitle(s); key != "" {
 		return key
@@ -86,12 +97,17 @@ func groupKey(s string) string {
 
 // SortKey 把版本段映射成可比较的数值键（1.10 > 1.9；字符串比较会排错）。
 //
-// 编码：major*1e12 + minor*1e6 + patch。
+// 编码：p0*1e12 + p1*1e6 + p2，段宽 1e6。
 //
-// 段宽取 1e6 而不是 1e3，是因为解析允许每段 6 位十进制（parseVersionToken 拒绝 7 位以上），
-// 段宽必须 ≥ 该上限，否则 1.1000 与 2.0 会撞同一个键——排序并列且没有任何报错，
-// 属于"看起来正常但顺序是错的"这类最难发现的缺陷。
-// 上限：999999*1e12 + 999999*1e6 + 999999 ≈ 1.0e18，在 int64（9.2e18）内，不会溢出。
+// 前置条件（调用方责任）：
+//   - 每段取值 0..999999。段宽取 1e6 而不是 1e3，是因为 parseVersionToken 允许
+//     每段 6 位十进制（拒绝 7 位以上）；段宽必须 ≥ 单段上限，否则 1.1000 与 2.0
+//     会撞同一个键——排序并列且没有任何报错，属于"看起来正常但顺序是错的"。
+//   - 最多 3 段；超出 3 段的部分被忽略（parseVersionToken 本身也拒绝 >3 段）。
+//   - 负数会使键失真（不 panic，但键不再单调），本包内部不会传入负数。
+//
+// 用户可见约束：该值要落库到 version_sort BIGINT（9.22e18），
+// 最大键 999999*1e12 + 999999*1e6 + 999999 = 1e18，余量约 9 倍，不溢出。
 func SortKey(parts []int) int64 {
 	// 段宽与段数一一对应：下标 i 的权重是 1e(6*(2-i))。
 	weights := [...]int64{1_000_000_000_000, 1_000_000, 1}
@@ -112,6 +128,39 @@ func SortKey(parts []int) int64 {
 // 否则"检索能命中但分组命中不了"。
 func NormalizeTitle(s string) string {
 	return collapseSeparators(textnorm.Normalize(strings.TrimSpace(s)))
+}
+
+// 全角 → ASCII 的映射范围（Unicode 半角/全角形式区块）。
+const (
+	zenSpace      = '\u3000' // 全角空格
+	zenASCIIFirst = '\uFF01' // ！ FULLWIDTH EXCLAMATION MARK
+	zenASCIILast  = '\uFF5E' // ～ FULLWIDTH TILDE
+	zenOffset     = 0xFEE0   // U+FF01..U+FF5E 减去它是 U+0021..U+007E
+)
+
+// widthNormalize 只做**宽度**归一：全角空格与全角 ASCII 区折成半角，其余字符原样。
+//
+// 为什么要单独写一个而不是用 textnorm.Normalize：后者会 casefold（Miku → miku），
+// Title 是给人看的组标题，丢大小写是可见缺陷；这里只需要"宽度"这一维。
+//
+// 不做这一步的后果是同一个模型被拆成两个组：导出工具常把 "模型 1.0" 写成
+// "模型　1.0"（U+3000）或 "模型_１.０"（全角数字），不折宽度就认不出结尾的版本词元。
+//
+// 顺序：Parse 里宽度归一先于 stripExt，于是全角写的扩展名（"．ysm"）也能被剥离。
+func widthNormalize(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == zenSpace:
+			b.WriteByte(' ')
+		case r >= zenASCIIFirst && r <= zenASCIILast:
+			b.WriteRune(r - zenOffset)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // isSeparator 是版本词元分隔符的唯一判定来源。
@@ -171,17 +220,20 @@ func stripExt(base string) string {
 	return base[:len(base)-len(best)]
 }
 
-// trailingSeparator 返回最后一个分隔符及其字节位置；没有则返回 -1。
+// trailingSeparator 返回最后一个分隔符、它的起始字节位置与字节宽度；没有分隔符时 start=-1。
+//
+// 返回 size 而不是让调用方用 start+1 切分：分隔符不保证是单字节字符
+// （isSeparator 目前只认 ASCII，但签名不该把调用方绑死在"分隔符恰为 1 字节"上）。
 // 只看末尾一段：版本词元必须在名称结尾（"模型_1.0_beta" 不是版本）。
-func trailingSeparator(name string) (rune, int) {
+func trailingSeparator(name string) (sep rune, start, size int) {
 	for i := len(name); i > 0; {
-		r, size := utf8.DecodeLastRuneInString(name[:i])
+		r, w := utf8.DecodeLastRuneInString(name[:i])
 		if isSeparator(r) {
-			return r, i - size
+			return r, i - w, w
 		}
-		i -= size
+		i -= w
 	}
-	return 0, -1
+	return 0, -1, 0
 }
 
 // parseVersionToken 判断末段是否为显式版本词元。
