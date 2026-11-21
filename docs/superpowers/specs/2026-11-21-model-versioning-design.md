@@ -66,10 +66,10 @@
 CREATE TABLE model_groups (
   id          VARCHAR(40)  NOT NULL PRIMARY KEY,
   group_key   VARCHAR(255) NOT NULL,
-  group_key_hash CHAR(64)  AS (SHA2(group_key,256)) PERSISTENT NOT NULL,  -- MariaDB
+  group_key_hash CHAR(64)  AS (SHA2(group_key,256)) PERSISTENT,  -- MariaDB 10.11 不接受生成列带 NOT NULL（实测 ERROR 1064）
   title       VARCHAR(255) NOT NULL,
   manual      TINYINT(1)   NOT NULL DEFAULT 0,   -- 人工创建/改名过
-  created_at  DATETIME(3)  NOT NULL,
+  created_at  BIGINT NOT NULL,  -- 微秒，与 0001 全库时间编码一致（micro()/fromMicro()）
   UNIQUE KEY uk_model_groups_key (group_key_hash)
 );
 ```
@@ -86,7 +86,7 @@ SQLite 侧同列（`group_key` 直接 UNIQUE，无需哈希列）。
 | `notes` | `VARCHAR(1000) NOT NULL DEFAULT ''` | 备注（YSM mod 版本要求等） |
 | `group_locked` | `TINYINT(1) NOT NULL DEFAULT 0` | 1 = 人工调整过，自动分组不再动它 |
 
-索引：`(group_id, version_sort DESC)` 支撑组内取最高版本；`group_id` 上外键。
+索引：`(group_id, version_sort)`（升序即可反向扫）支撑组内取最高版本；`group_id` 上外键 `ON DELETE SET NULL`。
 
 ### 3.2.1 `roots` 增列
 
@@ -251,3 +251,25 @@ COUNT(*) OVER (
 | 下载成为攻击面 | 默认关闭、路径守卫、大小上限、审计、无 Range |
 | 回填在大库上耗时长 | 分批 + 只处理 NULL + 幂等；可单独 CLI 触发 |
 | 窗口函数性能 | 用现有复合索引 + 实测 50k 数据；不达标则改为组内 `MAX(version_sort)` 关联 |
+
+### 4.4 收敛后的两个可见语义（实测确认，必须写进对外文档）
+
+1. **逐版本模式（`?grouped=false`）下 `versionCount` 恒为 1**：该字段的语义是"本次返回的这一行代表几个版本"，
+   收敛时是组内可见版本数，不收敛时就是 1。`domain.ModelSummary.VersionCount` 的注释与 OpenAPI 描述按此写。
+2. **分面只统计"代表版本"上的标签**：某个标签若只挂在被收敛掉的非代表版本上，在默认（收敛）列表的分面里
+   **不会出现**；`grouped=false` 时出现。这是 §4.1「分面与总数基于收敛后集合」的直接后果，
+   需要在发布说明与端到端用例里显式体现，避免被当成丢标签的 bug。
+
+### 4.5 已知性能代价（实测，20k 模型）
+
+收敛需要"全扫可见集 + 分组"，`ORDER BY updated_at LIMIT` 失去提前停止能力：
+
+| 场景 | 逐版本（旧快路径） | 聚合收敛 |
+|---|---:|---:|
+| 列表条目 | 0.9–2.8 ms | 108–145 ms |
+| 无关键词整页（items+count+facet） | 87–97 ms | 212–220 ms |
+| 选择性关键词整页 | 1.0 ms | 1.2–1.3 ms |
+
+结论：选择性查询几乎无影响；**无关键词浏览的代价是数量级的**。50k 下预计超过 §10 的 300 ms 线，
+后续优化方向是写入路径物化（`is_group_head` / 组上 `head_model_id`）+ 受限标签的 ACL 回退查询，
+而不是继续在 SQL 写法上打转（EXPLAIN 已证明瓶颈是分组与全扫，不是回表）。
