@@ -99,7 +99,8 @@ type ModelRepo interface {
 	// AssignGroup 计算并写入组归属（ingest 与历史回填调用）。
 	//
 	// groupKey 为空表示"不分组"：实现不得写入 group_id（保持 NULL），也不得建组。
-	// group_locked=1 的模型只更新 versionLabel/versionSort，不改 group_id（ADR 0003 §3：
+	// group_locked=1 的模型只更新 versionLabel/versionSort，不改 group_id
+	// （依据 spec §3.2 的 group_locked 列与 §9 的并发/人工覆盖规则：
 	// 人工调整过的归属不被自动分组覆盖）。
 	AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title string, versionLabel string, versionSort int64, now time.Time) error
 	// Versions 返回同组内**当前主体可见**的版本，按 version_sort 降序（同值按

@@ -91,35 +91,48 @@ type Config struct {
 	PackageMaxBytes int64
 }
 
-// defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6.5）。
+// defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6，`YMM_PACKAGE_MAX_BYTES`）。
 //
 // 取这么大是为了容下常见整合包（含贴图/音频），又不至于让单个请求长期占住连接。
 const defaultPackageMaxBytes int64 = 512 << 20
 
-// packageLimit 返回实际生效的源包上限。
+// normalized 补齐零值不安全的字段，返回可直接使用的配置。
 //
-// 未配置（0）或非法负值都回落到默认值：若直接把 0 当成上限，所有下载都会被判超限
-// 并返回 413，等于"配错了就整体关闭"；负值同理。抽成方法是为了让回落逻辑可以脱离
-// 存储/事务被直接测（config_test.go），不必为一条默认值断言搭假 Store。
-func (c Config) packageLimit() int64 {
-	if c.PackageMaxBytes <= 0 {
-		return defaultPackageMaxBytes
+// 为什么单独成方法：`New()` 里随手写 `if x == 0 { x = default }` 无法被测试直接覆盖
+// （要断言就得搭一整套假 Store/Authenticator/Catalog/Planner/Hasher），于是默认值
+// 长期无人守护。抽成纯函数后 config_test.go 可以直接断言每个回落分支。
+func (c Config) normalized() Config {
+	if c.SessionTTL <= 0 {
+		c.SessionTTL = 12 * time.Hour
 	}
-	return c.PackageMaxBytes
+	if c.BulkTagLimit <= 0 {
+		c.BulkTagLimit = 100
+	}
+	// 0 与非法负值都回落到默认上限：若把 0 当成上限，所有下载都会被判超限并返回
+	// 413，等于"配错了就整体关闭下载"；负值同理。
+	if c.PackageMaxBytes <= 0 {
+		c.PackageMaxBytes = defaultPackageMaxBytes
+	}
+	// AllowPackageDownload 不做归一：零值 false 就是"关闭"，正是期望的 fail-closed 语义。
+	return c
 }
 
 // DefaultConfig 返回首版默认参数。
-func DefaultConfig() Config {
-	return Config{
-		SessionTTL:           12 * time.Hour,
-		BulkTagLimit:         100,
-		AllowPackageDownload: false,
-		PackageMaxBytes:      defaultPackageMaxBytes,
-	}
-}
+//
+// 直接复用 normalized()：默认值只写一遍，避免"构造函数填一套、归一函数填另一套"后
+// 两条路径悄悄分叉（例如 PackageMaxBytes 在 DefaultConfig 是 512 MiB，归一却是 256 MiB）。
+func DefaultConfig() Config { return Config{}.normalized() }
 
-// Deps 是组装依赖。除 Preview/Scanner/Queue 与 Groups（版本组适配器补齐后才注入）可暂缺外，
-// 其余为必需。
+// Deps 是组装依赖。契约（与 New 的行为一一对应）：
+//
+//   - 必需（New 校验非 nil，缺失立刻返回错误）：Store、Auth、Authorizer、Catalog、
+//     Planner、Hasher。
+//   - 有默认值（nil 时自动补齐，不报错）：Clock→SystemClock、IDs→RandomIDGen、
+//     Logger→slog.Default、Config→normalized()。
+//   - 可选（New 不校验，缺失时相关用例返回 domain.ErrUnsupported 而不是 panic）：
+//     Bindings、FilenameSync、Queue，以及版本组适配器补齐前的 Groups。
+//   - Preview 由预览用例直接调用（internal/app/preview.go 不判空），nil 会 panic，
+//     组合根必须注入；Scanner 目前只被保存、app 内尚未使用。
 type Deps struct {
 	Store        Store
 	Clock        Clock
@@ -188,15 +201,8 @@ func New(d Deps) (*App, error) {
 	if d.Hasher == nil {
 		return nil, errors.New("app: PasswordHasher is required")
 	}
-	if d.Config.SessionTTL == 0 {
-		d.Config.SessionTTL = DefaultConfig().SessionTTL
-	}
-	if d.Config.BulkTagLimit == 0 {
-		d.Config.BulkTagLimit = DefaultConfig().BulkTagLimit
-	}
-	// 无条件归一：0 与负值都回落到默认上限，避免"未配置"被当成上限 0（会把所有下载
-	// 判成 413），也让后续读 cfg.PackageMaxBytes 的地方不必各自再判一次零值。
-	d.Config.PackageMaxBytes = d.Config.packageLimit()
+	// 配置归一交给 normalized()：默认值只有一处定义，也可被 config_test.go 直接断言。
+	d.Config = d.Config.normalized()
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}

@@ -4,6 +4,8 @@ import "time"
 
 // SearchSpec 是已解析的检索请求。原始关键词由 search 包解析为词法单元，
 // 持久层只消费解析结果，不解释原始字符串。
+//
+// 固定排序为 updated_at DESC, model_id ASC；除非 Ungrouped 为真，否则先按组收敛。
 type SearchSpec struct {
 	// PrefixTerms 是 FTS5 前缀匹配单元（已 NFKC + casefold）。
 	PrefixTerms []string `json:"prefixTerms"`
@@ -15,8 +17,6 @@ type SearchSpec struct {
 	Limit int
 	// AfterPublished 是游标位置；nil 表示从头开始。
 	After *CursorPosition
-	// Sort 固定为 updated_at DESC, model_id ASC。
-	//
 	// Ungrouped 为 true 时持久层**不做组收敛**，逐版本返回（对应查询参数
 	// `?grouped=false`，解析时取反：参数 grouped 是正向语义，字段是反向布尔）。
 	//

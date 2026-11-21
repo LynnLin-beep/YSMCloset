@@ -126,7 +126,12 @@ type ModelGroup struct {
 	GroupKey string `json:"groupKey"`
 	// Title 是组标题，默认取组内最早出现的原文写法。
 	Title string `json:"title"`
-	// Manual 表示标题或成员曾被人工调整过；为 true 时自动分组不再覆盖标题。
+	// Manual 表示该组被人工创建或改过名（spec §3.1 `manual` 列）；为 true 时
+	// 自动分组不再覆盖 Title。
+	//
+	// 注意：**成员**调整不置这一位。人工并入/拆出只写 `models.group_locked`（按版本），
+	// 组行仍是自动建立的；把成员调整也写成 manual=1 会让自动分组永远不敢再改这个组的
+	// 标题，与 spec §3.1 的口径不符。
 	Manual bool `json:"manual"`
 	// MemberCount 是组内成员数（全部版本，不受可见性限制；管理端视图）。
 	MemberCount int `json:"memberCount"`
