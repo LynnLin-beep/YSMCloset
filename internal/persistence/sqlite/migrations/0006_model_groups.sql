@@ -18,7 +18,9 @@
 -- （见 migrate.go 的 applyMigration），失败即整体回滚，不存在"执行了一半"的状态。
 
 CREATE TABLE model_groups (
-    id         TEXT    PRIMARY KEY,
+    -- 显式 NOT NULL：SQLite 只在 INTEGER PRIMARY KEY 上隐含非空，TEXT 主键允许写入 NULL
+    -- （那不是"唯一约束失败"而是"多行 NULL 主键"，与 MariaDB 的 NOT NULL 语义不一致）。
+    id         TEXT    NOT NULL PRIMARY KEY,
     group_key  TEXT    NOT NULL UNIQUE,
     title      TEXT    NOT NULL,
     manual     INTEGER NOT NULL DEFAULT 0,

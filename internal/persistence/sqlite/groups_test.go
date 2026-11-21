@@ -366,6 +366,8 @@ func TestAssignGroupRespectsGroupLocked(t *testing.T) {
 		t.Fatalf("empty group key must detach: before %+v after %+v", before, after)
 	}
 	if after.locked != before.locked {
+		// 注意：这一行本来就是 locked=0（"锁定行 + 空组键"的情形由
+		// TestAssignGroupDetachRespectsGroupLocked 覆盖，那里断言三列全不动）。
 		t.Fatalf("group_locked must not be touched: before %d after %d", before.locked, after.locked)
 	}
 	// 列表随之把它当成"自成一组的未分组模型"。
@@ -824,6 +826,228 @@ func TestMigration0006DefaultsForLegacyRows(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("read path over legacy data: %v", err)
+	}
+}
+
+// TestAssignGroupDetachRespectsGroupLocked 钉住「空组键不得抹掉人工并入」。
+//
+// 人工并入（AssignMembers(..., locked=true)）是人的决定，不能被一次自动重扫撤销。
+// 若锁定的行也被解除，会出现两个坏状态：
+//  1. 人工合并被静默撤销；
+//  2. "锁定但未分组、却带版本徽标"的怪行——下次带非空组键时 CASE 会保住 NULL 的
+//     group_id，却把 version_label 写进去。
+//
+// 同时钉住 0 行命中的分类：被锁定 → 无操作且 nil；行不存在 → ErrNotFound。
+// 与 MariaDB 的 TestAssignGroupDetachRespectsGroupLocked 是同一组断言（方言不同、语义相同）。
+func TestAssignGroupDetachRespectsGroupLocked(t *testing.T) {
+	db := openTestDB(t)
+
+	const (
+		locked   = domain.ModelID("detach-locked")
+		unlocked = domain.ModelID("detach-unlocked")
+		top      = domain.ModelID("detach-top")
+		groupKey = "detach model"
+	)
+
+	// 三行同组：locked/unlocked 是 1.0，top 是 2.0（保证组内还有别的代表版本）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		seed := func(id domain.ModelID, label string, sort int64, stamp int) error {
+			updated := testNow.Add(minutes(stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(id)), RootID: "root", RelPath: string(id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: id, SourceID: src.ID, DisplayName: "Detach Model", SearchKey: normalizeKey("Detach Model"),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", id)
+			}
+			return tx.Models().AssignGroup(ctx, id, groupKey, "Detach Model", label, sort, updated)
+		}
+		if err := seed(locked, "1.0", 1_000_000_000_000, 0); err != nil {
+			return err
+		}
+		if err := seed(unlocked, "1.0", 1_000_000_000_000, 1); err != nil {
+			return err
+		}
+		if err := seed(top, "2.0", 2_000_000_000_000, 2); err != nil {
+			return err
+		}
+		// 人工并入：把 locked 标记为人工归属（与 AssignMembers 同一条路径）。
+		grp, err := tx.Groups().Ensure(ctx, groupKey, "Detach Model", testNow)
+		if err != nil {
+			return err
+		}
+		return tx.Groups().AssignMembers(ctx, grp.ID, []domain.ModelID{locked}, true, testNow)
+	}); err != nil {
+		t.Fatalf("detach fixture: %v", err)
+	}
+
+	before := readGroupRow(t, db, locked)
+	if before.groupID == "" || before.locked != 1 || before.label != "1.0" {
+		t.Fatalf("precondition: %+v should be a locked member with label 1.0", before)
+	}
+
+	// 锁定行 + 空组键：三列全不动（无操作，不是错误）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, locked, "   ", "ignored", "", 0, testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup(empty key) on locked row: %v", err)
+	}
+	afterLocked := readGroupRow(t, db, locked)
+	if afterLocked != before {
+		t.Fatalf("locked row changed on empty group key: before %+v after %+v", before, afterLocked)
+	}
+
+	// 未锁定行 + 空组键：照旧解除归属。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, unlocked, "", "ignored", "", 0, testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup(empty key) on unlocked row: %v", err)
+	}
+	afterUnlocked := readGroupRow(t, db, unlocked)
+	if afterUnlocked.groupID != "" || afterUnlocked.label != "" || afterUnlocked.sort != 0 {
+		t.Fatalf("unlocked row should detach: before 1.0/in-group after %+v", afterUnlocked)
+	}
+	if afterUnlocked.locked != 0 {
+		t.Fatalf("group_locked = %d, want 0 (unlocked row must stay unlocked)", afterUnlocked.locked)
+	}
+
+	// 列表口径：锁定的行仍属于原组、仍显示原版本号；组内因此是 2 个可见版本。
+	vis := domain.VisibilityFilter{UserID: "u", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+	var res *domain.SearchResult
+	var versions []domain.ModelVersion
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		if res, err = tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10}); err != nil {
+			return err
+		}
+		versions, err = tx.Models().Versions(ctx, vis, top)
+		return err
+	}); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	// 未分组的那一行自成一组，所以列表是 2 行：原组（代表 2.0）+ unlocked 自己。
+	if len(res.Items) != 2 {
+		t.Fatalf("items = %v, want 2 (the group + the detached row)", summaryIDs(res.Items))
+	}
+	for _, item := range res.Items {
+		switch item.ID {
+		case top:
+			if item.VersionCount != 2 {
+				t.Fatalf("group versionCount = %d, want 2 (locked + top; the detached row left)", item.VersionCount)
+			}
+		case unlocked:
+			if item.GroupKey != "model:"+string(unlocked) {
+				t.Fatalf("detached groupKey = %q, want model:%s", item.GroupKey, unlocked)
+			}
+		default:
+			t.Fatalf("unexpected item %s at top level (locked row must stay inside the group)", item.ID)
+		}
+	}
+	if len(versions) != 2 {
+		t.Fatalf("versions = %v, want 2 (locked row still a member with label 1.0)", versionIDs(versions))
+	}
+	for _, v := range versions {
+		if v.ModelID == locked && v.VersionLabel != "1.0" {
+			t.Fatalf("locked member label = %q, want 1.0", v.VersionLabel)
+		}
+	}
+
+	// 不存在的模型：ErrNotFound（与"被锁定"区分开）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, "detach-missing", "", "", "", 0, testNow)
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing model err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestSearchRepresentativeBreaksTiesLikeTheADR 钉住代表版本的**第 2/3 级**：
+// 版本号相同 → 取 updated_at 更新者；再相同 → 取 id 最小者。
+//
+// 与 MariaDB 的同名用例一致。变异自检：把打包键换成裸 `v.id`（只按 MIN(id)），
+// 代表会退化成 tie-0-old（更新更早），本用例立刻红。
+func TestSearchRepresentativeBreaksTiesLikeTheADR(t *testing.T) {
+	db := openTestDB(t)
+	const versionSort = int64(1_000_000_000_000) // 都是 1.0
+
+	specs := []struct {
+		id     domain.ModelID
+		stamp  int
+		expect bool
+	}{
+		{"tie-0-old", 0, false},
+		{"tie-1-new-a", 1, true},
+		{"tie-2-new-b", 1, false},
+	}
+	err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		for _, s := range specs {
+			updated := testNow.Add(minutes(s.stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(s.id)), RootID: "root", RelPath: string(s.id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: s.id, SourceID: src.ID, DisplayName: "Tie Model", SearchKey: normalizeKey("Tie Model"),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", s.id)
+			}
+			if err := tx.Models().AssignGroup(ctx, s.id, "tie model", "Tie Model", "1.0", versionSort, updated); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("tie fixture: %v", err)
+	}
+
+	vis := domain.VisibilityFilter{UserID: "user-1", Role: domain.RoleViewer, PolicyEpoch: 3, CatalogEpoch: 5}
+	var res *domain.SearchResult
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		res, err = tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+		return err
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %v, want exactly one representative", summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	if item.VersionCount != 3 {
+		t.Fatalf("versionCount = %d, want 3", item.VersionCount)
+	}
+	for _, s := range specs {
+		if s.expect && item.ID != s.id {
+			t.Fatalf("representative = %s, want %s (max version_sort, then newest updated_at, then smallest id)",
+				item.ID, s.id)
+		}
+		if !s.expect && item.ID == s.id {
+			t.Fatalf("representative = %s, want tie-1-new-a", item.ID)
+		}
 	}
 }
 

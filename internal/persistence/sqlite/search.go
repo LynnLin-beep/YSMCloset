@@ -38,9 +38,14 @@ const groupKeyExpr = `COALESCE(m.group_id, 'model:' || m.id)`
 // 两者对非负整数给出**逐字符相同**的 19 位十进制串，所以 MIN() 的选择结果一致；
 // id 从第 39 个字符开始（19 + 19），两段定长，偏移是常量（见 representativeIDOffset）。
 //
-// version_sort / updated_at 都必须是非负：负值会让补数越过 19 位（MariaDB 直接报
-// ERROR 1690，SQLite 会算出一个比较结果没有意义的串）。因此 AssignGroup 在写库前
-// 拒绝负的 versionSort（models.go），updated_at 由 micro() 保证非负。
+// version_sort 必须非负：负值会让补数越过 19 位（MariaDB 直接报 ERROR 1690 使整条
+// 检索失败，SQLite 会算出一个比较结果没有意义的串）。因此 AssignGroup 在写库前拒绝负的
+// versionSort（models.go 的 versionSort < 0 校验）。
+//
+// updated_at 没有同等守卫，如实说明：micro() 就是 `UnixMicro()`，**不做 clamp**。
+// 现在没有任何写入路径能产出负的时间戳（时间来自系统时钟，且都在 1970 之后），
+// 所以这里不假装守住；真出现负值时两个后端都不可靠（MariaDB 报错、SQLite 静默排错），
+// 那是数据源损坏，该在写入侧查，而不是让收敛 SQL 悄悄容忍。
 const representativeKey = `(printf('%019d', 9223372036854775807 - v.version_sort)
 		|| printf('%019d', 9223372036854775807 - v.updated_at)
 		|| v.id)`

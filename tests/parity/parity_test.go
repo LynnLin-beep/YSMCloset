@@ -281,6 +281,9 @@ func seedAll(t *testing.T, store app.Store) seeded {
 			{"restrict_v20", "Restricted Set 2.0", 31, []domain.TagID{"tag_author_luka"}, nil, true},
 			{"restrict_v30", "Restricted Set 3.0", 32, []domain.TagID{"tag_rating_strict"}, nil, true},
 			{"solo", "Solo Model", 40, nil, nil, false},
+			// 人工并入样本：lock_v10 会被 AssignMembers(locked=true) 标记为人工归属。
+			{"lock_v10", "Locked Set 1.0", 50, nil, nil, true},
+			{"lock_v20", "Locked Set 2.0", 51, nil, nil, true},
 		}
 		for _, vs := range versionSeeds {
 			parsed := modelversion.Parse(modelversion.DefaultPolicy(), vs.base)
@@ -331,6 +334,18 @@ func seedAll(t *testing.T, store app.Store) seeded {
 				}
 			}
 		}
+		// 人工并入（spec §9 的唯一人工入口）：把 lock_v10 的归属钉成 locked=1。
+		// 没有这一行，"空组键不得抹掉人工并入"这条语义在两个后端上就无从比对。
+		lockedParsed := modelversion.Parse(modelversion.DefaultPolicy(), "Locked Set 1.0")
+		lockedGroup, err := tx.Groups().Ensure(ctx, lockedParsed.GroupKey, lockedParsed.Title, at(50))
+		if err != nil {
+			return err
+		}
+		if err := tx.Groups().AssignMembers(ctx, lockedGroup.ID,
+			[]domain.ModelID{s.models["lock_v10"]}, true, at(50)); err != nil {
+			return err
+		}
+
 		// 审计样本（顺序敏感）
 		for i, action := range []string{"model.patch", "review.approve", "policy.set"} {
 			if err := tx.Audit().Append(ctx, domain.AuditEvent{
@@ -499,6 +514,37 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 	captureDetail("nendo_v19", visFor(s, "a", "b"), s.models["nendo_v19"])
 	captureDetail("solo", visFor(s, "a", "b"), s.models["solo"])
 	captureDetail("restrict_v20@vis-b", visFor(s, "b"), s.models["restrict_v20"])
+
+	// 人工并入（group_locked=1）的版本：空组键的自动重扫**不得**把它移出组。
+	//
+	// T3 fix round（644f51e）的语义：锁定行的 detach 是"三列全不动"的无操作，
+	// 未锁定行照旧解除归属，缺行仍是 ErrNotFound。三个结果都必须两端一致：
+	//   - lock_v10（locked=1，1.0）+ 空组键 → 仍在 locked_set 组里、仍带 1.0；
+	//   - lock_v20（locked=0，2.0）+ 空组键 → 退成自成一组、版本号清空；
+	//   - 缺行 → ErrNotFound（不能把"被锁定"误报成 404，也不能反过来）。
+	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Models().AssignGroup(ctx, s.models["lock_v10"], "  ", "ignored", "", 0, time.Now().UTC()); err != nil {
+			return err
+		}
+		if err := tx.Models().AssignGroup(ctx, s.models["lock_v20"], "", "ignored", "", 0, time.Now().UTC()); err != nil {
+			return err
+		}
+		missingErr := tx.Models().AssignGroup(ctx, "mdl_missing", "", "", "", 0, time.Now().UTC())
+		snap.GroupOps["detach-missing"] = boolStr(errors.Is(missingErr, domain.ErrNotFound))
+
+		res, err := tx.Models().SearchVisible(ctx, visFor(s, "a", "b"), domain.SearchSpec{Limit: 10})
+		if err != nil {
+			return err
+		}
+		rows := make([]string, 0, len(res.Items))
+		for _, it := range res.Items {
+			rows = append(rows, modelRowString(it))
+		}
+		snap.Rows["after-detach"] = strings.Join(rows, " > ")
+		return nil
+	}); err != nil {
+		t.Fatalf("detach parity: %v", err)
+	}
 
 	// 组仓储（app.GroupRepo）：List 的对外视图、Ensure 幂等、Members 全量口径、Rename 置 manual。
 	//
@@ -951,14 +997,15 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	store := openSQLite(t)
 	s := runScenario(t, store)
 
-	// 收敛后可见 7 行（每"组"一行，不是每个版本一行）：
+	// 收敛后可见 8 行（每"组"一行，不是每个版本一行）：
 	//   miku / luka / fox / 初音 各 1（各自成组）
 	// + Nendoroid 1.0/1.9/1.10 收敛成 1 行
 	// + Solo Model（未分组）1 行
 	// + Restricted Set 1.0/2.0/3.0 收敛成 1 行
+	// + Locked Set 1.0/2.0 收敛成 1 行
 	// pending 的不在可见集内，也不参与收敛。
-	if got := len(s.Search["all"]); got != 7 {
-		t.Fatalf("all: %d rows visible, want 7 (4 个单版本 + 1 组 + 1 未分组 + 1 组；pending 不可见)", got)
+	if got := len(s.Search["all"]); got != 8 {
+		t.Fatalf("all: %d rows visible, want 8 (4 个单版本 + 3 组 + 1 未分组；pending 不可见)", got)
 	}
 	// ASCII 词前缀
 	if got := len(s.Search["prefix-mik"]); got != 1 {
@@ -1035,8 +1082,8 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 
 	// 只有非代表版本可见的场景（主体只属于组 b）：3.0 挂着只允许组 a 的受限标签 →
 	// 可见性过滤在收敛之前发生，所以代表版本下移到 2.0，versionCount 只数可见的 2 个。
-	if got := len(s.Search["vis-b-all"]); got != 7 {
-		t.Fatalf("vis-b-all: %d rows, want 7（3.0 被 ACL 挡掉，组仍在，只是代表版本换了）", got)
+	if got := len(s.Search["vis-b-all"]); got != 8 {
+		t.Fatalf("vis-b-all: %d rows, want 8（3.0 被 ACL 挡掉，组仍在，只是代表版本换了）", got)
 	}
 	restrictVisB := rowOf(t, s.Rows["vis-b-all"], "mdl_restrict_v20")
 	assertFields(t, restrictVisB, map[int]string{
@@ -1076,6 +1123,41 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 		if r[1] != "nendoroid" {
 			t.Fatalf("ungrouped row %v: groupKey = %s, want nendoroid（组归属不因模式而变）", r, r[1])
 		}
+	}
+	// **种子的对立性质守卫**：逐版本行按 updated_at DESC 返回，所以"1.10 的 updated_at
+	// 最旧"等价于"它在同组三行里排最后"。若将来改 seed 让它变成最新，上面那条
+	// "代表版本由版本号决定"就失去鉴别力（会退化成"最新者当选"也能通过）。
+	if nendoRows[2][0] != "mdl_nendo_v110" {
+		t.Fatalf("seed 失去鉴别力：ungrouped 顺序 = %v，Nendoroid 1.10 必须是 updated_at 最旧的那一行",
+			[]string{nendoRows[0][0], nendoRows[1][0], nendoRows[2][0]})
+	}
+
+	// 人工并入（group_locked=1）：空组键的自动重扫不得把它移出组。
+	// 先确认种子是对立的：lock_v10 确实是组内成员（顶层只有代表 2.0 那一行）。
+	lockedGroup := rowOf(t, s.Rows["all"], "mdl_lock_v20")
+	assertFields(t, lockedGroup, map[int]string{
+		1: "locked_set",
+		3: "2.0",
+		5: "2", // lock_v10(1.0) + lock_v20(2.0)
+	})
+	if rows := rowsWithPrefix(s.Rows["all"], "mdl_lock_v10"); len(rows) != 0 {
+		t.Fatalf("all: 锁定成员不应各自成行，got %v", rows)
+	}
+	// 重扫之后：锁定的 1.0 仍在组里且仍带版本号；未锁定的 2.0 退成"自成一组"。
+	afterLocked := rowOf(t, s.Rows["after-detach"], "mdl_lock_v10")
+	assertFields(t, afterLocked, map[int]string{
+		1: "locked_set", // 组归属没被抹掉
+		3: "1.0",        // 版本徽标没被抹掉
+		5: "1",          // 组内只剩它自己
+	})
+	afterUnlocked := rowOf(t, s.Rows["after-detach"], "mdl_lock_v20")
+	assertFields(t, afterUnlocked, map[int]string{
+		1: "model:mdl_lock_v20", // 未锁定行照旧解除归属
+		3: "",
+		5: "1",
+	})
+	if s.GroupOps["detach-missing"] != "true" {
+		t.Fatalf("空组键作用于不存在的模型应返回 ErrNotFound，got %q", s.GroupOps["detach-missing"])
 	}
 
 	// 版本列表：可见性过滤 + 版本号降序 + IsCurrent 只对传入的版本为真。
@@ -1119,8 +1201,8 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	}
 
 	// 组仓储：List 与 Members 是管理端口径（全量成员、versionCount = 3）。
-	if len(s.Groups) != 2 {
-		t.Fatalf("groups = %v, want 2（nendoroid + restricted set）", s.Groups)
+	if len(s.Groups) != 3 {
+		t.Fatalf("groups = %v, want 3（nendoroid + restricted set + locked set）", s.Groups)
 	}
 	if s.GroupOps["ensure-same-id"] != "true" {
 		t.Fatalf("Ensure 不幂等：%+v", s.GroupOps)
@@ -1155,9 +1237,6 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	for _, line := range s.Roots {
 		if strings.HasPrefix(line, "root_1|") && strings.HasSuffix(line, "downloadEnabled=true") {
 			foundDefault = true
-		}
-		if strings.HasPrefix(line, "after-set|") && strings.HasSuffix(line, "downloadEnabled=false") {
-			continue
 		}
 	}
 	if !foundDefault {
