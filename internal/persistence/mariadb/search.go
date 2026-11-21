@@ -24,27 +24,99 @@ const facetLimit = 200
 // 955 ms → 1.1 ms；50,000 模型上 facet_only 从 204 ms → 205 ms（无回退）。
 const materializeHint = `LIMIT 18446744073709551615`
 
+// groupKeyExpr 是组收敛的分区键：有组的按组，无组的每条自成一组。
+//
+// "model:<id>" 与 domain.ModelSummary.GroupKey 的未分组约定一致（ADR 0003 §3）：
+// SQL 与 JSON 对"谁和谁是一组"给出同一个答案，未分组的历史数据不需要回填才能正确收敛。
+const groupKeyExpr = `COALESCE(m.group_id, CONCAT('model:', m.id))`
+
+// visibleSetOpts 描述派生可见集的投影形态。
+type visibleSetOpts struct {
+	// summary 为 true 时投影整行模型（列表条目）并连接组、已发布版本（取预览能力）；
+	// 为 false 时只投影 m.id，供计数与分面聚合使用（省掉两次无用 JOIN）。
+	summary bool
+	// materialize 为 true 时给派生表加物化提示：只有分面聚合需要——它把可见集当派生表
+	// JOIN 进标签聚合，被合并回外层会退化成逐行重算（见 materializeHint）。
+	// 列表与计数不需要：收敛路径的窗口函数本身就会强制物化。
+	materialize bool
+}
+
+// visibleSetSQL 构造「可见集（默认按组收敛）」派生表，返回含外层括号的 SQL 与参数。
+//
+// 收敛语义（ADR 0003 §3、设计稿 §4.1）：
+//   - 窗口函数在 WHERE 之后求值，因此**可见性过滤先于收敛**：被 ACL 挡掉的版本既不
+//     参与代表版本竞选，也不计入 version_count；
+//   - 游标、排序、LIMIT 都在这个派生表**之外**由调用方施加，因此分页按收敛后的行计算；
+//   - 分面与总数复用同一份派生表，列表条数与分面计数不会互相矛盾。
+//
+// spec.Ungrouped 为真时**完全不加窗口**（逐版本返回，兼容 ?grouped=false）：
+// 形状与改动前的查询一致（ORDER BY updated_at + LIMIT 可提前停止），version_count
+// 固定为 1——逐版本模式下每行就是它自己，收敛信息没有意义，多算一次全量窗口不值得
+// （实测 2 万模型上不加窗口 0.3 ms、加窗口 143 ms）。
+func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *domain.TagType, opts visibleSetOpts) (string, []any) {
+	where, args := searchWhere(vis, spec, skip)
+
+	var cols strings.Builder
+	if opts.summary {
+		cols.WriteString(modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities`)
+	} else {
+		cols.WriteString(`m.id`)
+	}
+
+	var b strings.Builder
+	b.WriteString(`(SELECT `)
+	if spec.Ungrouped {
+		// version_count / rn 是常量占位：保持派生表的行形状（与收敛路径同序）一致，
+		// 扫描代码因此只有一份。
+		b.WriteString(cols.String() + `, 1 AS version_count, 0 AS rn` + visibleFrom)
+		if opts.summary {
+			// 只投影 m.id 时（计数/分面）不需要组表：那里没有 g.* 引用。
+			b.WriteString(modelGroupsJoin)
+			b.WriteString(`
+			LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id`)
+		}
+		b.WriteString(` WHERE ` + where)
+		if opts.materialize {
+			b.WriteString(` ` + materializeHint)
+		}
+		b.WriteString(`)`)
+		return b.String(), args
+	}
+
+	b.WriteString(`w.* FROM (SELECT ` + cols.String() + `,
+			COUNT(*) OVER (PARTITION BY ` + groupKeyExpr + `) AS version_count,
+			ROW_NUMBER() OVER (PARTITION BY ` + groupKeyExpr + `
+				ORDER BY m.version_sort DESC, m.updated_at DESC, m.id ASC) AS rn`)
+	b.WriteString(visibleFrom)
+	b.WriteString(modelGroupsJoin)
+	if opts.summary {
+		b.WriteString(`
+			LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id`)
+	}
+	b.WriteString(` WHERE ` + where + `) w WHERE w.rn = 1 ` + materializeHint + `)`)
+	return b.String(), args
+}
+
 // SearchVisible 返回当前可见集合内的一页结果，并计算分面。
 //
 // 语义（设计稿 §4.1；与 sqlite 版逐条一致）：
 //   - 关键词 = 词元表前缀匹配（PrefixTerms）+ 字面二元组包含（CJKLiterals），两组之间 AND。
 //   - 分面筛选：同一类型多选为 OR，类型之间为 AND。
 //   - 分面计数忽略自身分面的筛选，保留关键词与其他分面，且只统计可见集合。
+//   - 默认按组收敛（同组只出代表版本，见 visibleSetSQL）；spec.Ungrouped 时逐版本。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
 	limit := normalizeLimit(spec.Limit)
-	where, args := searchWhere(vis, spec, nil)
+	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{summary: true})
 
-	query := `SELECT ` + modelColumns + `, COALESCE(pr.capabilities, '{}')` + visibleFrom + `
-		LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id
-		WHERE ` + where
+	query := `SELECT v.* FROM ` + set + ` v`
 	itemArgs := append([]any{}, args...)
 	if spec.After != nil {
-		query += ` AND (m.updated_at < ? OR (m.updated_at = ? AND m.id > ?))`
+		query += ` WHERE (v.updated_at < ? OR (v.updated_at = ? AND v.id > ?))`
 		itemArgs = append(itemArgs, spec.After.UpdatedAtMicro, spec.After.UpdatedAtMicro, string(spec.After.ModelID))
 	}
-	query += ` ORDER BY m.updated_at DESC, m.id ASC LIMIT ?`
+	query += ` ORDER BY v.updated_at DESC, v.id ASC LIMIT ?`
 	itemArgs = append(itemArgs, limit+1)
 
 	rows, err := r.q.QueryContext(ctx, query, itemArgs...)
@@ -53,25 +125,23 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 	}
 
 	type row struct {
-		model domain.Model
-		caps  string
+		row          *modelRow
+		capabilities string
+		versions     int
 	}
 	collected := make([]row, 0, limit+1)
 	for rows.Next() {
 		var (
-			m                domain.Model
-			created, updated int64
-			caps             string
+			capabilities string
+			versions     int
+			rank         int64 // rn：收敛路径已被 rn=1 过滤，逐版本路径是常量 0，这里只消费这一列
 		)
-		if err := rows.Scan(&m.ID, &m.SourceID, &m.DisplayName, &m.SearchKey, &m.State,
-			&m.PublishedRevisionID, &m.CandidateRevisionID, &m.RowVersion,
-			&created, &updated, &caps); err != nil {
+		scanned, err := scanModelRow(rows, &capabilities, &versions, &rank)
+		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("mariadb: scan search row: %w", err)
 		}
-		m.CreatedAt = fromMicro(created)
-		m.UpdatedAt = fromMicro(updated)
-		collected = append(collected, row{model: m, caps: caps})
+		collected = append(collected, row{row: scanned, capabilities: capabilities, versions: versions})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -81,7 +151,7 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 
 	ids := make([]domain.ModelID, len(collected))
 	for i, c := range collected {
-		ids[i] = c.model.ID
+		ids[i] = c.row.model.ID
 	}
 	tags, err := r.tagsForModels(ctx, ids)
 	if err != nil {
@@ -90,17 +160,10 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 
 	items := make([]domain.ModelSummary, 0, len(collected))
 	for _, c := range collected {
-		caps := decodeCapability(c.caps)
-		summary := domain.ModelSummary{
-			ID:          c.model.ID,
-			DisplayName: c.model.DisplayName,
-			State:       c.model.State,
-			RowVersion:  c.model.RowVersion,
-			UpdatedAt:   c.model.UpdatedAt,
-			Tags:        tags[c.model.ID],
-			Capability:  caps,
-		}
-		if c.model.PublishedRevisionID == "" || caps.Static == domain.CapabilityUnavailable {
+		summary := c.row.summary(tags[c.row.model.ID])
+		summary.Capability = decodeCapability(c.capabilities)
+		summary.VersionCount = c.versions
+		if c.row.model.PublishedRevisionID == "" || summary.Capability.Static == domain.CapabilityUnavailable {
 			summary.PreviewUnavailableReason = previewUnavailableReason
 		}
 		items = append(items, summary)
@@ -125,10 +188,12 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 }
 
 // countVisible 返回忽略游标的可见命中总数（分页总数估计）。
+//
+// 与列表共用同一份收敛后的可见集，因此总数是"组数"而不是"版本数"（ADR 0003 §3）。
 func (r *modelRepo) countVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (int, error) {
-	where, args := searchWhere(vis, spec, nil)
+	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{})
 	var n int
-	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*)`+visibleFrom+` WHERE `+where, args...).Scan(&n); err != nil {
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+set+` v`, args...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("mariadb: count visible models: %w", err)
 	}
 	return n, nil
@@ -210,7 +275,9 @@ func facetGroups(f domain.Filters) []facetGroup {
 // 计数用 COUNT(*) 而不是 COUNT(DISTINCT mt.model_id)：model_tags 的主键是
 // (model_id, tag_id)，同一 tag_id 下 model_id 天然唯一，两者等价而前者省掉去重开销。
 func (r *modelRepo) facetGroupCounts(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, group facetGroup) ([]domain.FacetCount, error) {
-	where, args := searchWhere(vis, spec, group.skip)
+	// 可见集与列表同源（含默认的按组收敛）：分面因此按"组"计数，而不是按版本，
+	// 否则列表 1 条、分面却数出 3 个（ADR 0003 §3）。
+	set, args := visibleSetSQL(vis, spec, group.skip, visibleSetOpts{materialize: true})
 
 	// 占位符顺序 = 派生表里的可见集条件 → 类型限定 → 每类型条数上限。
 	qargs := make([]any, 0, len(args)+len(group.types)+1)
@@ -222,7 +289,7 @@ func (r *modelRepo) facetGroupCounts(ctx context.Context, vis domain.VisibilityF
 		       ROW_NUMBER() OVER (PARTITION BY t.type ORDER BY g.c DESC, t.name ASC) AS rn
 		  FROM (SELECT mt.tag_id AS tid, COUNT(*) AS c
 		          FROM model_tags mt
-		          JOIN (SELECT m.id` + visibleFrom + ` WHERE ` + where + ` ` + materializeHint + `) v
+		          JOIN ` + set + ` v
 		            ON v.id = mt.model_id`)
 	// 只对「部分类型」分组时才需要限定类型；全类型时省掉这次 semi-join。
 	if len(group.types) < len(domain.FacetTypes) {

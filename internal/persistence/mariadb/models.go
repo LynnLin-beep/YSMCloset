@@ -3,6 +3,7 @@ package mariadb
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -14,9 +15,30 @@ type modelRepo struct{ q querier }
 // previewUnavailableReason 是详情/列表里"可读但无预览"的稳定原因码（设计稿 §7.2）。
 const previewUnavailableReason = "PREVIEW_UNAVAILABLE"
 
+// modelColumns 是 domain.Model 的列。
+//
+// 所有**表达式**列都带显式别名：同一份列清单也会被投影进派生表（检索收敛、
+// 计数、分面），再由外层按名字引用；没有别名时 MariaDB 会把派生列名取成整段
+// 表达式文本，外层就无法引用它（见 modelRowColumns 与 search.go 的 visibleSetSQL）。
 const modelColumns = `m.id, m.source_id, m.display_name, m.search_key, m.state,
-	COALESCE(m.published_revision_id, ''), COALESCE(m.candidate_revision_id, ''),
+	COALESCE(m.published_revision_id, '') AS published_revision_id,
+	COALESCE(m.candidate_revision_id, '') AS candidate_revision_id,
 	m.row_version, m.created_at, m.updated_at`
+
+// modelGroupsJoin 是 modelRowColumns 依赖的组连接。
+//
+// 组连接必须是 LEFT：未分组（group_id IS NULL，回填之前的暂态）的模型仍然要出现在
+// 所有读路径上——分组只是展示收敛层，不能变成新的可见性门槛（ADR 0003 §2）。
+const modelGroupsJoin = ` LEFT JOIN model_groups g ON g.id = m.group_id`
+
+// modelRowColumns 是 models 行 + 版本/组/备注列（列表、详情、版本查询共用）。
+//
+// 与 scanModelRow 的 dest 顺序一一对应：改这里必须同时改那个函数。
+// 列清单只写一处、扫描只写一处，避免"加列忘了改某条 SELECT"导致的错位。
+const modelRowColumns = modelColumns + `,
+	m.version_label, m.version_sort, m.notes,
+	COALESCE(g.group_key, CONCAT('model:', m.id)) AS group_key,
+	COALESCE(g.title, m.display_name) AS group_title`
 
 func scanModel(s scanner) (domain.Model, error) {
 	var (
@@ -30,6 +52,53 @@ func scanModel(s scanner) (domain.Model, error) {
 	m.CreatedAt = fromMicro(created)
 	m.UpdatedAt = fromMicro(updated)
 	return m, nil
+}
+
+// modelRow 是 modelRowColumns 的扫描结果：模型行连同组归属、版本号与备注。
+type modelRow struct {
+	model        domain.Model
+	versionLabel string
+	versionSort  int64
+	notes        string
+	groupKey     string
+	groupTitle   string
+}
+
+// scanModelRow 扫描 modelRowColumns；extra 是紧随其后的附加列（能力 JSON、状态等）。
+func scanModelRow(s scanner, extra ...any) (*modelRow, error) {
+	var (
+		row              modelRow
+		created, updated int64
+	)
+	dests := []any{
+		&row.model.ID, &row.model.SourceID, &row.model.DisplayName, &row.model.SearchKey, &row.model.State,
+		&row.model.PublishedRevisionID, &row.model.CandidateRevisionID, &row.model.RowVersion,
+		&created, &updated,
+		&row.versionLabel, &row.versionSort, &row.notes, &row.groupKey, &row.groupTitle,
+	}
+	if err := s.Scan(append(dests, extra...)...); err != nil {
+		return nil, err
+	}
+	row.model.CreatedAt = fromMicro(created)
+	row.model.UpdatedAt = fromMicro(updated)
+	return &row, nil
+}
+
+// summary 把模型行转成 ModelSummary 的公共字段（调用方再补标签、能力与版本数）。
+func (r *modelRow) summary(tags []domain.Tag) domain.ModelSummary {
+	return domain.ModelSummary{
+		ID:           r.model.ID,
+		DisplayName:  r.model.DisplayName,
+		State:        r.model.State,
+		RowVersion:   r.model.RowVersion,
+		UpdatedAt:    r.model.UpdatedAt,
+		Tags:         tags,
+		GroupKey:     r.groupKey,
+		GroupTitle:   r.groupTitle,
+		VersionLabel: r.versionLabel,
+		VersionSort:  r.versionSort,
+		Notes:        r.notes,
+	}
 }
 
 // nullableID 把空 ID 写成 NULL（外键列不接受空串）。
@@ -146,6 +215,14 @@ func (r *modelRepo) PatchMetadata(ctx context.Context, id domain.ModelID, expect
 			return 0, fmt.Errorf("mariadb: patch display name: %w", err)
 		}
 	}
+	// 备注三态由 *string 表达（ADR 0003 §5）：nil 表示"不改"——若写成 string，
+	// PATCH 不带 notes 时会把已有备注抹掉。
+	if patch.Notes != nil {
+		if _, err := r.q.ExecContext(ctx,
+			`UPDATE models SET notes = ? WHERE id = ?`, *patch.Notes, id); err != nil {
+			return 0, fmt.Errorf("mariadb: patch notes: %w", err)
+		}
+	}
 	for _, tagID := range patch.AddTags {
 		if _, err := r.q.ExecContext(ctx,
 			`INSERT INTO model_tags (model_id, tag_id) VALUES (?, ?)
@@ -235,6 +312,98 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 	return bumpEpoch(ctx, r.q, keyCatalogEpoch)
 }
 
+// AssignGroup 写入自动分组的归属（ingest 与历史回填调用；ADR 0003 §3、§9）。
+//
+// 语义：
+//   - groupKey 为空 ⇒ 不分组：不建组、不写 group_id，也不动版本号（调用方没有依据）。
+//   - group_locked=1 的行是**人工**调整过的归属：自动分组只更新版本号，不覆盖 group_id。
+//     单条 UPDATE 用 CASE 表达这一点，而不是"先按 locked=0 更新、0 行再改版本号"——
+//     驱动开了 ClientFoundRows 时后者无法区分"被 locked 挡住"与"模型不存在"。
+//   - 组由 Ensure 幂等建立（标题只在首次出现时生效，人工改名后 manual=1 保留）。
+//
+// 有意不动 row_version 与 updated_at：分组是派生信息，不是编辑。若这里递增 row_version，
+// 正在编辑该模型的客户端会莫名收到 412；若改 updated_at，"代表版本"竞选与游标排序会
+// 因为一次重扫而整体漂移（ADR 0003 §9：代表版本由版本号决定，与发布时间无关）。
+func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title, versionLabel string, versionSort int64, now time.Time) error {
+	if strings.TrimSpace(groupKey) == "" {
+		return nil
+	}
+	if strings.TrimSpace(title) == "" {
+		// 标题缺省取组键：列表上至少要有可读的组标题，而不是空串。
+		title = groupKey
+	}
+	group, err := (&groupRepo{q: r.q}).Ensure(ctx, groupKey, title, now)
+	if err != nil {
+		return err
+	}
+	res, err := r.q.ExecContext(ctx,
+		`UPDATE models
+		    SET version_label = ?, version_sort = ?,
+		        group_id = CASE WHEN group_locked = 1 THEN group_id ELSE ? END
+		  WHERE id = ?`,
+		versionLabel, versionSort, string(group.ID), modelID)
+	if err != nil {
+		return fmt.Errorf("mariadb: assign group to %s: %w", modelID, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// Versions 返回同组内**当前主体可见**的版本，按版本号降序（ADR 0003 §4）。
+//
+// 可见性过滤先于收敛：被 ACL 挡掉的版本不出现（与详情一致：不可见 = 不存在）。
+// 组按 modelID 自己推断，不信任调用方传入的 group_id（未分组时组就是该模型自身），
+// 且**推断本身也走同一份可见性谓词**：目标版本不可见时返回空列表，而不是把它所在组的
+// 其它可见版本列出来（"不可见 = 不存在"，ADR 0003 §4）。404 的判定仍属于用例层。
+func (r *modelRepo) Versions(ctx context.Context, vis domain.VisibilityFilter, modelID domain.ModelID) ([]domain.ModelVersion, error) {
+	clause, args := visibleClause(vis)
+	targetClause, targetArgs := visibleClause(vis)
+	args = append(args, targetArgs...)
+	args = append(args, string(modelID))
+
+	rows, err := r.q.QueryContext(ctx,
+		`SELECT m.id, m.version_label, m.version_sort, m.state, m.notes,
+		        COALESCE(m.published_revision_id, ''), COALESCE(pr.capabilities, '{}')
+		   FROM models m
+		   JOIN sources s ON s.id = m.source_id
+		   LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id
+		  WHERE `+clause+`
+		    AND `+groupKeyExpr+` = (
+		        SELECT `+groupKeyExpr+visibleFrom+` WHERE `+targetClause+` AND m.id = ?)
+		  ORDER BY m.version_sort DESC, m.updated_at DESC, m.id ASC`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: model versions: %w", err)
+	}
+	defer rows.Close()
+
+	out := []domain.ModelVersion{}
+	for rows.Next() {
+		var (
+			version   domain.ModelVersion
+			notes     string
+			published string
+			caps      string
+		)
+		if err := rows.Scan(&version.ModelID, &version.VersionLabel, &version.VersionSort,
+			&version.State, &notes, &published, &caps); err != nil {
+			return nil, fmt.Errorf("mariadb: scan model version: %w", err)
+		}
+		version.Notes = notes
+		version.Capability = decodeCapability(caps)
+		version.IsCurrent = version.ModelID == modelID
+		if published == "" || version.Capability.Static == domain.CapabilityUnavailable {
+			version.PreviewUnavailableReason = previewUnavailableReason
+		}
+		out = append(out, version)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mariadb: iterate model versions: %w", err)
+	}
+	return out, nil
+}
+
 // TagsForModel 返回模型的标签（按类型、规范名排序），不做可见性判定。
 func (r *modelRepo) TagsForModel(ctx context.Context, id domain.ModelID) ([]domain.Tag, error) {
 	rows, err := r.q.QueryContext(ctx,
@@ -264,20 +433,21 @@ func (r *modelRepo) CountVisibleWithTag(ctx context.Context, vis domain.Visibili
 }
 
 // Detail 返回当前可见的模型详情；不可见与不存在统一 domain.ErrNotFound。
+//
+// 组字段（groupKey/groupTitle/versionLabel/versionSort/notes/versionCount）与
+// 所属组（detail.Group）在这里填好：详情按版本取，但 UI 需要知道"这是哪个模型的哪个版本"。
+// 同组**可见**版本列表（detail.Versions）由用例层填充——那是第二次查询，不属于详情仓储。
 func (r *modelRepo) Detail(ctx context.Context, vis domain.VisibilityFilter, id domain.ModelID) (*domain.ModelDetail, error) {
 	clause, args := visibleClause(vis)
 	args = append(args, string(id))
 
 	var (
-		m                domain.Model
-		sourceStatus     domain.SourceStatus
-		created, updated int64
+		sourceStatus domain.SourceStatus
+		groupID      string
 	)
-	err := r.q.QueryRowContext(ctx,
-		`SELECT `+modelColumns+`, s.status`+visibleFrom+` WHERE `+clause+` AND m.id = ?`, args...).
-		Scan(&m.ID, &m.SourceID, &m.DisplayName, &m.SearchKey, &m.State,
-			&m.PublishedRevisionID, &m.CandidateRevisionID, &m.RowVersion,
-			&created, &updated, &sourceStatus)
+	row, err := scanModelRow(r.q.QueryRowContext(ctx,
+		`SELECT `+modelRowColumns+`, s.status, COALESCE(m.group_id, '')`+visibleFrom+modelGroupsJoin+`
+		 WHERE `+clause+` AND m.id = ?`, args...), &sourceStatus, &groupID)
 	if err != nil {
 		if errNotFound(err) {
 			// 不存在与不可见对外一致（设计稿 §4.2 防泄漏）。
@@ -285,8 +455,6 @@ func (r *modelRepo) Detail(ctx context.Context, vis domain.VisibilityFilter, id 
 		}
 		return nil, fmt.Errorf("mariadb: model detail: %w", err)
 	}
-	m.CreatedAt = fromMicro(created)
-	m.UpdatedAt = fromMicro(updated)
 
 	tags, err := r.TagsForModel(ctx, id)
 	if err != nil {
@@ -294,20 +462,24 @@ func (r *modelRepo) Detail(ctx context.Context, vis domain.VisibilityFilter, id 
 	}
 
 	detail := &domain.ModelDetail{
-		ModelSummary: domain.ModelSummary{
-			ID:          m.ID,
-			DisplayName: m.DisplayName,
-			State:       m.State,
-			RowVersion:  m.RowVersion,
-			UpdatedAt:   m.UpdatedAt,
-			Tags:        tags,
-		},
-		SourceID:     m.SourceID,
+		ModelSummary: row.summary(tags),
+		SourceID:     row.model.SourceID,
 		SourceStatus: sourceStatus,
 	}
+	// 版本数按"同组可见版本"计（与列表徽标同口径）；未分组时就是它自己。
+	if detail.VersionCount, err = r.countGroupVersions(ctx, vis, groupID); err != nil {
+		return nil, err
+	}
+	if groupID != "" {
+		group, err := (&groupRepo{q: r.q}).Get(ctx, domain.ModelGroupID(groupID))
+		if err != nil {
+			return nil, err
+		}
+		detail.Group = group
+	}
 
-	if m.PublishedRevisionID != "" {
-		summary, err := loadRevisionSummary(ctx, r.q, m.PublishedRevisionID)
+	if row.model.PublishedRevisionID != "" {
+		summary, err := loadRevisionSummary(ctx, r.q, row.model.PublishedRevisionID)
 		if err != nil {
 			return nil, err
 		}
@@ -317,8 +489,8 @@ func (r *modelRepo) Detail(ctx context.Context, vis domain.VisibilityFilter, id 
 		detail.FormatVersion = summary.FormatVersion
 		detail.Diagnostics = summary.Diagnostics
 	}
-	if m.CandidateRevisionID != "" && m.CandidateRevisionID != m.PublishedRevisionID {
-		summary, err := loadRevisionSummary(ctx, r.q, m.CandidateRevisionID)
+	if row.model.CandidateRevisionID != "" && row.model.CandidateRevisionID != row.model.PublishedRevisionID {
+		summary, err := loadRevisionSummary(ctx, r.q, row.model.CandidateRevisionID)
 		if err != nil {
 			return nil, err
 		}
@@ -328,6 +500,24 @@ func (r *modelRepo) Detail(ctx context.Context, vis domain.VisibilityFilter, id 
 		detail.PreviewUnavailableReason = previewUnavailableReason
 	}
 	return detail, nil
+}
+
+// countGroupVersions 统计同组内**当前主体可见**的版本数；未分组（groupID 为空）时是 1。
+//
+// 口径与检索收敛的 version_count 一致：被 ACL 挡掉的版本不计数，否则"共 N 个版本"的
+// 徽标会与版本列表长度互相矛盾（ADR 0003 §3）。
+func (r *modelRepo) countGroupVersions(ctx context.Context, vis domain.VisibilityFilter, groupID string) (int, error) {
+	if groupID == "" {
+		return 1, nil
+	}
+	clause, args := visibleClause(vis)
+	args = append(args, groupID)
+	var n int
+	if err := r.q.QueryRowContext(ctx,
+		`SELECT COUNT(*)`+visibleFrom+` WHERE `+clause+` AND m.group_id = ?`, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("mariadb: count group versions: %w", err)
+	}
+	return n, nil
 }
 
 // ListPending 返回待审队列。

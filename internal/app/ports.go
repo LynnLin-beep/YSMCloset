@@ -28,6 +28,11 @@ type Tx interface {
 	Identities() IdentityRepo
 	Sessions() SessionRepo
 	Models() ModelRepo
+	// Groups 是模型组仓储（同模型多版本，ADR 0003）。
+	//
+	// 与 Deps.Groups 是同一个端口的两个访问点：事务内（ingest 写归属时）走这里，
+	// 独立于目录事务的批量/管理操作由组合根注入。组操作不参与可见性判定。
+	Groups() GroupRepo
 	Revisions() RevisionRepo
 	Tags() TagRepo
 	Policies() PolicyRepo
@@ -192,6 +197,11 @@ type RootRepo interface {
 	// SetFilenameTags 开启/关闭该根的「文件名 ↔ 自定义标签」双向同步（见 ADR 0002）。
 	// 开启后本管理器会重命名该根下的源文件，必须写审计。
 	SetFilenameTags(ctx context.Context, id domain.RootID, enabled bool) error
+	// SetDownloadEnabled 收紧/放开该根的原包下载（全局开关之外的第二道开关，设计稿 §6）。
+	//
+	// 与 SetTrusted/SetFilenameTags 同形：只持久化，0 行 → domain.ErrNotFound。
+	// 审计由管理端点负责（本端口不写审计）。
+	SetDownloadEnabled(ctx context.Context, id domain.RootID, enabled bool) error
 }
 
 // SourceRepo 是来源登记与对账状态。

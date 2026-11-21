@@ -201,8 +201,13 @@ type Root struct {
 	//
 	// 默认 false：开启后本管理器会**重命名**该根下的源文件，属于破坏性写操作，
 	// 必须由管理员显式开启。
-	FilenameTags bool      `json:"filenameTags"`
-	CreatedAt    time.Time `json:"createdAt"`
+	FilenameTags bool `json:"filenameTags"`
+	// DownloadEnabled 表示该根是否允许下载原包（全局开关之外的第二道收紧）。
+	//
+	// 默认 true（列默认 1 = 不额外限制）：真正的总开关是 app.Config.AllowPackageDownload
+	// （默认关）。因此下载要在两处都显式允许才成立，关闭任一处即可收紧（设计稿 §6）。
+	DownloadEnabled bool      `json:"downloadEnabled"`
+	CreatedAt       time.Time `json:"createdAt"`
 }
 
 // Source 是根目录下的一个候选模型来源。(RootID, RelPath) 唯一。

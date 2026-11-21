@@ -196,6 +196,7 @@ var _ app.Tx = (*tx)(nil)
 func (t *tx) Identities() app.IdentityRepo { return &identityRepo{q: t.q} }
 func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
 func (t *tx) Models() app.ModelRepo        { return &modelRepo{q: t.q} }
+func (t *tx) Groups() app.GroupRepo        { return &groupRepo{q: t.q} }
 func (t *tx) Revisions() app.RevisionRepo  { return &revisionRepo{q: t.q} }
 func (t *tx) Tags() app.TagRepo            { return &tagRepo{q: t.q} }
 func (t *tx) Policies() app.PolicyRepo     { return &policyRepo{q: t.q} }

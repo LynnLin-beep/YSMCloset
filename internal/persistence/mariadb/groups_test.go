@@ -1,0 +1,710 @@
+package mariadb
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/modelversion"
+)
+
+// versionGroupFixture 是版本组测试的共用数据（ADR 0003）：
+//
+//	同组三个版本：Miku Hatsune_1.0 / _1.9 / _1.10（全部 published）
+//	组键与版本号一律由 modelversion.Parse 产出：适配器不自己解释版本号，
+//	否则"同一个文件在不同入口算出不同的组键"。
+//	标签：shared 挂三版本（分面计数用）；restricted 只允许 group-other。
+type versionGroupFixture struct {
+	db *DB
+
+	groupKey string
+	title    string
+
+	shared     domain.TagID
+	restricted domain.TagID
+	otherGroup domain.GroupID
+
+	v10, v19, v110 domain.ModelID
+}
+
+func newVersionGroupFixture(t *testing.T) *versionGroupFixture {
+	t.Helper()
+	f := &versionGroupFixture{
+		db:         openTestDB(t),
+		shared:     "tag-shared",
+		restricted: "tag-restricted-other",
+		otherGroup: "group-other",
+		v10:        "model-v10",
+		v19:        "model-v19",
+		v110:       "model-v110",
+	}
+
+	specs := []struct {
+		id    domain.ModelID
+		base  string
+		stamp int
+	}{
+		{f.v10, "Miku Hatsune_1.0", 0},
+		{f.v19, "Miku Hatsune_1.9", 1},
+		{f.v110, "Miku Hatsune_1.10", 2},
+	}
+	parsed := modelversion.Parse(modelversion.DefaultPolicy(), specs[0].base)
+	f.groupKey, f.title = parsed.GroupKey, parsed.Title
+
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Identities().CreateGroup(ctx, domain.Group{ID: f.otherGroup, Name: "other", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		for _, tg := range []domain.Tag{
+			{ID: f.shared, Type: domain.TagCustom, Name: "Shared", Canonical: "shared"},
+			{ID: f.restricted, Type: domain.TagCustom, Name: "Restricted", Canonical: "restricted"},
+		} {
+			if err := tx.Tags().Create(ctx, tg); err != nil {
+				return err
+			}
+		}
+		if err := tx.Policies().Set(ctx, f.restricted, []domain.GroupID{f.otherGroup}, testNow); err != nil {
+			return err
+		}
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		for _, s := range specs {
+			v := modelversion.Parse(modelversion.DefaultPolicy(), s.base)
+			updated := testNow.Add(minutes(s.stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(s.id)), RootID: "root", RelPath: string(s.id),
+				FileKind: domain.FileDir, Status: domain.SourceActive,
+				CreatedAt: testNow, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: s.id, SourceID: src.ID, DisplayName: v.Title, SearchKey: normalizeKey(v.Title),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", s.id)
+			}
+			// 组归属走 ingest 的同一条路径：AssignGroup(groupKey, title, label, sort)。
+			if err := tx.Models().AssignGroup(ctx, s.id, v.GroupKey, v.Title, v.VersionLabel, v.VersionSort, updated); err != nil {
+				return err
+			}
+			if _, err := tx.Models().PatchMetadata(ctx, s.id, 1,
+				domain.MetadataPatch{AddTags: []domain.TagID{f.shared}}, updated); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("version group fixture: %v", err)
+	}
+	return f
+}
+
+func (f *versionGroupFixture) vis(groups ...domain.GroupID) domain.VisibilityFilter {
+	return domain.VisibilityFilter{
+		UserID:       "user-1",
+		Role:         domain.RoleViewer,
+		GroupIDs:     groups,
+		PolicyEpoch:  3,
+		CatalogEpoch: 5,
+	}
+}
+
+func (f *versionGroupFixture) search(t *testing.T, vis domain.VisibilityFilter, spec domain.SearchSpec) *domain.SearchResult {
+	t.Helper()
+	var res *domain.SearchResult
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		res, err = tx.Models().SearchVisible(ctx, vis, spec)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	return res
+}
+
+func (f *versionGroupFixture) versions(t *testing.T, vis domain.VisibilityFilter, id domain.ModelID) []domain.ModelVersion {
+	t.Helper()
+	var out []domain.ModelVersion
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		out, err = tx.Models().Versions(ctx, vis, id)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("Versions(%s): %v", id, err)
+	}
+	return out
+}
+
+// addTags 给版本追加标签（row_version 现读现用，避免猜版本号）。
+func (f *versionGroupFixture) addTags(t *testing.T, id domain.ModelID, tags ...domain.TagID) {
+	t.Helper()
+	var rowVersion int64
+	if err := f.db.sql.QueryRow(`SELECT row_version FROM models WHERE id = ?`, id).Scan(&rowVersion); err != nil {
+		t.Fatalf("read row_version of %s: %v", id, err)
+	}
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		_, err := tx.Models().PatchMetadata(ctx, id, rowVersion, domain.MetadataPatch{AddTags: tags}, testNow.Add(time.Hour))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("add tags to %s: %v", id, err)
+	}
+}
+
+// groupRow 是直接读表的组归属快照（组操作没有对外读取端口，只能看行）。
+type groupRow struct {
+	groupID string
+	label   string
+	sort    int64
+	notes   string
+	locked  int
+}
+
+func readGroupRow(t *testing.T, db *DB, id domain.ModelID) groupRow {
+	t.Helper()
+	var (
+		row     groupRow
+		groupID sql.NullString
+	)
+	if err := db.sql.QueryRow(
+		`SELECT group_id, version_label, version_sort, notes, group_locked FROM models WHERE id = ?`, id).
+		Scan(&groupID, &row.label, &row.sort, &row.notes, &row.locked); err != nil {
+		t.Fatalf("read group row of %s: %v", id, err)
+	}
+	row.groupID = groupID.String
+	return row
+}
+
+// TestSearchCollapsesVersionsOfSameGroup 是收敛的核心用例：同组三版本只出 1 行、
+// 代表版本是版本号最高的 1.10（数值排序，不是字符串），版本数 3。
+func TestSearchCollapsesVersionsOfSameGroup(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10})
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %d (%v), want 1 collapsed row per group", len(res.Items), summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	if item.ID != f.v110 {
+		t.Fatalf("representative = %s, want %s (highest version wins)", item.ID, f.v110)
+	}
+	if item.VersionLabel != "1.10" {
+		t.Fatalf("versionLabel = %q, want \"1.10\" (numeric order, not string order)", item.VersionLabel)
+	}
+	if item.VersionCount != 3 {
+		t.Fatalf("versionCount = %d, want 3", item.VersionCount)
+	}
+	if item.GroupKey != f.groupKey || item.GroupTitle != f.title {
+		t.Fatalf("groupKey/groupTitle = %q/%q, want %q/%q", item.GroupKey, item.GroupTitle, f.groupKey, f.title)
+	}
+	if res.TotalEstimate != 1 {
+		t.Fatalf("total = %d, want 1 (total counts collapsed rows)", res.TotalEstimate)
+	}
+}
+
+// TestSearchFacetsCountGroupsNotVersions 钉住「分面计数按组」：同一标签挂三个版本，
+// 收敛后计数必须是 1，否则列表 1 条、分面 3 个。
+func TestSearchFacetsCountGroupsNotVersions(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10})
+	if got := facetCount(res.Facets.Custom, f.shared); got != 1 {
+		t.Fatalf("shared tag facet = %d, want 1 (per group, not per version)", got)
+	}
+	if res.TotalEstimate != 1 {
+		t.Fatalf("total = %d, want 1", res.TotalEstimate)
+	}
+
+	// 逐版本开关打开时计数随行数走：3 个版本各计一次。
+	res = f.search(t, f.vis(), domain.SearchSpec{Limit: 10, Ungrouped: true})
+	if got := facetCount(res.Facets.Custom, f.shared); got != 3 {
+		t.Fatalf("ungrouped shared tag facet = %d, want 3", got)
+	}
+}
+
+// TestSearchCollapseHappensAfterACL 钉住「可见性过滤先于收敛」：1.0 挂只允许另一个组的
+// 受限标签 → 对无组主体它既不参与代表版本竞选，也不计入 versionCount。
+func TestSearchCollapseHappensAfterACL(t *testing.T) {
+	f := newVersionGroupFixture(t)
+	f.addTags(t, f.v10, f.restricted)
+
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10})
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %d (%v), want 1", len(res.Items), summaryIDs(res.Items))
+	}
+	if got := res.Items[0].VersionCount; got != 2 {
+		t.Fatalf("versionCount = %d, want 2 (the ACL-hidden version must not be counted)", got)
+	}
+	if res.Items[0].ID != f.v110 {
+		t.Fatalf("representative = %s, want %s", res.Items[0].ID, f.v110)
+	}
+	// 组不因隐藏版本而消失，也不因它扩大可见范围。
+	if res.TotalEstimate != 1 {
+		t.Fatalf("total = %d, want 1", res.TotalEstimate)
+	}
+
+	// 有权限的主体看到 3 个版本（组本身不扩大可见性，只是 ACL 判定按版本进行）。
+	res = f.search(t, f.vis(f.otherGroup), domain.SearchSpec{Limit: 10})
+	if got := res.Items[0].VersionCount; got != 3 {
+		t.Fatalf("versionCount for group-other = %d, want 3", got)
+	}
+}
+
+// TestSearchUngroupedReturnsEveryVersion 钉住兼容开关：Ungrouped=true 时逐版本返回。
+func TestSearchUngroupedReturnsEveryVersion(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10, Ungrouped: true})
+	if len(res.Items) != 3 {
+		t.Fatalf("items = %d (%v), want 3 (one row per version)", len(res.Items), summaryIDs(res.Items))
+	}
+	want := []domain.ModelID{f.v110, f.v19, f.v10} // updated_at DESC
+	for i := range want {
+		if res.Items[i].ID != want[i] {
+			t.Fatalf("items = %v, want %v", summaryIDs(res.Items), want)
+		}
+		// 逐版本模式不计算窗口收敛，versionCount 固定 1（每行就是它自己）。
+		// 需要"共 N 个版本"的调用方应使用默认的收敛模式。
+		if res.Items[i].VersionCount != 1 {
+			t.Fatalf("versionCount[%d] = %d, want 1 (ungrouped rows are versions themselves)", i, res.Items[i].VersionCount)
+		}
+	}
+	if res.TotalEstimate != 3 {
+		t.Fatalf("total = %d, want 3", res.TotalEstimate)
+	}
+}
+
+// TestAssignGroupRespectsGroupLocked 钉住人工覆盖：group_locked=1 的行只更新版本号。
+func TestAssignGroupRespectsGroupLocked(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	var otherGroup domain.ModelGroupID
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		grp, err := tx.Groups().Ensure(ctx, "kitsune group", "Kitsune", testNow)
+		if err != nil {
+			return err
+		}
+		otherGroup = grp.ID
+		// 人工并入：locked=true 表示之后 ingest 的自动分组不得改动归属。
+		return tx.Groups().AssignMembers(ctx, grp.ID, []domain.ModelID{f.v19}, true, testNow)
+	})
+	if err != nil {
+		t.Fatalf("manual merge: %v", err)
+	}
+
+	// 自动分组再跑一遍（不同组键、不同版本号）。
+	err = withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, f.v19, "another key", "Another", "2.0", 2_000_000_000_000, testNow.Add(time.Hour))
+	})
+	if err != nil {
+		t.Fatalf("AssignGroup on locked row: %v", err)
+	}
+	row := readGroupRow(t, f.db, f.v19)
+	if row.groupID != string(otherGroup) {
+		t.Fatalf("group_id = %q, want the manually assigned %q (group_locked must win)", row.groupID, otherGroup)
+	}
+	if row.label != "2.0" || row.sort != 2_000_000_000_000 {
+		t.Fatalf("version = %q/%d, want 2.0/2e12 (locked rows still track the version)", row.label, row.sort)
+	}
+
+	// 未锁定的行照常改组。
+	err = withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, f.v10, "another key", "Another", "3.0", 3_000_000_000_000, testNow.Add(time.Hour))
+	})
+	if err != nil {
+		t.Fatalf("AssignGroup on unlocked row: %v", err)
+	}
+	row = readGroupRow(t, f.db, f.v10)
+	if row.groupID == string(otherGroup) || row.groupID == "" {
+		t.Fatalf("group_id = %q, want a new group for the unlocked row", row.groupID)
+	}
+	if row.label != "3.0" {
+		t.Fatalf("version_label = %q, want 3.0", row.label)
+	}
+
+	// 空组键：不分组、不建组、不改版本号（调用方没有依据）。
+	before := readGroupRow(t, f.db, f.v110)
+	err = withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, f.v110, "  ", "ignored", "9.9", 9, testNow.Add(time.Hour))
+	})
+	if err != nil {
+		t.Fatalf("AssignGroup with empty key: %v", err)
+	}
+	if after := readGroupRow(t, f.db, f.v110); after != before {
+		t.Fatalf("row changed on empty group key: before %+v after %+v", before, after)
+	}
+}
+
+// TestVersionsHidesInvisibleVersions 钉住版本列表的两条语义：
+// 不可见版本不出现；IsCurrent 只对请求里指定的版本为真。
+func TestVersionsHidesInvisibleVersions(t *testing.T) {
+	f := newVersionGroupFixture(t)
+	f.addTags(t, f.v10, f.restricted)
+
+	got := f.versions(t, f.vis(), f.v19)
+	if len(got) != 2 {
+		t.Fatalf("versions = %d (%v), want 2 (invisible 1.0 must not appear)", len(got), versionIDs(got))
+	}
+	if got[0].ModelID != f.v110 || got[0].VersionLabel != "1.10" {
+		t.Fatalf("versions[0] = %s/%q, want %s/1.10", got[0].ModelID, got[0].VersionLabel, f.v110)
+	}
+	if got[1].ModelID != f.v19 || got[1].VersionLabel != "1.9" {
+		t.Fatalf("versions[1] = %s/%q, want %s/1.9", got[1].ModelID, got[1].VersionLabel, f.v19)
+	}
+	for _, v := range got {
+		if want := v.ModelID == f.v19; v.IsCurrent != want {
+			t.Fatalf("IsCurrent[%s] = %v, want %v", v.ModelID, v.IsCurrent, want)
+		}
+	}
+	// 没有已发布版本 ⇒ 稳定原因码（与列表同口径）。
+	if got[0].PreviewUnavailableReason != previewUnavailableReason {
+		t.Fatalf("previewUnavailableReason = %q, want %q", got[0].PreviewUnavailableReason, previewUnavailableReason)
+	}
+
+	// 有权限的主体看到全部三个版本。
+	if got := f.versions(t, f.vis(f.otherGroup), f.v19); len(got) != 3 {
+		t.Fatalf("versions for group-other = %d (%v), want 3", len(got), versionIDs(got))
+	}
+
+	// 传入不可见的版本：返回空（不泄露存在性；404 由用例层用 Detail 先判定）。
+	if got := f.versions(t, f.vis(), f.v10); len(got) != 0 {
+		t.Fatalf("versions of an invisible model = %v, want empty", versionIDs(got))
+	}
+}
+
+// TestPatchMetadataNotesThreeStates 钉住备注的三态：nil 不改 / "" 清空 / 有值写入。
+func TestPatchMetadataNotesThreeStates(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	setNotes := func(expected int64, notes *string) int64 {
+		t.Helper()
+		var next int64
+		err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+			var err error
+			next, err = tx.Models().PatchMetadata(ctx, f.v19, expected, domain.MetadataPatch{Notes: notes}, testNow.Add(2*time.Hour))
+			return err
+		})
+		if err != nil {
+			t.Fatalf("PatchMetadata(notes=%v): %v", notes, err)
+		}
+		return next
+	}
+
+	// 初始为空。
+	if got := readGroupRow(t, f.db, f.v19).notes; got != "" {
+		t.Fatalf("initial notes = %q, want empty", got)
+	}
+
+	// nil：不改动（不是清空）。
+	note := "需要 YSM mod ≥ 2.5"
+	version := setNotes(2, &note)
+	if got := readGroupRow(t, f.db, f.v19).notes; got != note {
+		t.Fatalf("notes = %q, want %q", got, note)
+	}
+	version = setNotes(version, nil)
+	if got := readGroupRow(t, f.db, f.v19).notes; got != note {
+		t.Fatalf("notes after nil = %q, want unchanged %q", got, note)
+	}
+
+	// 非 nil 空串：清空。
+	empty := ""
+	version = setNotes(version, &empty)
+	if got := readGroupRow(t, f.db, f.v19).notes; got != "" {
+		t.Fatalf("notes after clear = %q, want empty", got)
+	}
+
+	// 备注会随列表/版本列表返回（UI 直接渲染）。
+	version = setNotes(version, &note)
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10})
+	if res.Items[0].Notes != "" {
+		t.Fatalf("representative notes = %q, want empty (1.10 has no notes)", res.Items[0].Notes)
+	}
+	for _, v := range f.versions(t, f.vis(), f.v19) {
+		if want := v.ModelID == f.v19; (v.Notes == note) != want {
+			t.Fatalf("notes[%s] = %q, want %q on %s only", v.ModelID, v.Notes, note, f.v19)
+		}
+	}
+}
+
+// TestSetDownloadEnabled 钉住根级下载开关：风格与 SetFilenameTags 一致（0 行 → ErrNotFound）。
+func TestSetDownloadEnabled(t *testing.T) {
+	db := openTestDB(t)
+
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", Enabled: true, CreatedAt: testNow})
+	}); err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+
+	// 新建的根默认允许下载（列默认 1 = 不额外限制；总开关仍是全局配置）。
+	read := func() domain.Root {
+		t.Helper()
+		var root *domain.Root
+		if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			var err error
+			root, err = tx.Roots().Get(ctx, "root")
+			return err
+		}); err != nil {
+			t.Fatalf("get root: %v", err)
+		}
+		return *root
+	}
+	if root := read(); !root.DownloadEnabled {
+		t.Fatal("new root must default to downloadEnabled=true (column default 1)")
+	}
+
+	for _, enabled := range []bool{false, true} {
+		want := enabled
+		if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			return tx.Roots().SetDownloadEnabled(ctx, "root", want)
+		}); err != nil {
+			t.Fatalf("SetDownloadEnabled(%v): %v", want, err)
+		}
+		if got := read().DownloadEnabled; got != want {
+			t.Fatalf("DownloadEnabled = %v, want %v", got, want)
+		}
+	}
+
+	// 同值 UPDATE 仍算匹配（ClientFoundRows），不存在才是 ErrNotFound。
+	err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Roots().SetDownloadEnabled(ctx, "root-missing", false)
+	})
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing root err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestGroupRepoEnsureAndMembers 覆盖组仓储的基本语义：Ensure 幂等且不覆盖人工标题、
+// Rename 置 manual、Members 不受可见性限制。
+func TestGroupRepoEnsureAndMembers(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	var first, second domain.ModelGroupID
+	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		grp, err := tx.Groups().Ensure(ctx, f.groupKey, f.title, testNow)
+		if err != nil {
+			return err
+		}
+		first = grp.ID
+		if grp.GroupKey != f.groupKey || grp.Title != f.title || grp.Manual {
+			t.Fatalf("ensured group = %+v", grp)
+		}
+		if grp.MemberCount != 3 {
+			t.Fatalf("memberCount = %d, want 3", grp.MemberCount)
+		}
+		// 重复 Ensure：同一组、同一 id，且不覆盖标题。
+		again, err := tx.Groups().Ensure(ctx, f.groupKey, "ignored title", testNow)
+		if err != nil {
+			return err
+		}
+		second = again.ID
+		if again.Title != f.title {
+			t.Fatalf("Ensure overwrote title with %q", again.Title)
+		}
+		if err := tx.Groups().Rename(ctx, first, "Miku 全部版本", testNow); err != nil {
+			return err
+		}
+		grp, err = tx.Groups().Get(ctx, first)
+		if err != nil {
+			return err
+		}
+		if grp.Title != "Miku 全部版本" || !grp.Manual {
+			t.Fatalf("renamed group = %+v", grp)
+		}
+		// 人工改名后再 Ensure（自动分组路径）不得覆盖。
+		if _, err := tx.Groups().Ensure(ctx, f.groupKey, "auto title", testNow); err != nil {
+			return err
+		}
+		grp, err = tx.Groups().Get(ctx, first)
+		if err != nil {
+			return err
+		}
+		if grp.Title != "Miku 全部版本" || !grp.Manual {
+			t.Fatalf("Ensure after rename clobbered manual title: %+v", grp)
+		}
+		members, err := tx.Groups().Members(ctx, first)
+		if err != nil {
+			return err
+		}
+		if len(members) != 3 {
+			t.Fatalf("members = %d, want 3", len(members))
+		}
+		if members[0].VersionLabel != "1.10" || members[0].VersionCount != 3 {
+			t.Fatalf("members[0] = %+v, want 1.10 with count 3", members[0])
+		}
+		list, err := tx.Groups().List(ctx)
+		if err != nil {
+			return err
+		}
+		if len(list) != 1 || list[0].ID != first {
+			t.Fatalf("groups = %+v, want exactly the one ensured group", list)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("group repo: %v", err)
+	}
+	if first != second {
+		t.Fatalf("Ensure is not idempotent: %q vs %q", first, second)
+	}
+
+	// 不存在的组：Get / Rename 都是 ErrNotFound。
+	err = withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		if _, err := tx.Groups().Get(ctx, "mg-missing"); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("Get(missing) err = %v, want ErrNotFound", err)
+		}
+		if err := tx.Groups().Rename(ctx, "mg-missing", "x", testNow); !errors.Is(err, domain.ErrNotFound) {
+			t.Fatalf("Rename(missing) err = %v, want ErrNotFound", err)
+		}
+		// 把模型并入不存在的组：ErrNotFound（不写悬空 group_id）。
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("missing group checks: %v", err)
+	}
+	err = withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Groups().AssignMembers(ctx, "mg-missing", []domain.ModelID{f.v19}, true, testNow)
+	})
+	if !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("AssignMembers(missing group) err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestMigration0004AppliesToLegacyData 钉住「迁移能作用在已有数据的旧库上」：
+// 把已建好的库退回 0004 之前（删表/删列/删版本记录），塞一行旧数据，再 Open。
+func TestMigration0004AppliesToLegacyData(t *testing.T) {
+	dsn, _, _ := openRawTestDB(t)
+	ctx := context.Background()
+
+	db, err := Open(dsn)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if _, err := db.sql.ExecContext(ctx,
+		`INSERT INTO roots (id, path, label, enabled, trusted, filename_tags, created_at)
+		 VALUES ('legacy-root', '/legacy', 'legacy', 1, 0, 0, ?)`, micro(testNow)); err != nil {
+		t.Fatalf("seed legacy root: %v", err)
+	}
+	if _, err := db.sql.ExecContext(ctx,
+		`INSERT INTO sources (id, root_id, rel_path, file_kind, size_bytes, mtime_ns, content_digest,
+		                      generation, status, scan_generation, created_at, updated_at)
+		 VALUES ('legacy-src', 'legacy-root', 'legacy.ysm', 'file', 0, 0, '', 1, 'active', 1, ?, ?)`,
+		micro(testNow), micro(testNow)); err != nil {
+		t.Fatalf("seed legacy source: %v", err)
+	}
+	if _, err := db.sql.ExecContext(ctx,
+		`INSERT INTO models (id, source_id, display_name, search_key, state,
+		                     published_revision_id, candidate_revision_id, row_version, created_at, updated_at)
+		 VALUES ('legacy-model', 'legacy-src', 'Legacy', 'legacy', 'published', NULL, NULL, 1, ?, ?)`,
+		micro(testNow), micro(testNow)); err != nil {
+		t.Fatalf("seed legacy model: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// 退回 0004 之前：删掉新增的表/列/索引/外键，并删掉版本记录。
+	db, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("reopen before rollback: %v", err)
+	}
+	for _, stmt := range []string{
+		`ALTER TABLE models DROP FOREIGN KEY IF EXISTS fk_models_group`,
+		`ALTER TABLE models DROP INDEX IF EXISTS idx_models_group_version`,
+		`ALTER TABLE models DROP COLUMN group_id, DROP COLUMN version_label, DROP COLUMN version_sort,
+		     DROP COLUMN notes, DROP COLUMN group_locked`,
+		`DROP TABLE IF EXISTS model_groups`,
+		`ALTER TABLE roots DROP COLUMN download_enabled`,
+		`DELETE FROM schema_migrations WHERE version = 4`,
+	} {
+		if _, err := db.sql.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("roll back 0004 (%s): %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close after rollback: %v", err)
+	}
+
+	// 重新 Open：0004 必须重放到**已有数据**的库上，并给旧行补上列默认值。
+	db, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("Open after rollback (migration must apply to a populated db): %v", err)
+	}
+	defer db.Close()
+
+	var downloadEnabled int
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT download_enabled FROM roots WHERE id = 'legacy-root'`).Scan(&downloadEnabled); err != nil {
+		t.Fatalf("read legacy root download_enabled: %v", err)
+	}
+	if downloadEnabled != 1 {
+		t.Fatalf("legacy root download_enabled = %d, want 1 (column default must backfill old rows)", downloadEnabled)
+	}
+
+	var (
+		label   string
+		sortKey int64
+		notes   string
+		locked  int
+		groupID sql.NullString
+	)
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT version_label, version_sort, notes, group_locked, group_id FROM models WHERE id = 'legacy-model'`).
+		Scan(&label, &sortKey, &notes, &locked, &groupID); err != nil {
+		t.Fatalf("read legacy model: %v", err)
+	}
+	if label != "" || sortKey != 0 || notes != "" || locked != 0 {
+		t.Fatalf("legacy model defaults = %q/%d/%q/%d, want \"\"/0/\"\"/0", label, sortKey, notes, locked)
+	}
+	if groupID.Valid {
+		t.Fatalf("legacy model group_id = %q, want NULL (backfill 之前是未分组)", groupID.String)
+	}
+
+	// 迁移记录不得重复应用。
+	var applied int
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&applied); err != nil {
+		t.Fatalf("count migration 4: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("schema_migrations rows for version 4 = %d, want 1", applied)
+	}
+
+	// 再开一次：仍然只有一条记录（重开库不重复应用）。
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db, err = Open(dsn)
+	if err != nil {
+		t.Fatalf("third Open: %v", err)
+	}
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = 4`).Scan(&applied); err != nil {
+		t.Fatalf("count migration 4 after reopen: %v", err)
+	}
+	if applied != 1 {
+		t.Fatalf("schema_migrations rows for version 4 after reopen = %d, want 1", applied)
+	}
+}
+
+func versionIDs(vs []domain.ModelVersion) []domain.ModelID {
+	out := make([]domain.ModelID, len(vs))
+	for i, v := range vs {
+		out[i] = v.ModelID
+	}
+	return out
+}
