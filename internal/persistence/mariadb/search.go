@@ -3,6 +3,7 @@ package mariadb
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -24,51 +25,95 @@ const facetLimit = 200
 // 955 ms → 1.1 ms；50,000 模型上 facet_only 从 204 ms → 205 ms（无回退）。
 const materializeHint = `LIMIT 18446744073709551615`
 
-// groupKeyExpr 是组收敛的分区键：有组的按组，无组的每条自成一组。
+// groupKeyExpr 是组收敛的分组键：有组的按组，无组的每条自成一组。
 //
 // "model:<id>" 与 domain.ModelSummary.GroupKey 的未分组约定一致（ADR 0003 §3）：
 // SQL 与 JSON 对"谁和谁是一组"给出同一个答案，未分组的历史数据不需要回填才能正确收敛。
 const groupKeyExpr = `COALESCE(m.group_id, CONCAT('model:', m.id))`
 
+// representativeKey 是「代表版本」的可排序打包键，配合 MIN() 在一个 GROUP BY 里选出代表行。
+//
+// 为什么打包而不是窗口函数：窗口版必须物化整个可见集、再按 (gk, version_sort…) 排序，
+// `ORDER BY updated_at LIMIT` 因此失去提前停止能力（2 万模型实测 0.26 ms → 198 ms）。
+// 打包键把「取最大版本号、同版本取最新、再同时间取最小 id」变成一次 MIN() 聚合，
+// 只保留一个索引友好的 PK 回表（实测见 .superpowers/sdd/…/task-3-report.md）。
+//
+// 编码：两段各 19 位零填充的**补数**（INT64_MAX - x，x ≥ 0 ⇒ 仍是 19 位），再拼 id。
+// 字符串比较是字典序，补数让"最大"变成"最小"，于是 MIN() 一次给出三级排序的结果：
+//
+//	MIN(补(version_sort) ‖ 补(updated_at) ‖ id)  ==  该组 version_sort 最大、
+//	同值 updated_at 最大、再同值 id 最小的那一行（ADR 0003 §3 的完整规则）。
+//
+// id 从第 39 个字符开始（19 + 19）；两段定长，所以偏移是常量。
+const representativeKey = `CONCAT(
+			LPAD(9223372036854775807 - v.version_sort, 19, '0'),
+			LPAD(9223372036854775807 - v.updated_at, 19, '0'),
+			v.id)`
+
+// representativeIDOffset 是 representativeKey 里 id 的起始位置（1 基）。
+const representativeIDOffset = 39
+
 // visibleSetOpts 描述派生可见集的投影形态。
 type visibleSetOpts struct {
 	// summary 为 true 时投影整行模型（列表条目）并连接组、已发布版本（取预览能力）；
-	// 为 false 时只投影 m.id，供计数与分面聚合使用（省掉两次无用 JOIN）。
+	// 为 false 时只投影 id，供计数与分面聚合使用（省掉回表与两次 JOIN）。
 	summary bool
-	// materialize 为 true 时给派生表加物化提示：只有分面聚合需要——它把可见集当派生表
-	// JOIN 进标签聚合，被合并回外层会退化成逐行重算（见 materializeHint）。
-	// 列表与计数不需要：收敛路径的窗口函数本身就会强制物化。
+	// materialize 为 true 时给派生表加物化提示（逐版本路径的分面聚合需要，
+	// 见 materializeHint）。收敛路径的分组聚合本身就无法被合并，不需要它。
 	materialize bool
+}
+
+// collapsedGroupsSQL 返回「按组收敛」的聚合派生表：每组一行（代表版本 id + 可见版本数）。
+//
+// 形状（ADR 0003 §3）：
+//
+//	SELECT gk, COUNT(*) AS version_count, MIN(<打包键>) 取出的代表 id
+//	  FROM (<可见集，只投影 id/gk/version_sort/updated_at>) v
+//	 GROUP BY gk
+//
+// 关键点：
+//   - **可见性过滤先于收敛**：分组聚合的输入就是可见集，被 ACL 挡掉的版本既不参与
+//     代表版本竞选，也不进 version_count；
+//   - 只需要一次可见集扫描 + 一次哈希分组，没有额外的全量排序；
+//   - 计数与分面只用到 rep_id，无需回表 models（见 visibleSetSQL 的 id-only 形态）。
+func collapsedGroupsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *domain.TagType) (string, []any) {
+	where, args := searchWhere(vis, spec, skip)
+
+	var b strings.Builder
+	b.WriteString(`(SELECT v.gk AS gk, COUNT(*) AS version_count, SUBSTRING(MIN(` + representativeKey + `), ` +
+		strconv.Itoa(representativeIDOffset) + `) AS rep_id
+		  FROM (SELECT m.id AS id, ` + groupKeyExpr + ` AS gk,
+		               m.version_sort AS version_sort, m.updated_at AS updated_at` + visibleFrom + `
+		         WHERE ` + where + `) v
+		 GROUP BY v.gk)`)
+	return b.String(), args
 }
 
 // visibleSetSQL 构造「可见集（默认按组收敛）」派生表，返回含外层括号的 SQL 与参数。
 //
 // 收敛语义（ADR 0003 §3、设计稿 §4.1）：
-//   - 窗口函数在 WHERE 之后求值，因此**可见性过滤先于收敛**：被 ACL 挡掉的版本既不
-//     参与代表版本竞选，也不计入 version_count；
+//   - 可见性过滤先于收敛（见 collapsedGroupsSQL）；
 //   - 游标、排序、LIMIT 都在这个派生表**之外**由调用方施加，因此分页按收敛后的行计算；
-//   - 分面与总数复用同一份派生表，列表条数与分面计数不会互相矛盾。
+//   - 分面与总数复用同一份收敛集，列表条数与分面计数不会互相矛盾。
 //
-// spec.Ungrouped 为真时**完全不加窗口**（逐版本返回，兼容 ?grouped=false）：
-// 形状与改动前的查询一致（ORDER BY updated_at + LIMIT 可提前停止），version_count
-// 固定为 1——逐版本模式下每行就是它自己，收敛信息没有意义，多算一次全量窗口不值得
-// （实测 2 万模型上不加窗口 0.3 ms、加窗口 143 ms）。
+// 两种形态：
+//   - summary：收敛 → 按 rep_id 主键回表取整行（STRAIGHT_JOIN 固定"先聚合后回表"的顺序）；
+//   - id-only：只投影 rep_id，计数与分面用它，省掉回表与模型/组/版本三次 JOIN。
+//
+// spec.Ungrouped 为真时**完全不加收敛**（逐版本返回，兼容 ?grouped=false）：形状与
+// 改动前的查询一致（ORDER BY updated_at + LIMIT 可提前停止），version_count 固定为 1
+// ——逐版本模式下每行就是它自己，收敛信息没有意义，为它多扫一遍全量可见集不值得。
 func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *domain.TagType, opts visibleSetOpts) (string, []any) {
-	where, args := searchWhere(vis, spec, skip)
-
-	var cols strings.Builder
-	if opts.summary {
-		cols.WriteString(modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities`)
-	} else {
-		cols.WriteString(`m.id`)
-	}
-
-	var b strings.Builder
-	b.WriteString(`(SELECT `)
 	if spec.Ungrouped {
-		// version_count / rn 是常量占位：保持派生表的行形状（与收敛路径同序）一致，
-		// 扫描代码因此只有一份。
-		b.WriteString(cols.String() + `, 1 AS version_count, 0 AS rn` + visibleFrom)
+		where, args := searchWhere(vis, spec, skip)
+		var b strings.Builder
+		b.WriteString(`(SELECT `)
+		if opts.summary {
+			b.WriteString(modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities`)
+		} else {
+			b.WriteString(`m.id`)
+		}
+		b.WriteString(`, 1 AS version_count` + visibleFrom)
 		if opts.summary {
 			// 只投影 m.id 时（计数/分面）不需要组表：那里没有 g.* 引用。
 			b.WriteString(modelGroupsJoin)
@@ -83,17 +128,20 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 		return b.String(), args
 	}
 
-	b.WriteString(`w.* FROM (SELECT ` + cols.String() + `,
-			COUNT(*) OVER (PARTITION BY ` + groupKeyExpr + `) AS version_count,
-			ROW_NUMBER() OVER (PARTITION BY ` + groupKeyExpr + `
-				ORDER BY m.version_sort DESC, m.updated_at DESC, m.id ASC) AS rn`)
-	b.WriteString(visibleFrom)
-	b.WriteString(modelGroupsJoin)
-	if opts.summary {
-		b.WriteString(`
-			LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id`)
+	groups, args := collapsedGroupsSQL(vis, spec, skip)
+	if !opts.summary {
+		// rep_id 就是 id：计数与分面不需要回表。
+		return `(SELECT grp.rep_id AS id FROM ` + groups + ` grp)`, args
 	}
-	b.WriteString(` WHERE ` + where + `) w WHERE w.rn = 1 ` + materializeHint + `)`)
+
+	var b strings.Builder
+	b.WriteString(`(SELECT ` + modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities,
+			grp.version_count AS version_count
+		  FROM ` + groups + ` grp
+		  STRAIGHT_JOIN models m ON m.id = grp.rep_id
+		  JOIN sources s ON s.id = m.source_id
+		  LEFT JOIN model_groups g ON g.id = m.group_id
+		  LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id)`)
 	return b.String(), args
 }
 
@@ -134,9 +182,8 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		var (
 			capabilities string
 			versions     int
-			rank         int64 // rn：收敛路径已被 rn=1 过滤，逐版本路径是常量 0，这里只消费这一列
 		)
-		scanned, err := scanModelRow(rows, &capabilities, &versions, &rank)
+		scanned, err := scanModelRow(rows, &capabilities, &versions)
 		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("mariadb: scan search row: %w", err)

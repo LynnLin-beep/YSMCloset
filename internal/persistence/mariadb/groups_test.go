@@ -708,3 +708,86 @@ func versionIDs(vs []domain.ModelVersion) []domain.ModelID {
 	}
 	return out
 }
+
+// TestSearchRepresentativeBreaksTiesLikeTheADR 钉住「代表版本」的三级排序
+// （ADR 0003 §3：版本号最高 → 同版本取 updated_at 最新 → 再同时取 id 最小）。
+//
+// 这是聚合收敛（MIN(打包键)）与窗口版语义等价的关键：只看版本号、或只按 id 定胜负的
+// 实现都会在这里红。三个版本的版本号与 version_sort 完全相同，只有时间与 id 不同：
+//
+//	id         updated_at   期望
+//	tie-0-old    T+0          否（更新更早，尽管 id 最小）
+//	tie-2-new-b  T+1          否（与 tie-1-new-a 同时间，但 id 更大）
+//	tie-1-new-a  T+1          是（同版本号、同时间 → id 最小）
+func TestSearchRepresentativeBreaksTiesLikeTheADR(t *testing.T) {
+	db := openTestDB(t)
+	const versionSort = int64(1_000_000_000_000) // 都是 1.0
+
+	specs := []struct {
+		id     domain.ModelID
+		stamp  int
+		expect bool
+	}{
+		{"tie-0-old", 0, false},
+		{"tie-1-new-a", 1, true},
+		{"tie-2-new-b", 1, false},
+	}
+	err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		for _, s := range specs {
+			updated := testNow.Add(minutes(s.stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(s.id)), RootID: "root", RelPath: string(s.id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: s.id, SourceID: src.ID, DisplayName: "Tie Model", SearchKey: normalizeKey("Tie Model"),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", s.id)
+			}
+			if err := tx.Models().AssignGroup(ctx, s.id, "tie model", "Tie Model", "1.0", versionSort, updated); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("tie fixture: %v", err)
+	}
+
+	vis := domain.VisibilityFilter{UserID: "user-1", Role: domain.RoleViewer, PolicyEpoch: 3, CatalogEpoch: 5}
+	var res *domain.SearchResult
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		res, err = tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+		return err
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %v, want exactly one representative", summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	if item.VersionCount != 3 {
+		t.Fatalf("versionCount = %d, want 3", item.VersionCount)
+	}
+	for _, s := range specs {
+		if s.expect && item.ID != s.id {
+			t.Fatalf("representative = %s, want %s (max version_sort, then newest updated_at, then smallest id)",
+				item.ID, s.id)
+		}
+		if !s.expect && item.ID == s.id {
+			t.Fatalf("representative = %s, want %s", item.ID, "tie-1-new-a")
+		}
+	}
+}
