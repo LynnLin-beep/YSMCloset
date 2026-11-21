@@ -58,7 +58,9 @@ func (flowCatalog) BulkTag(context.Context, app.Tx, domain.Principal, app.BulkTa
 
 type flowPlanner struct{}
 
-func (flowPlanner) Parse(string, domain.Filters, int) (domain.SearchSpec, error) {
+// Parse 的变参 opts 必须与 app.QueryPlanner（= internal/search.Parse）一致：
+// 桩内忽略选项——本用例只跑 CreateRoot，不会解析检索请求。
+func (flowPlanner) Parse(string, domain.Filters, int, ...domain.SearchOption) (domain.SearchSpec, error) {
 	return domain.SearchSpec{}, domain.ErrUnsupported
 }
 func (flowPlanner) Encode(domain.CursorPosition) string { return "" }
