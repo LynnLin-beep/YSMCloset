@@ -459,133 +459,248 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 
 ---
 
-## 11. 版本组收敛的代价（2k 规模实测）
+## 11. 版本组收敛的代价（默认收敛 vs `grouped=false`，2k/20k 实测）
 
-本节回答一个问题：**默认的"按组收敛"让列表与分面变慢了多少？** 既有 §4 的数字是引入版本组
-（ADR 0003）之前测的，不能用来回答它；这里补一组对照，并且**只测量、不改算法**。
+本节回答一个问题：**默认的"按组收敛"让列表与分面慢了多少，以及那次"无组库跳过收敛"的守卫
+（`f1e4a13` / `db030e9`）把它改到了什么程度。** §1–§10 的既有数字是引入版本组（ADR 0003）
+之前测的，不能回答这个问题；本节是独立追加，不改上面任何数字。
 
-### 11.1 测法
+### 11.1 口径（看表前必读）
 
-- **测量点与 §3 完全一致**（同一 seam）：`WithTx → Identities.GroupsOfUser → Settings.Epochs →
-  Models.SearchVisible`，一次请求 = 一个事务；不经过 HTTP/JSON/游标编解码。
-- 两个臂只有一处不同：`domain.SearchSpec.Ungrouped`（`false` = 默认收敛；`true` = `?grouped=false` 逐版本）。
-  两者的 SQL 形状见 `internal/persistence/mariadb/search.go` 的 `visibleSetSQL`。
-- 每个（用例 × 模式）：预热 10–20 轮丢弃，100 样本（2k）/ 30 样本（20k），**重复 3 次取 p50 的中位数**，
-  以抵消 2 vCPU 机器上的抖动（单次运行的 p95 波动可达 2 倍，p50 稳定得多）。
-- 机器与本报告 §1 同一台（2 vCPU / 3.83 GiB，**低于** 4 vCPU/8 GiB 的设计目标）。
-- 数据集：`ymm-bench gen -models 2000 -seed 42`（2k）与 `-models 20000`（20k）。
+- **后端：全部是 MariaDB 10.11**（`scripts/mariadb.sh` 起的本地实例，同一 socket）。
+  **本节没有任何 SQLite 数字**，也不该与其他后端的数字并列比较（见 §11.6）。
+- **测量点与 §3 相同**（同一 seam）：`WithTx → Identities.GroupsOfUser → Settings.Epochs →
+  Models.SearchVisible`，一次请求 = 一个事务；不含 HTTP/JSON 与游标编解码。
+- **两臂只差一个字段**：`domain.SearchSpec.Ungrouped`（`false` = 默认收敛；
+  `true` = `?grouped=false` 逐版本）。
+- **用例名来自 `tests/perf` 的 `Cases()`**，含义：
+  `facet_only`（无关键词、5 个分面全算的最坏形态）、`page_1`（首页）、`page_10`/`page_100`
+  （深翻页）、`kw_ascii_word`（`sakura`，结果集小）、`page_100_keyword`（深翻页 + 关键词）。
+- **每个样本都含分面**：`Models.SearchVisible` 一次调用内固定发三条 SQL——列表、5 个分面计数
+  （无分面筛选时合并为 1 条聚合）、`COUNT(*)` 总数。所以下表的 p50/p95 是"整页请求（含分面）"的
+  时延，不是单条列表 SQL 的时延；表里另给"分面项数"一列，用来确认两臂返回的分面规模一致
+  （都是 295 项，说明快路径没有改变结果，只改变代价）。
+- **工具**：
+  - 默认（收敛）臂 = 仓库自带 `ymm-bench run -concurrency 1 -iterations N -warmup 10`（**权威数字**）。
+  - `grouped=false` 臂：`ymm-bench` 没有暴露这个开关，用同 seam、同 `perf.Summarize` 百分位的
+    临时程序测（已删除，调用链见 §11.7），并与默认臂的 `ymm-bench` 数字交叉对齐（§11.5 的偏差 ≤ 3%）。
+- 2 vCPU 机器上 p95 尾部抖动明显（单次 50 样本可抖 2×），因此关键结论另用 **N=100** 复核；
+  表中"重复"列是 3 次独立运行各自 p50 的原始值，取中位数使用。
 
-> **重要前提**：`ymm-bench gen` **不创建版本组**（`models.group_id` 全为 NULL）。
-> 对"有版本组"的一臂，用下面的 SQL 在每个数据集上把模型两两配成一组（20k → 10,000 组，
-> 每组 2 个版本），这是**合成分布**，不等同真实目录里"多数只有一个版本、少数有 2–5 个"的形状：
+### 11.2 结论先行
 
-```sql
-INSERT INTO model_groups (id, group_key, title, manual, created_at)
-  SELECT CONCAT('mg-', LPAD(seq, 6, '0')), CONCAT('gk-', LPAD(seq, 6, '0')),
-         CONCAT('组 ', seq), 0, 1700000000
-    FROM seq_1_to_1000;                 -- 20k 数据集改成 seq_1_to_10000
+1. **无组库（`models.group_id` 全 NULL，= 刚升级还没回填）已经走快路径**：默认与
+   `grouped=false` **数值同档**（2k 14.4 vs 13.9 ms；20k 113.5 vs 110.9 ms，p50），
+   而修复前 20k 无组是 359.7 ms。等价性由 `TestSearchSkipsConvergenceWhenNoGroupExists`
+   逐字段（Items/Facets/Total）断言，不是只比时延。
+2. **有组库仍走收敛**，代价随可见集放大：2k 24.2 vs 13.2 ms（1.8×）、20k 215.4 vs 112.5 ms（1.9×）；
+   p50 绝对差值 2k ≈ +11 ms、20k ≈ +103 ms。
+3. **p95 现状**：无组 2k 17.3 ms / 20k 122.2 ms；有组 2k 29.0 ms / **20k 228.8 ms**
+   （`ymm-bench` N=100）。20k 有组是全部档位里最接近 300 ms 预算的（最差 `page_1` 246.9 ms，
+   余量约 18%），但**当前没有超标项**。
 
-SET @rn := -1;
-UPDATE models m
-  JOIN (SELECT id, @rn := @rn + 1 AS rn FROM (SELECT id FROM models ORDER BY id) t) x ON x.id = m.id
-   SET m.group_id     = CONCAT('mg-', LPAD(FLOOR(x.rn/2) + 1, 6, '0')),
-       m.version_label = ELT(1 + (x.rn % 2), '1.0', '2.0'),
-       m.version_sort  = 1 + (x.rn % 2);
-```
+### 11.3 2,000 模型
 
-### 11.2 2,000 模型（100 样本 × 3 重复，中位 p50 / 中位 p95，单位 ms）
+数据集：`ymm-bench gen -models 2000 -seed 42`。有组档把模型两两成组（2,000 模型 → 1,000 组，
+每组 1.0/2.0 两个版本，SQL 见 §11.7）。
 
-**（a）数据集没有版本组**（`gen` 原样，等价于"升级后还没回填"的库）：
+**(a) 无组（`ymm_bench`）—— `ymm-bench`（权威，N=50，单次运行）**
 
-| 用例 | 收敛（默认）p50 | 收敛 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
+| 用例 | p50 (ms) | p95 (ms) | p99 (ms) | ≤300ms |
+|---|---:|---:|---:|:--:|
+| `facet_only` | 14.8 | 17.3 | 19.7 | ✅ |
+| `page_1` | 14.6 | 17.1 | 20.3 | ✅ |
+| `page_10` | 14.6 | 25.4 | 40.0 | ✅ |
+| `page_100` | 14.1 | 19.7 | 21.3 | ✅ |
+| `page_100_keyword` | 3.6 | 6.0 | 10.0 | ✅ |
+
+两臂对照（同库同主机，N=50 × 3 次重复，中位；`grouped=false` 臂用临时程序）：
+
+| 用例 | 默认 p50 | 默认 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
 |---|---:|---:|---:|---:|---:|
-| `facet_only` | **32.5** | 48.6 | **14.1** | 20.9 | 2.3× |
-| `page_1` | **33.0** | 64.8 | **14.3** | 18.1 | 2.3× |
-| `page_100` | **33.0** | 75.1 | **14.0** | 18.5 | 2.4× |
-| `kw_ascii_word`（`sakura`） | 3.6 | 6.4 | 3.0 | 3.8 | 1.2× |
+| `facet_only` | 14.4 | 16.4 | 13.9 | 22.1 | 1.0× |
+| `page_1` | 13.6 | 18.6 | 14.0 | 16.0 | 1.0× |
+| `page_100` | 13.5 | 18.3 | 14.1 | 18.1 | 1.0× |
+| `kw_ascii_word` | 2.9 | 3.8 | 2.9 | 4.7 | 1.0× |
 
-**（b）数据集有版本组**（两两成组，2,000 模型 → 1,000 组）：
+**(b) 有组（`ymm_bench_g`，1,000 组 × 2 版本）—— `ymm-bench`（权威，N=50）**
 
-| 用例 | 收敛（默认）p50 | 收敛 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
+| 用例 | p50 (ms) | p95 (ms) | p99 (ms) | ≤300ms |
+|---|---:|---:|---:|:--:|
+| `facet_only` | 25.2 | 29.0 | 33.1 | ✅ |
+| `page_1` | 24.4 | 28.4 | 30.6 | ✅ |
+| `page_10` | 22.2 | 28.2 | 31.5 | ✅ |
+| `page_100` | 23.2 | 29.3 | 32.1 | ✅ |
+| `page_100_keyword` | 12.8 | 31.0 | 40.0 | ✅ |
+
+两臂对照（N=50 × 3 次重复，中位）：
+
+| 用例 | 默认 p50 | 默认 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
 |---|---:|---:|---:|---:|---:|
-| `facet_only` | **25.3** | 33.1 | **14.4** | 27.4 | 1.8× |
-| `page_1` | **24.0** | 32.2 | **14.0** | 27.1 | 1.7× |
-| `page_100` | **23.9** | 27.8 | **14.2** | 19.1 | 1.7× |
-| `kw_ascii_word`（`sakura`） | 3.3 | 4.6 | 3.2 | 7.3 | ≈1.0× |
+| `facet_only` | 24.2 | 27.6 | 13.2 | 17.5 | 1.8× |
+| `page_1` | 24.1 | 28.4 | 14.1 | 19.0 | 1.7× |
+| `page_100` | 23.4 | 26.4 | 13.9 | 17.1 | 1.7× |
+| `kw_ascii_word` | 3.3 | 4.0 | 3.0 | 3.6 | 1.1× |
 
-**结论（2k）**：收敛的代价是**约 10–20 ms 的固定成本**，与"收敛掉多少行"关系不大——
-（b）里行数减半，收敛仍然比逐版本慢 1.7×。原因在源码里可查：一次检索请求会把"按组收敛"的
-派生表算**三次**（列表 1 次 + 分面组 1 次 + 总数 1 次，见 `SearchVisible` / `facets` /
-`countVisible`），每次都要对可见集做 `GROUP BY COALESCE(group_id, 'model:'||id)`
-并用字符串 `MIN(<打包键>)` 选代表行；在 2k 规模下这部分固定成本（≈10–20 ms）
-大于"行数减半"省下的分面聚合时间。两臂都远在 300 ms 预算内（最差 p95 75 ms）。
+### 11.4 20,000 模型
 
-### 11.3 20,000 模型（30 样本 × 3 重复，中位 p50 / 中位 p95，单位 ms）
+**(a) 无组（`ymm_bench_20k`，刚升级未回填的形状）—— `ymm-bench`（权威）**
 
-| 数据集 | 用例 | 收敛（默认）p50 | 收敛 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
-|---|---|---:|---:|---:|---:|---:|
-| 20k **无版本组** | `facet_only` | **359.7** | 920.5 | **121.4** | 143.6 | 3.0× |
-| 20k **无版本组** | `page_1` | **348.2** | 1074.1 | **125.3** | 245.3 | 2.8× |
-| 20k **无版本组** | `page_100` | **318.3** | 573.8 | **150.3** | 325.5 | 2.1× |
-| 20k **无版本组** | `kw_ascii_word` | 11.0 | 13.2 | 8.9 | 10.8 | 1.2× |
-| 20k **有版本组** | `facet_only` | **219.7** | 246.9 | **114.6** | 125.7 | 1.9× |
-| 20k **有版本组** | `page_1` | **229.5** | 527.4 | **119.3** | 233.9 | 1.9× |
-| 20k **有版本组** | `page_100` | **199.0** | 481.8 | **125.2** | 170.8 | 1.6× |
-| 20k **有版本组** | `kw_ascii_word` | 11.7 | 15.8 | 8.6 | 13.7 | 1.4× |
+| 用例 | p50 (ms) N=50 | p95 N=50 | p50 N=100 | p95 N=100 | ≤300ms |
+|---|---:|---:|---:|---:|:--:|
+| `facet_only` | 118.8 | 451.8 | **113.8** | **122.2** | ✅ |
+| `page_1` | 114.5 | 133.2 | 114.3 | 126.9 | ✅ |
+| `page_10` | 117.3 | 127.6 | 112.5 | 122.9 | ✅ |
+| `page_100` | 122.5 | 293.8 | 114.4 | 129.0 | ✅ |
+| `page_100_keyword` | 9.8 | 12.1 | 9.6 | 15.1 | ✅ |
 
-**结论（20k）**：收敛的成本随可见集规模**超线性**放大——2k 时多 20 ms，20k 无版本组时多约 240 ms，
-p95 直接越过 300 ms 预算。有版本组（行数减半）能把 p50 拉回约 200–230 ms，但**仍比逐版本慢 1.6–1.9×**：
-省下的分面聚合时间不足以抵消"分组聚合 × 3 次 + 字符串打包键"的成本。
+> 口径说明：N=50 那次的 `facet_only` p95 = 451.8 ms 来自**一个** 572 ms 的离群样本
+> （同轮 max=572.3），N=100 复核为 p95 122.2 / max 141.0，p50 两轮一致（118.8 vs 113.8）。
+> 因此以 N=100 为准：无组库没有超标项。
 
-### 11.4 建议（本任务未实施）
+两臂对照（N=30 × 3 次重复，中位）：
 
-按收益排序，全部属于后续任务：
+| 用例 | 默认 p50 | 默认 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
+|---|---:|---:|---:|---:|---:|
+| `facet_only` | 113.5 | 122.3 | 110.9 | 119.7 | 1.0× |
+| `page_1` | 113.4 | 130.0 | 114.6 | 131.5 | 1.0× |
+| `page_100` | 113.4 | 122.9 | 112.7 | 124.0 | 1.0× |
+| `kw_ascii_word` | 8.6 | 10.7 | 8.6 | 11.5 | 1.0× |
 
-1. **把"分组聚合"在一个请求内复用一次**：列表、分面、总数目前各算一遍同一份收敛派生表。
-   若改成一次物化（例如临时表或用同一份 CTE 的物化结果），20k 无版本组的 p50 有望直接降到 1/2 附近。
-2. **代表版本的打包键改用数值列**（两段定长整数 + id）而不是 `CONCAT(LPAD(...))` 字符串：
-   字符串 `MIN()` 的比较成本随组数线性增长，20k 组时是主要热点之一。
-3. **对"组数 ≈ 模型数"的库降低收敛成本**：`group_id IS NULL` 的行本来各自成组，
-   可以用 `UNION ALL` 分开处理（有组的部分聚合，无组的部分直通），避免为"未分组"付出聚合代价。
-4. 若上述都不做，至少让运维能把 `grouped=false` 当作大库的默认（例如按库规模给前端下发默认模式），
-   但那是产品口径变更，不在性能任务里定。
+**(b) 有组（`ymm_bench_20k`，10,000 组 × 2 版本）—— `ymm-bench`（权威）**
 
-### 11.5 复现
+| 用例 | p50 (ms) N=50 | p95 N=50 | p50 N=100 | p95 N=100 | ≤300ms |
+|---|---:|---:|---:|---:|:--:|
+| `facet_only` | 222.5 | 240.5 | **214.1** | **228.8** | ✅ |
+| `page_1` | 219.1 | 240.0 | 217.1 | 246.9 | ✅ |
+| `page_10` | 216.7 | 248.9 | 217.4 | 233.0 | ✅ |
+| `page_100` | 202.1 | 219.4 | 199.2 | 224.6 | ✅ |
+| `page_100_keyword` | 11.9 | 13.5 | 11.4 | 13.5 | ✅ |
 
-收敛臂可以直接用仓库里的工具复现（`ymm-bench` 没有 `Ungrouped` 开关，它只测默认收敛臂）：
+两臂对照（N=30 × 3 次重复，中位）：
+
+| 用例 | 默认 p50 | 默认 p95 | `grouped=false` p50 | `grouped=false` p95 | 倍数 |
+|---|---:|---:|---:|---:|---:|
+| `facet_only` | 215.4 | 231.1 | 112.5 | 122.8 | 1.9× |
+| `page_1` | 215.3 | 234.9 | 114.5 | 125.2 | 1.9× |
+| `page_100` | 200.5 | 220.3 | 114.5 | 123.8 | 1.7× |
+| `kw_ascii_word` | 11.7 | 15.6 | 8.7 | 12.1 | 1.3× |
+
+### 11.5 交叉验证与两个"不可比"声明
+
+**(a) 两套工具在同一库上的一致性**（默认臂，同库同主机，`ymm-bench` N=50 vs 临时程序 N=50×3 中位）：
+
+| 库 | 用例 | `ymm-bench` p50 / p95 | 临时程序 p50 / p95 |
+|---|---|---:|---:|
+| 2k 无组 | `facet_only` | 14.8 / 17.3 | 14.4 / 16.4 |
+| 2k 无组 | `page_1` | 14.6 / 17.1 | 13.6 / 18.6 |
+| 2k 有组 | `facet_only` | 25.2 / 29.0 | 24.2 / 27.6 |
+| 20k 无组 | `facet_only` | 113.8 / 122.2（N=100） | 113.5 / 122.3 |
+| 20k 有组 | `facet_only` | 214.1 / 228.8（N=100） | 215.4 / 231.1 |
+
+偏差 ≤ 3%，两套工具可以互相印证。
+
+**(b) 后端不可比**：`f1e4a13` 的提交信息里有一组 SQLite 数字（2k 无组 `17.59 → 2.68 ms`），
+那是**另一个后端、另一套测量脚本**（SQLite 走进程内文件，没有 unix socket 往返，
+绝对值天然低一个量级）。**本节所有数字都是 MariaDB**，不要与 SQLite 数字并列成一张表。
+同理，本报告 §4 的 50k MariaDB 基线与本节也不能直接比（数据集与用例不同）。
+
+**(c) `db030e9` / `f1e4a13` 提交信息里的性能数字不可采信**：其中
+`114.8 → 26.1 ms`、2k `3.82 ms`、以及上面那组 SQLite `17.59 → 2.68 ms` 与本附录的
+同库同主机重测结果差到 3× 量级，且未注明后端/用例/是否含分面（`114.8` 恰好等于修复后
+20k 无组的整页 p50，疑为串值）。**以本附录 §11.3/§11.4 的数字为准**；
+提交信息受历史记录不可改写所限，只能在这里更正。
+
+### 11.6 守卫前后（`f1e4a13` / `db030e9` 的效果）
+
+同一批库、同一台机器，修复前（`724ef4d`）与修复后（`db030e9` 之后）各 3 次重复的中位 p50：
+
+| 库 | 用例 | 修复前 p50 | 修复后 p50 | 变化 |
+|---|---|---:|---:|---|
+| 2k 无组 | `facet_only` | 32.5 | **14.4** | −56%（与 `grouped=false` 的 13.9 同档） |
+| 2k 无组 | `page_1` | 33.0 | **13.6** | −59% |
+| 2k 有组 | `facet_only` | 25.3 | **24.2** | ≈不变（探测为真 → 仍收敛） |
+| 2k 有组 | `page_1` | 24.0 | **24.1** | ≈不变 |
+| 20k 无组 | `facet_only` | 359.7 | **113.8** | −68% |
+| 20k 无组 | `page_1` | 348.2 | **114.3** | −67% |
+| 20k 有组 | `facet_only` | 219.7 | **214.1** | ≈不变 |
+| 20k 有组 | `page_1` | 229.5 | **217.1** | ≈不变 |
+
+这正是守卫的设计意图：**只对"库里一个组都没有"的库省下收敛**，有组库的行为一点不变。
+（修复前记录里 20k 有组的 p95 = 527 ms 属同一档位单次运行的尾部抖动：p50 前后一致
+215–230 ms，修复后 N=100 的 p95 是 228.8/246.9 ms。**以本轮 N=100 为准**。）
+
+### 11.7 仍存在的代价与建议（本任务未实施）
+
+穿透数据：**收敛的成本 = 一个请求里算三次分组派生表**（列表 + 分面组 + 总数，见
+`SearchVisible` / `facets` / `countVisible`），每次都要
+`GROUP BY COALESCE(group_id, 'model:'||id)` 并用字符串 `MIN(<打包键>)` 选代表行。
+它在"有组但组数远小于模型数"时最不划算（行数减半也只省下分面聚合的一部分）。
+
+按收益排序的建议：
+
+1. 一个请求内**复用一次**收敛派生表（列表/分面/总数共用），20k 有组的 p50 有望降到 ~1/2；
+2. 代表版本的打包键改成**数值列**（两段定长整数 + id）而不是 `CONCAT(LPAD(...))` 字符串；
+3. 把"有组/无组"的判断从"整库有没有组"细化到"这一页的可见集里有没有组"，
+   让"少量组 + 大量未分组"的库也能走快路径（当前只要有 1 行有 `group_id`，整库都走收敛）；
+4. 若都不做，就维持现状并把 `grouped=false` 作为大库的运维选项（本版默认收敛）。
+
+### 11.8 复现
 
 ```bash
 . scripts/env.sh && . scripts/ci-local-mariadb.sh
 go build -o .toolchain/tmp/ymm-bench ./cmd/ymm-bench
+
+# 1) 无组库（gen 原样，models.group_id 全 NULL）
 .toolchain/tmp/ymm-bench gen -db ymm_bench -models 2000 -seed 42 -workers 1 -chunk 200
 .toolchain/tmp/ymm-bench run -db ymm_bench -concurrency 1 -iterations 50 -warmup 10 \
   -only facet_only,page_1
+
+# 2) 有组库：同一个库上把模型两两成组（20k 把 seq_1_to_1000 改成 seq_1_to_10000）
+.toolchain/tmp/ymm-bench gen -db ymm_bench_g -models 2000 -seed 42 -workers 1 -chunk 200
+scripts/mariadb.sh sql ymm_bench_g -e "
+INSERT INTO model_groups (id, group_key, title, manual, created_at)
+  SELECT CONCAT('mg-', LPAD(seq, 6, '0')), CONCAT('gk-', LPAD(seq, 6, '0')),
+         CONCAT('组 ', seq), 0, 1700000000
+    FROM seq_1_to_1000;
+SET @rn := -1;
+UPDATE models m
+  JOIN (SELECT id, @rn := @rn + 1 AS rn FROM (SELECT id FROM models ORDER BY id) t) x ON x.id = m.id
+   SET m.group_id      = CONCAT('mg-', LPAD(FLOOR(x.rn/2) + 1, 6, '0')),
+       m.version_label = ELT(1 + (x.rn % 2), '1.0', '2.0'),
+       m.version_sort  = 1 + (x.rn % 2);"
+.toolchain/tmp/ymm-bench run -db ymm_bench_g -concurrency 1 -iterations 50 -warmup 10 \
+  -only facet_only,page_1
 ```
 
-本次实测的收敛臂与该命令的输出一致（同一库、N=50、单次运行）：
+`grouped=false` 臂需要一个能设 `domain.WithUngrouped(true)` 的调用点：本次用**未入库的临时程序**
+完成（`dist/tmp-benchcmp`，`dist/` 已 gitignore，跑完删除）。它的调用链与 `perf.Runner.once` 同形状：
 
-| 用例 | `ymm-bench run`（2k，未分组） | 本报告 11.2(a)（3 次重复中位） |
-|---|---:|---:|
-| `facet_only` | p50 35.0 / p95 48.2 | p50 32.5 / p95 48.6 |
-| `page_1` | p50 33.7 / p95 39.1 | p50 33.0 / p95 64.8 |
-| `kw_ascii_word` | p50 3.9 / p95 6.2 | p50 3.6 / p95 6.4 |
+```go
+dsn := perf.ReplaceDatabase(os.Getenv("YMM_DB_DSN"), dbName)
+db, _ := mariadb.Open(dsn); meta, _ := perf.LoadMeta(ctx, dsn)
+spec, _ := search.NewParser().Parse(req.Query, req.Filters, req.Limit,
+    domain.WithUngrouped(ungrouped))                 // 两臂唯一差别
+db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+    groups, _ := tx.Identities().GroupsOfUser(ctx, "user-bench-viewer")
+    pe, ce, _ := tx.Settings().Epochs(ctx)
+    vis := domain.VisibilityFilter{UserID: "user-bench-viewer", Role: domain.RoleViewer,
+        GroupIDs: groups, PolicyEpoch: pe, CatalogEpoch: ce}
+    _, err := tx.Models().SearchVisible(ctx, vis, spec)  // 百分位用 perf.Summarize
+    return err
+})
+```
 
-20k 口径同样一致（`ymm-bench run -only facet_only,page_1`，N=50）：
-`facet_only` p50 318.0 / p95 390.6、`page_1` p50 326.2 / p95 633.9、`page_100` p50 309.9，
-与本节的 359.7 / 348.2 / 318.3（3 次重复中位）同量级。
+要让这条臂变成可复现命令，建议给 `cmd/ymm-bench` 加 `-ungrouped` 并把模式纳入 `perf.Case`——
+那是后续任务，本次不改 `tests/perf`（T10 的写作用域）。
 
-逐版本臂（`grouped=false`）需要一个能设 `domain.WithUngrouped(true)` 的调用点：本次用一个
-**未入库的临时程序**完成（30 行：`mariadb.Open` → `perf.LoadMeta` →
-`search.NewParser().Parse(q, filters, limit, domain.WithUngrouped(true))` →
-`tx.Models().SearchVisible`）。要让这条臂变成可复现的命令，建议给 `cmd/ymm-bench` 加一个
-`-ungrouped` 参数并纳入 `perf.Case`——这是后续任务，本次不改 `tests/perf`。
+### 11.9 本次未测量（诚实清单）
 
-### 11.6 本次未测量（诚实清单）
-
-1. **50,000 模型**：只有 `--quick` 级的 2k 与 20k；50k 上 3 次重复的耗时约 40 分钟，超出本次窗口。
-   20k 已能看出趋势（成本随可见集超线性增长），但不能据此推断 50k 的绝对值。
-2. **10 并发**：只测单并发。收敛臂的额外成本是 CPU 型的（分组聚合），并发下会更早饱和；
-   未测即不下结论。
-3. **真实分布**：有版本组的一臂是"两两配对"的合成分布（见 11.1），不是真实目录的版本分布。
-4. **HTTP/JSON 与游标编解码**：与 §10.4 同一个未覆盖项，两臂都未包含。
-5. **`?grouped=false` 在真实浏览器里的端到端时延**：未测（前端只在 `grouped` 兼容开关上透传）。
+1. **50,000 模型**：只测到 20k。50k 上 3 次重复约需 40 分钟以上，超出窗口；20k 已能看出
+   趋势（代价随可见集近似线性、两次核对一致），但**不据此推断 50k 的绝对值**。
+2. **10 并发**：只测单并发。有组库的额外成本是 CPU 型（分组聚合 + 字符串 MIN），
+   并发下会更早饱和；未测即不下结论。
+3. **真实版本分布**：有组档是"两两配对"的合成数据（多数真实目录是"多数 1 个版本、少数 2–5 个"），
+   真实分布下收敛省下的行数更少，代价占比只会更高。
+4. **HTTP/JSON 与游标编解码**：两臂都不含，与 §10.4 是同一个未覆盖项。
+5. **前端 `?grouped=false` 的端到端时延**：未测（前端只透传参数）。

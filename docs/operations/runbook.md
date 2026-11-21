@@ -444,6 +444,10 @@ curl -b cookie -X POST /api/v1/admin/roots/<rootId>/filename-sync \
 
 - 「代表版本」= 组内版本号最大的那条（`version_sort` 降序，同号取 `updated_at` 最新，再同则 `id` 最小）。
 - 版本号排序是**数值键**（`1.10` 在 `1.9` 之后），不是字符串比较；没有版本词元的模型 `versionLabel` 为空串，CLI 显示「未标版本」。
+- **库里一个版本组都没有时**（刚升级、还没 `backfill-groups`，或目录里确实没有同名多版本），
+  默认模式与 `grouped=false` 的返回**逐字段相同**（每行自成一组、`versionCount` 恒 1），
+  而且不会为收敛付出代价。所以"升级后列表条数没变"是预期现象，不是回填没生效——
+  用 `ymm groups list` 确认组是否已建立。
 - 逐版本模式与默认模式的游标**互不通用**：切换模式后旧游标一律 `CURSOR_STALE`，需要重新拉第一页（这是有意的：否则会静默返回错页）。
 
 实测（临时库：2,000 模型、1,000 个组、每组 2 个版本）：
@@ -459,7 +463,7 @@ mg-000005  初音未来 000005  2    2.0 [model-0000009] · 1.0 [model-0000008]
 共 1000 个组，成员合计 2000 条（每行一次模型版本；标题带「（人工）」表示 manual=1，改名后自动分组不再覆盖它）
 ```
 
-`--json` 输出与 HTTP 的 `GET /admin/model-groups` 同字段（`id/groupKey/title/manual/memberCount`），另加 `members[]`：
+`--json` 输出与 HTTP 的 `GET /api/v1/admin/model-groups` 同字段（`id/groupKey/title/manual/memberCount`），另加 `members[]`：
 
 ```json
 [
@@ -484,9 +488,9 @@ mg-000005  初音未来 000005  2    2.0 [model-0000009] · 1.0 [model-0000008]
 
 | CLI | HTTP | 作用 |
 |---|---|---|
-| `ymm groups merge <groupId> <modelId>...` | `POST /admin/model-groups/{id}/members` | 把模型并入组 |
-| `ymm groups split <groupId> <modelId>...` | `POST /admin/model-groups/{id}/split` | 把组内模型拆到一个新组 |
-| `ymm groups rename <groupId> "新标题"` | `PATCH /admin/model-groups/{id}` | 改组标题 |
+| `ymm groups merge <groupId> <modelId>...` | `POST /api/v1/admin/model-groups/{id}/members` | 把模型并入组 |
+| `ymm groups split <groupId> <modelId>...` | `POST /api/v1/admin/model-groups/{id}/split` | 把组内模型拆到一个新组 |
+| `ymm groups rename <groupId> "新标题"` | `PATCH /api/v1/admin/model-groups/{id}` | 改组标题 |
 
 必须知道的语义：
 
@@ -559,6 +563,10 @@ bin/ymm groups list | head
   **每次运行都从最小来源 ID 重新开始**，不会续跑到表尾——它用于"先看前 N 条的效果"。
 - `--json` 给脚本用（`scanned/assigned/detached/groups/skipped/failed`）。
   有模型分组失败（`failed > 0`）时退出码非零：定时脚本不要把它当成功。
+- **回填后请重拉第一页**：回填只写派生列（`group_id/version_label/version_sort`），
+  **不递增目录代次**，所以旧游标不会 `CURSOR_STALE` —— 但列表的"代表版本"已经变了，
+  继续用旧游标翻页会漏行或重复（游标里存的是上一页最后一行的 `updated_at`+`id`）。
+  客户端与脚本在回填后重新从第一页取，不要复用回填前的游标。
 - 回填后仍建议人工看一眼 `ymm groups list`：自动分组只保证"同名同组"，把不该合并的合成一组
   要用 `ymm groups split` 拆开（见 §21）。
 
@@ -588,14 +596,14 @@ bin/ymm groups list | head
 - 每**一个**下载请求都会在 `<data-dir>/tmp` 落一份**完整 zip**（目录型来源现场打包），读完或客户端断开即删。
 - **没有并发配额**：N 个并发下载 = N 份临时 zip 同时在盘上。运维约束（代码里不做隐式限流）：
   - `<data-dir>` 可用空间 ≥ 单个最大包体积 × 预期最大并发数（留余量）；
-  - 并发下载数由反代/前置限流控制，不要直接对公网开放 `/models/{id}/package`；
+  - 并发下载数由反代/前置限流控制，不要直接对公网开放 `/api/v1/models/{id}/package`；
   - 清理兜底：进程崩溃可能留下 `pkg-*.zip`，可按前缀手工清理（`<data-dir>/tmp/pkg-*`）。
 - 前端详情页用 fetch + blob 取件（为了区分离散的 403），**整包进内存**；数百 MiB 的包请用
   `curl -OJ` 或浏览器直连 URL，不要点详情页按钮。
 
 ### HEAD 也会完整打包（已知代价）
 
-`GET /models/{id}/package` 在 Go 1.22+ 的路由里同时匹配 HEAD，因此 **HEAD 请求会走到同一套
+`GET /api/v1/models/{id}/package` 在 Go 1.22+ 的路由里同时匹配 HEAD，因此 **HEAD 请求会走到同一套
 守卫与打包逻辑**（大目录可能是数十秒 CPU + 一份临时 zip），只是响应体被丢弃、且**不写**
 `model.package_download` 审计（`app.WithPackageProbe`）。
 

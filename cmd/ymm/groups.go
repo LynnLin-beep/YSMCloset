@@ -52,6 +52,7 @@ const groupsUsage = `用法: ymm groups <list|merge|split|rename> [flags] [参�
   --sqlite <path>    SQLite 备选后端（未设 --db-dsn 时生效）
   --data-dir <dir>   数据目录（预览缓存；默认取 YMM_DATA_DIR 或 .data）
   --as <用户名>      以哪个管理员身份执行（默认：第一个启用中的 admin）
+  --json             结构化输出；**只有 list 支持**（写操作只有一行结果，看退出码）
 
 以 "-" 开头的标题或 modelId 用 -- 隔开，例如：
   ymm groups rename mg-1 -- "-2.0 修复版"
@@ -89,23 +90,31 @@ type groupsFlags struct {
 	sqlite  *string
 	dataDir *string
 	as      *string
-	// asJSON 仅在 withJSON 的子命令里非 nil（写操作不接受 --json）。
+	// asJSON 注册在每个子命令上，但只有 list 认它：写操作（merge/split/rename）
+	// 在解析后显式拒绝，好过让 flag 包抛出 "flag provided but not defined: -json"
+	// 全家桶（那句话既没说清是哪个命令不支持，也没给出替代方案）。
 	asJSON *bool
 }
 
-// newGroupsFlags 注册公共 flags。withJSON 为假时不注册 --json（写操作没有结构化输出）。
-func newGroupsFlags(name string, withJSON bool) *groupsFlags {
+// newGroupsFlags 注册公共 flags（含 --json；写操作由调用方拒绝，见 errJSONUnsupported）。
+func newGroupsFlags(name string) *groupsFlags {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	g := &groupsFlags{fs: fs}
 	g.dbDSN = fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
 	g.sqlite = fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	g.dataDir = fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（预览缓存）")
 	g.as = fs.String("as", "", "以哪个管理员身份执行（默认第一个启用中的 admin）")
-	if withJSON {
-		g.asJSON = fs.Bool("json", false, "以 JSON 输出")
-	}
+	g.asJSON = fs.Bool("json", false, "以 JSON 输出（仅 list 支持）")
 	return g
 }
+
+// errJSONUnsupported 是写操作收到 --json 时的提示。
+//
+// 写操作只有一行结果（"已并入 …"），没有可结构化的载荷；而"有没有成功"由退出码表达，
+// 这正是脚本需要的。所以这里不是"还没实现"，是"不该有"。
+var errJSONUnsupported = errors.New(
+	"merge/split/rename 不支持 --json（写操作只打印一行结果，成功与否看退出码）；" +
+		"要结构化输出请用 ymm groups list --json")
 
 // runtime 用与其它子命令相同的姿势组装对象图（storageArgs → wire.Build）。
 func (g *groupsFlags) runtime() (*wire.Runtime, error) {
@@ -187,7 +196,7 @@ type groupView struct {
 }
 
 func runGroupsList(args []string) error {
-	g := newGroupsFlags("groups list", true)
+	g := newGroupsFlags("groups list")
 	pos, err := g.parse(args)
 	if err != nil {
 		return err
@@ -337,10 +346,13 @@ func runGroupsSplit(args []string) error {
 // 而不是模型 id。标题里可以有空格，因此只接受"用引号包起来的一个参数"；多给的参数
 // 一律当作误用报错，而不是把后半个标题悄悄丢掉。
 func runGroupsRename(args []string) error {
-	g := newGroupsFlags("groups rename", false)
+	g := newGroupsFlags("groups rename")
 	pos, err := g.parse(args)
 	if err != nil {
 		return err
+	}
+	if *g.asJSON {
+		return errJSONUnsupported
 	}
 	if len(pos) != 2 {
 		return errors.New(`用法: ymm groups rename <groupId> "新标题"（标题含空格必须加引号）`)
@@ -375,10 +387,13 @@ func runGroupsRename(args []string) error {
 //
 // rename 不复用它：那里的第二个位置参数是标题而不是模型 id（见 runGroupsRename）。
 func runGroupMutation(name string, args []string, op func(*wire.Runtime, domain.Principal, domain.ModelGroupID, []domain.ModelID) (string, error)) error {
-	g := newGroupsFlags(name, false)
+	g := newGroupsFlags(name)
 	pos, err := g.parse(args)
 	if err != nil {
 		return err
+	}
+	if *g.asJSON {
+		return errJSONUnsupported
 	}
 	if len(pos) < 2 {
 		return fmt.Errorf("用法: ymm %s <groupId> <modelId>...", name)
@@ -425,7 +440,10 @@ func groupOpErr(err error) error {
 	case errors.Is(err, domain.ErrNotFound):
 		return fmt.Errorf("组或模型不存在，或对当前管理员不可见: %w", err)
 	case errors.Is(err, domain.ErrForbidden):
-		return fmt.Errorf("当前账户没有编辑权限（需要 admin 或 editor）: %w", err)
+		// CLI 只会以 admin 主体调用（findAdminUser 拒绝非 admin 账户），所以走到这里
+		// 说明该账户在执行期间不再是编辑者/管理员（被降级或禁用）。别写"需要 admin 或
+		// editor"——那会让人以为 CLI 也可以用 editor，而 CLI 从不会这么做。
+		return fmt.Errorf("该管理员账户当前没有编辑权限（执行期间被降级/禁用？）；用 --as 指定一个启用中的 admin: %w", err)
 	case errors.Is(err, domain.ErrConflict):
 		return fmt.Errorf("资源状态不允许该操作（split 的模型不在该组？）: %w", err)
 	case errors.Is(err, domain.ErrUnauthorized):
