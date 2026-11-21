@@ -105,6 +105,15 @@ type txCtxKey struct{}
 // 事务内必须只通过传入的 Tx 访问数据：连接池只有 1 个连接，
 // 在事务未结束时旁路使用 db.sql 会自锁。为尽早暴露该错误，
 // 嵌套调用 WithTx 会直接返回错误而不是死锁。
+//
+// 这里**不做**死锁重试，与 MariaDB 版不同（MariaDB 的 WithTx 会在事务边界重跑
+// 整个 fn）。为什么策略不同：
+//   - SQLite 是单写者（SetMaxOpenConns(1)），不存在两个写事务互相持锁等对方，
+//     因此没有 InnoDB 那种「死锁是预期行为」的场景；
+//   - 写锁竞争的表现是 SQLITE_BUSY，已由连接串里的 busy_timeout(5000) 在驱动层
+//     等待解决，应用层再重试只会把一个已经不存在的失败模式当成常态；
+//   - 事务内重试单条语句在这里同样无意义（回滚是事务级的），而整事务重跑没有
+//     需要救的错误，只会平白引入「回调必须可安全重跑」的契约负担。
 func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
 	if ctx == nil {
 		ctx = context.Background()

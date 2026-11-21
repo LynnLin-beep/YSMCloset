@@ -89,8 +89,9 @@ func (r *sourceRepo) ListByRoot(ctx context.Context, rootID domain.RootID) ([]do
 // 在 REPEATABLE READ 下，对**不存在的行**执行 UPDATE 会在索引区间上加间隙锁，
 // 多个 worker 并发登记同根目录的不同路径时极易 1213 死锁（性能基线实测必现）。
 //
-// 并发插入同一唯一索引区间仍可能死锁（insert-intention 锁冲突是 InnoDB 的预期行为），
-// 因此外面套了有界重试。
+// 并发插入同一唯一索引区间仍可能死锁（insert-intention 锁冲突是 InnoDB 的预期行为）。
+// 重试不在本函数里做：死锁会回滚**整个事务**，在事务内重试单条语句只会跑在一个
+// 已回滚的事务上；重试上移到 WithTx 的事务边界（db.go 的 retryTx），由它整事务重跑。
 //
 // 契约：不覆盖既有行的 id 与 created_at；**空状态表示"保留既有状态"**——
 // 所以插入分支用 pending，更新分支用调用方原样传入的值（空串时保留原值）。
@@ -102,24 +103,21 @@ func (r *sourceRepo) Upsert(ctx context.Context, s domain.Source) (*domain.Sourc
 	if insertStatus == "" {
 		insertStatus = domain.SourcePending
 	}
-	err := retryOnDeadlock(ctx, 3, func() error {
-		_, execErr := r.q.ExecContext(ctx,
-			`INSERT INTO sources (`+sourceColumns+`)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON DUPLICATE KEY UPDATE
-			   file_kind = VALUES(file_kind),
-			   size_bytes = VALUES(size_bytes),
-			   mtime_ns = VALUES(mtime_ns),
-			   content_digest = VALUES(content_digest),
-			   generation = VALUES(generation),
-			   status = COALESCE(NULLIF(?, ''), status),
-			   scan_generation = VALUES(scan_generation),
-			   updated_at = VALUES(updated_at)`,
-			s.ID, s.RootID, s.RelPath, string(s.FileKind), s.SizeBytes, s.MTimeNS, s.ContentDigest,
-			s.Generation, string(insertStatus), s.ScanGeneration, micro(s.CreatedAt), micro(s.UpdatedAt),
-			string(s.Status))
-		return execErr
-	})
+	_, err := r.q.ExecContext(ctx,
+		`INSERT INTO sources (`+sourceColumns+`)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON DUPLICATE KEY UPDATE
+		   file_kind = VALUES(file_kind),
+		   size_bytes = VALUES(size_bytes),
+		   mtime_ns = VALUES(mtime_ns),
+		   content_digest = VALUES(content_digest),
+		   generation = VALUES(generation),
+		   status = COALESCE(NULLIF(?, ''), status),
+		   scan_generation = VALUES(scan_generation),
+		   updated_at = VALUES(updated_at)`,
+		s.ID, s.RootID, s.RelPath, string(s.FileKind), s.SizeBytes, s.MTimeNS, s.ContentDigest,
+		s.Generation, string(insertStatus), s.ScanGeneration, micro(s.CreatedAt), micro(s.UpdatedAt),
+		string(s.Status))
 	if err != nil {
 		return nil, fmt.Errorf("mariadb: upsert source: %w", err)
 	}

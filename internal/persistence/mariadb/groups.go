@@ -72,15 +72,13 @@ func (r *groupRepo) Ensure(ctx context.Context, groupKey, title string, now time
 		title = key
 	}
 	// 并发 Ensure 同一组键会撞唯一索引区间（insert-intention 锁），InnoDB 报 1213 是
-	// 预期行为，标准做法是有界重试整个语句（与 sources.Upsert 同口径）。
-	err := retryOnDeadlock(ctx, 3, func() error {
-		_, execErr := r.q.ExecContext(ctx,
-			`INSERT INTO model_groups (id, group_key, title, manual, created_at)
-			 VALUES (?, ?, ?, 0, ?)
-			 ON DUPLICATE KEY UPDATE id = id`,
-			string(groupIDFor(key)), key, title, micro(now))
-		return execErr
-	})
+	// 预期行为。重试不在本函数里做：死锁回滚的是整个事务，事务内重试单条语句只会在
+	// 已回滚的事务上继续跑；重试上移到 WithTx 的事务边界（db.go 的 retryTx）。
+	_, err := r.q.ExecContext(ctx,
+		`INSERT INTO model_groups (id, group_key, title, manual, created_at)
+		 VALUES (?, ?, ?, 0, ?)
+		 ON DUPLICATE KEY UPDATE id = id`,
+		string(groupIDFor(key)), key, title, micro(now))
 	if err != nil {
 		return nil, fmt.Errorf("mariadb: ensure model group %q: %w", key, err)
 	}

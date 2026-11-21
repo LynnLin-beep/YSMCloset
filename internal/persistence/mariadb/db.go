@@ -22,6 +22,9 @@
 //     （不用 INSERT IGNORE：它会吞掉其它错误）。
 //  8. 时间戳仍是 UTC 微秒整数（BIGINT），micro/fromMicro 语义与 sqlite 相同。
 //  9. WithTx 仍禁止嵌套（尽早暴露「事务里再开事务」的 bug），但允许连接池并发。
+//  10. 死锁重试在**事务边界**：InnoDB 的 1213 会回滚整个事务，因此 WithTx 对
+//     1213/1205 重跑整个回调（最多 3 次），而不是在事务内重试单条语句。
+//     代价是回调必须「可安全重跑」——不要在回调里做不可撤销的外部副作用。
 //
 // 事务隔离沿用 InnoDB 默认 REPEATABLE READ，不改全局隔离级别；Claim 与入队去重
 // 回查使用锁定读（FOR UPDATE [SKIP LOCKED]），因为快照读可能看不到并发事务刚提交的行。
@@ -125,10 +128,85 @@ func (db *DB) Stats() sql.DBStats { return db.sql.Stats() }
 
 type txCtxKey struct{}
 
+const (
+	// txRetryAttempts 是事务的总尝试次数（含首次）：InnoDB 死锁是预期行为，但重试
+	// 次数越多锁竞争越容易放大，3 次（首次 + 2 次重试）足够吃掉一次性冲突。
+	txRetryAttempts = 3
+	// txRetryBaseDelay 是退避基数：第 1 次重试前 10ms、第 2 次前 20ms。
+	txRetryBaseDelay = 10 * time.Millisecond
+)
+
+// txRetryBackoff 返回第 retry 次重试前的等待时间（retry 从 1 开始）。
+//
+// 线性小退避而不是指数：死锁的双方都在等对方放锁，稍等即可让其中一方先跑完；
+// 退避过大只会把延迟直接加到请求上。
+func txRetryBackoff(retry int) time.Duration {
+	if retry < 1 {
+		retry = 1
+	}
+	return time.Duration(retry) * txRetryBaseDelay
+}
+
+// retryTx 是事务级重试驱动器：fn 每被调用一次就代表「一次完整的事务尝试」
+// （开事务 → 跑业务回调 → 提交/回滚），返回可重试的锁冲突时整段重跑。
+//
+// 为什么重试必须上移到事务边界，而不是在事务内重试单条语句：InnoDB 检测到死锁后
+// 回滚的是**整个事务**（报 1213 之后那条连接上已经没有活事务了）。在事务内重试
+// 单条语句，只会在一个「已回滚/半死」的事务里继续执行——既救不了这次操作，还会让
+// 事务里后续的语句都跑在死事务上（表现为莫名其妙的 1205/1206 或静默丢写）。
+//
+// 参数约定：attempts 含首次（<1 视为 1）；backoff 给出第 retry 次重试前的等待，
+// 传 nil 表示不退避；ctx 为 nil 视为不取消。仅 isDeadlock 认定的错误才重试，
+// 其它错误与 ctx 取消都立即返回——返回的是调用方最后一次拿到的错误（不换成
+// ctx.Err），让上层仍能按 SQL 错误码分类。
+func retryTx(attempts int, backoff func(retry int) time.Duration, ctx context.Context, fn func() error) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var err error
+	for try := 1; try <= attempts; try++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if !isDeadlock(err) || try == attempts {
+			return err
+		}
+		if ctx != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			if backoff != nil {
+				if d := backoff(try); d > 0 {
+					timer := time.NewTimer(d)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return err
+					case <-timer.C:
+					}
+				}
+			}
+		}
+	}
+	return err
+}
+
 // WithTx 在单个事务中执行 fn；fn 返回错误则回滚。
 //
 // 与 sqlite 版一致：嵌套调用直接返回错误而不是死锁——事务里再开事务会把
 // 「读判定与写同快照」这一约束悄悄破坏掉。
+//
+// 死锁重试发生在**事务边界**：fn 返回 1213（死锁）/1205（锁等待超时）时，
+// 本次事务已整体回滚，WithTx 会重新开事务并重跑整个 fn，最多 txRetryAttempts 次
+// （见 retryTx 的注释：事务内重试单条语句在 InnoDB 下没有意义）。
+//
+// fn 的契约：**必须可安全重跑**——只做数据库操作或幂等的外部读；不要在 fn 里做
+// 不可撤销的外部副作用（改文件名、发消息、扣款），否则重跑会把副作用再做一遍。
+// 现有调用点满足：文件改名在事务外（scanner/filenames.go）、下载是只读、
+// 审计随事务回滚。
+//
+// 重试只发生在最外层：嵌套调用在进 retryTx 之前就被拒绝，内层错误一路返回给
+// 最外层，由最外层决定是否整事务重跑。
 func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -136,6 +214,13 @@ func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx
 	if ctx.Value(txCtxKey{}) != nil {
 		return fmt.Errorf("mariadb: WithTx must not be nested")
 	}
+	return retryTx(txRetryAttempts, txRetryBackoff, ctx, func() error {
+		return db.runTx(ctx, fn)
+	})
+}
+
+// runTx 是单次事务尝试：开事务、跑 fn、提交；任何非提交路径都回滚。
+func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
 	sqlTx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("mariadb: begin: %w", err)
@@ -372,38 +457,10 @@ func isDuplicateKey(err error) bool {
 // scanner 是 *sql.Row / *sql.Rows 的公共最小接口。
 type scanner interface{ Scan(dest ...any) error }
 
-// retryOnDeadlock 对 InnoDB 死锁（1213）与锁等待超时（1205）做有界重试。
+// isDeadlock 判断是否为可重试的锁冲突（死锁 1213 / 锁等待超时 1205）。
 //
-// 为什么需要：并发 INSERT 到同一个唯一索引区间时，insert-intention 锁之间的
-// 死锁是 InnoDB 的**预期行为**（不是 bug），标准做法是由客户端重试整个事务/语句。
-// 实测：8 个写者并发登记同根目录的不同路径，单条 ODKU 仍可能 1213。
-//
-// 只对这两类错误重试，且最多 attempts 次：其它错误立即返回，避免把确定性失败
-// 变成慢速重试。
-func retryOnDeadlock(ctx context.Context, attempts int, fn func() error) error {
-	if attempts < 1 {
-		attempts = 1
-	}
-	var err error
-	for i := 0; i < attempts; i++ {
-		if err = fn(); err == nil {
-			return nil
-		}
-		if !isDeadlock(err) {
-			return err
-		}
-		if ctx != nil {
-			select {
-			case <-ctx.Done():
-				return err
-			case <-time.After(time.Duration(i+1) * 10 * time.Millisecond):
-			}
-		}
-	}
-	return err
-}
-
-// isDeadlock 判断是否为可重试的锁冲突。
+// 只给 retryTx 用：它判断的是「这次事务尝试要不要整段重跑」，不是在事务内
+// 重试单条语句（见 retryTx 注释）。
 func isDeadlock(err error) bool {
 	if err == nil {
 		return false

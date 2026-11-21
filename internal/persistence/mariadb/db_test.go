@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 
@@ -320,6 +321,176 @@ func TestWithTxRejectsNesting(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("nested WithTx did not fail")
+	}
+}
+
+// ---- 事务级死锁重试 ---------------------------------------------------------
+//
+// 为什么要单测驱动器而不是只测集成：真实两连接死锁在 CI 里不稳定，但「什么时候
+// 该重试、重试几次、什么时候不该重试」是纯逻辑，必须能廉价地反复验证。
+
+// deadlockErr 造一个与驱动真实错误同形的死锁错误（1213）。
+func deadlockErr() error {
+	return &mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}
+}
+
+// lockWaitTimeoutErr 造一个锁等待超时错误（1205），与 1213 同一类可重试错误。
+func lockWaitTimeoutErr() error {
+	return &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded; try restarting transaction"}
+}
+
+// TestRetryTxSucceedsOnFirstAttempt 钉住正常路径：只跑一次，不做任何退避。
+func TestRetryTxSucceedsOnFirstAttempt(t *testing.T) {
+	calls, backoffs := 0, 0
+	err := retryTx(3, func(int) time.Duration { backoffs++; return 0 }, context.Background(), func() error {
+		calls++
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retryTx err = %v, want nil", err)
+	}
+	if calls != 1 {
+		t.Fatalf("fn calls = %d, want 1", calls)
+	}
+	if backoffs != 0 {
+		t.Fatalf("backoff calls = %d, want 0 (成功时不该退避)", backoffs)
+	}
+}
+
+// TestRetryTxRetriesDeadlockThenSucceeds 钉住核心行为：前两次 1213、第三次成功
+// → fn 跑 3 次、返回 nil，且两次退避都发生了。
+func TestRetryTxRetriesDeadlockThenSucceeds(t *testing.T) {
+	calls := 0
+	var delays []int
+	err := retryTx(3, func(retry int) time.Duration {
+		delays = append(delays, retry)
+		return 0
+	}, context.Background(), func() error {
+		calls++
+		if calls <= 2 {
+			return deadlockErr()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retryTx err = %v, want nil", err)
+	}
+	if calls != 3 {
+		t.Fatalf("fn calls = %d, want 3", calls)
+	}
+	if len(delays) != 2 || delays[0] != 1 || delays[1] != 2 {
+		t.Fatalf("backoff retry indices = %v, want [1 2]", delays)
+	}
+}
+
+// TestRetryTxGivesUpAfterAttempts 钉住上界：三次都 1213 → 返回最后一次错误、
+// 恰好尝试 attempts 次（不能无限重试）。
+func TestRetryTxGivesUpAfterAttempts(t *testing.T) {
+	calls := 0
+	err := retryTx(3, func(int) time.Duration { return 0 }, context.Background(), func() error {
+		calls++
+		if calls == 3 {
+			return lockWaitTimeoutErr() // 最后一次换成 1205：返回的必须是「最后一次」的错误
+		}
+		return deadlockErr()
+	})
+	if calls != 3 {
+		t.Fatalf("fn calls = %d, want 3", calls)
+	}
+	if mysqlErrCode(err) != 1205 {
+		t.Fatalf("retryTx err = %v (code %d), want last error 1205", err, mysqlErrCode(err))
+	}
+}
+
+// TestRetryTxReturnsNonDeadlockImmediately 钉住「确定性失败不重试」：普通错误
+// 立即返回，避免把业务错误放大成慢速重试。
+func TestRetryTxReturnsNonDeadlockImmediately(t *testing.T) {
+	want := errors.New("boom")
+	calls, backoffs := 0, 0
+	err := retryTx(3, func(int) time.Duration { backoffs++; return 0 }, context.Background(), func() error {
+		calls++
+		return want
+	})
+	if !errors.Is(err, want) {
+		t.Fatalf("retryTx err = %v, want %v", err, want)
+	}
+	if calls != 1 {
+		t.Fatalf("fn calls = %d, want 1", calls)
+	}
+	if backoffs != 0 {
+		t.Fatalf("backoff calls = %d, want 0", backoffs)
+	}
+}
+
+// TestRetryTxStopsOnContextCancel 钉住取消语义：ctx 已取消时不再重试，
+// 立即把死锁错误交回调用方（而不是吞掉它换成 ctx.Err）。
+func TestRetryTxStopsOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls, backoffs := 0, 0
+	err := retryTx(3, func(int) time.Duration { backoffs++; return 0 }, ctx, func() error {
+		calls++
+		return deadlockErr()
+	})
+	if mysqlErrCode(err) != 1213 {
+		t.Fatalf("retryTx err = %v (code %d), want deadlock 1213", err, mysqlErrCode(err))
+	}
+	if calls != 1 {
+		t.Fatalf("fn calls = %d, want 1（取消后不得再试）", calls)
+	}
+	if backoffs != 0 {
+		t.Fatalf("backoff calls = %d, want 0", backoffs)
+	}
+}
+
+// TestWithTxRetriesWholeTransactionOnDeadlock 是事务级重试的集成用例：
+// fn 首次写入后返回伪造的 1213，WithTx 必须重开事务重跑整个 fn，第二次正常提交。
+//
+// 用「首次也真的写一行、且两次写同一个主键/唯一路径」来同时钉住两件事：
+//   - 重试真的发生了（fn 被调用 2 次，且第二次没有撞 1062 —— 说明第一次的事务
+//     确实回滚了，行没留下来）；
+//   - 最终数据真的落库（库里恰好 1 行）。
+//
+// 不依赖两条连接制造真死锁：真死锁在 CI 里不稳定，而「1213 之后整事务重跑」
+// 才是本层要保证的行为（死锁检测本身是 InnoDB 的职责）。
+func TestWithTxRetriesWholeTransactionOnDeadlock(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	calls := 0
+	err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		calls++
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root-retry", Path: "/retry", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		if calls == 1 {
+			return deadlockErr()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("fn calls = %d, want 2（1213 后必须重跑整个事务）", calls)
+	}
+
+	// 首次尝试的那一行必须随回滚消失，最终库里有且只有一行。
+	var rows int
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM roots WHERE id = 'root-retry'`).Scan(&rows); err != nil {
+		t.Fatalf("count roots: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("roots rows = %d, want 1（首次尝试必须已整体回滚）", rows)
+	}
+	var path string
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT path FROM roots WHERE id = 'root-retry'`).Scan(&path); err != nil {
+		t.Fatalf("select root path: %v", err)
+	}
+	if path != "/retry" {
+		t.Fatalf("root path = %q, want /retry", path)
 	}
 }
 
