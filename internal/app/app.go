@@ -93,6 +93,12 @@ type Config struct {
 	// 目录先估算再打包，估算或文件大小超过此值返回 domain.ErrPayloadTooLarge（413），
 	// 且在打开响应流之前失败——避免半截响应。
 	PackageMaxBytes int64
+	// PackageTempDir 是目录包现场打 zip 的落脚目录（设计稿 §6 的 <data-dir>/tmp）。
+	//
+	// 为什么必须可配而不是直接用 os.TempDir()：生产上 /tmp 常是 tmpfs，
+	// 一个 512 MiB 的包会直接把内存挤爆；组合根因此传 <data-dir>/tmp。
+	// 空串回落系统临时目录，只为让未走 wire 的嵌入方/测试仍能工作。
+	PackageTempDir string
 }
 
 // defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6，`YMM_PACKAGE_MAX_BYTES`）。

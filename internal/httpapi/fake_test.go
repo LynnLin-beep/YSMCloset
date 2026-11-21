@@ -52,6 +52,7 @@ type fakeService struct {
 	createGroupFn         func(ctx context.Context, p domain.Principal, name string) (*domain.Group, error)
 	setMembersFn          func(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error
 	versionsFn            func(ctx context.Context, p domain.Principal, modelID domain.ModelID) ([]domain.ModelVersion, error)
+	openPackageFn         func(ctx context.Context, p domain.Principal, modelID domain.ModelID) (*domain.PackageStream, error)
 	listModelGroupsFn     func(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error)
 	mergeGroupFn          func(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
 	splitGroupFn          func(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
@@ -519,6 +520,15 @@ func (f *fakeService) Versions(ctx context.Context, p domain.Principal, modelID 
 		return nil, errNotImplemented
 	}
 	return f.versionsFn(ctx, p, modelID)
+}
+
+// OpenPackage 记录调用；默认未实现（未设置 fn 时下载处理器会得到 500，而不是 200 空流）。
+func (f *fakeService) OpenPackage(ctx context.Context, p domain.Principal, modelID domain.ModelID) (*domain.PackageStream, error) {
+	f.note("OpenPackage")
+	if f.openPackageFn == nil {
+		return nil, errNotImplemented
+	}
+	return f.openPackageFn(ctx, p, modelID)
 }
 
 // ListGroups 记录调用；默认未实现（注意：参数与返回值都是**模型组**，不是 ACL 用户组）。

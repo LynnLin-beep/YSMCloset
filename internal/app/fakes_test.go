@@ -13,6 +13,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"testing"
 	"time"
@@ -20,6 +21,10 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/search"
 )
+
+// errFakeNotImplemented 是"端口方法实现了但本包用例不该调用它"的显式信号：
+// 让越界使用以错误显形，而不是被一个永远返回零值的桩掩盖（与返回 nil 的整块仓储同旨）。
+var errFakeNotImplemented = errors.New("fake: method not implemented")
 
 // ---------------------------------------------------------------------------
 // Store / Tx
@@ -35,6 +40,8 @@ func newFakeStore() *fakeStore {
 	s.tx = &fakeTx{
 		models:   &fakeModels{byID: map[domain.ModelID]*fakeModel{}},
 		groups:   &fakeGroups{byID: map[domain.ModelGroupID]*fakeGroup{}, byKey: map[string]domain.ModelGroupID{}, models: nil},
+		sources:  newFakeSources(),
+		roots:    newFakeRoots(),
 		audit:    &fakeAudit{},
 		settings: &fakeSettings{policyEpoch: 7, catalogEpoch: 11},
 	}
@@ -52,6 +59,8 @@ func (s *fakeStore) Close() error { return nil }
 type fakeTx struct {
 	models   *fakeModels
 	groups   *fakeGroups
+	sources  *fakeSources
+	roots    *fakeRoots
 	audit    *fakeAudit
 	settings *fakeSettings
 }
@@ -65,8 +74,8 @@ func (tx *fakeTx) Groups() GroupRepo        { return tx.groups }
 func (tx *fakeTx) Revisions() RevisionRepo  { return nil }
 func (tx *fakeTx) Tags() TagRepo            { return nil }
 func (tx *fakeTx) Policies() PolicyRepo     { return nil }
-func (tx *fakeTx) Roots() RootRepo          { return nil }
-func (tx *fakeTx) Sources() SourceRepo      { return nil }
+func (tx *fakeTx) Roots() RootRepo          { return tx.roots }
+func (tx *fakeTx) Sources() SourceRepo      { return tx.sources }
 func (tx *fakeTx) Jobs() JobRepo            { return nil }
 func (tx *fakeTx) Artifacts() ArtifactRepo  { return nil }
 func (tx *fakeTx) Audit() AuditRepo         { return tx.audit }
@@ -78,6 +87,7 @@ func (tx *fakeTx) Settings() SettingsRepo   { return tx.settings }
 
 type fakeModel struct {
 	id           domain.ModelID
+	sourceID     domain.SourceID
 	displayName  string
 	state        domain.ModelState
 	versionLabel string
@@ -157,6 +167,7 @@ func (f *fakeModels) Get(ctx context.Context, id domain.ModelID) (*domain.Model,
 	}
 	return &domain.Model{
 		ID:          m.id,
+		SourceID:    m.sourceID,
 		DisplayName: m.displayName,
 		State:       m.state,
 		RowVersion:  m.rowVersion,
@@ -175,7 +186,9 @@ func (f *fakeModels) Detail(ctx context.Context, vis domain.VisibilityFilter, id
 		// 与适配器一致：不存在与不可见对外同形。
 		return nil, domain.ErrNotFound
 	}
-	return &domain.ModelDetail{ModelSummary: m.summary(nil)}, nil
+	// Detail 只做 ACL（不看发布状态与来源状态）：真实适配器的 visibleClause 会把
+	// 这两种状态折进可见性，这里有意保持更窄的判定，好让用例层的状态守卫可被覆盖。
+	return &domain.ModelDetail{ModelSummary: m.summary(nil), SourceID: m.sourceID}, nil
 }
 
 func (f *fakeModels) Versions(ctx context.Context, vis domain.VisibilityFilter, modelID domain.ModelID) ([]domain.ModelVersion, error) {
@@ -590,6 +603,8 @@ type testApp struct {
 	store      *fakeStore
 	models     *fakeModels
 	groups     *fakeGroups
+	sources    *fakeSources
+	roots      *fakeRoots
 	audit      *fakeAudit
 	settings   *fakeSettings
 	authorizer fakeAuthorizer
@@ -621,6 +636,8 @@ func newTestApp(t *testing.T) *testApp {
 		store:      store,
 		models:     store.tx.models,
 		groups:     store.tx.groups,
+		sources:    store.tx.sources,
+		roots:      store.tx.roots,
 		audit:      store.tx.audit,
 		settings:   store.tx.settings,
 		authorizer: authorizer,
@@ -639,4 +656,82 @@ var (
 // versionSort 复刻适配器的版本排序键（major*1e12 + minor*1e6 + patch）。
 func versionSort(major, minor, patch int64) int64 {
 	return major*1_000_000_000_000 + minor*1_000_000 + patch
+}
+
+// ---------------------------------------------------------------------------
+// 来源与根目录（下载用例 app/download.go 用；其余用例不触及这两个仓储）
+// ---------------------------------------------------------------------------
+
+// fakeSources 复刻 SourceRepo 的读语义：只实现下载用例真正调用的 Get，
+// 其余方法返回 errFakeNotImplemented——「用例偷偷多用了端口」会立刻显形，
+// 而不是被一个永远返回零值的桩掩盖。
+type fakeSources struct {
+	byID map[domain.SourceID]*domain.Source
+}
+
+func newFakeSources() *fakeSources {
+	return &fakeSources{byID: map[domain.SourceID]*domain.Source{}}
+}
+
+func (s *fakeSources) add(src domain.Source) { s.byID[src.ID] = &src }
+
+func (s *fakeSources) Get(ctx context.Context, id domain.SourceID) (*domain.Source, error) {
+	if src, ok := s.byID[id]; ok {
+		return src, nil
+	}
+	return nil, domain.ErrNotFound
+}
+
+func (s *fakeSources) ByPath(ctx context.Context, rootID domain.RootID, relPath string) (*domain.Source, error) {
+	return nil, errFakeNotImplemented
+}
+func (s *fakeSources) ListByRoot(ctx context.Context, rootID domain.RootID) ([]domain.Source, error) {
+	return nil, errFakeNotImplemented
+}
+func (s *fakeSources) Upsert(ctx context.Context, src domain.Source) (*domain.Source, error) {
+	return nil, errFakeNotImplemented
+}
+func (s *fakeSources) MarkMissingNotSeen(ctx context.Context, rootID domain.RootID, scanGeneration int64, now time.Time) (int64, error) {
+	return 0, errFakeNotImplemented
+}
+func (s *fakeSources) SetStatus(ctx context.Context, id domain.SourceID, status domain.SourceStatus, now time.Time) error {
+	return errFakeNotImplemented
+}
+func (s *fakeSources) Rename(ctx context.Context, id domain.SourceID, newRelPath string, now time.Time) error {
+	return errFakeNotImplemented
+}
+
+// fakeRoots 与 fakeSources 同形：只实现 RootRepo.Get。
+type fakeRoots struct {
+	byID map[domain.RootID]*domain.Root
+}
+
+func newFakeRoots() *fakeRoots {
+	return &fakeRoots{byID: map[domain.RootID]*domain.Root{}}
+}
+
+func (r *fakeRoots) add(root domain.Root) { r.byID[root.ID] = &root }
+
+func (r *fakeRoots) Get(ctx context.Context, id domain.RootID) (*domain.Root, error) {
+	if root, ok := r.byID[id]; ok {
+		return root, nil
+	}
+	return nil, domain.ErrNotFound
+}
+
+func (r *fakeRoots) Create(ctx context.Context, root domain.Root) error { return errFakeNotImplemented }
+func (r *fakeRoots) List(ctx context.Context) ([]domain.Root, error) {
+	return nil, errFakeNotImplemented
+}
+func (r *fakeRoots) SetEnabled(ctx context.Context, id domain.RootID, enabled bool) error {
+	return errFakeNotImplemented
+}
+func (r *fakeRoots) SetTrusted(ctx context.Context, id domain.RootID, trusted bool) error {
+	return errFakeNotImplemented
+}
+func (r *fakeRoots) SetFilenameTags(ctx context.Context, id domain.RootID, enabled bool) error {
+	return errFakeNotImplemented
+}
+func (r *fakeRoots) SetDownloadEnabled(ctx context.Context, id domain.RootID, enabled bool) error {
+	return errFakeNotImplemented
 }

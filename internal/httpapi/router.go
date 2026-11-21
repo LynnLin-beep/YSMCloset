@@ -39,6 +39,7 @@ var routeSpecs = []routeSpec{
 	{method: http.MethodGet, path: "/models/{id}", bind: func(s *server) http.HandlerFunc { return s.modelDetail }},
 	{method: http.MethodPatch, path: "/models/{id}", bind: func(s *server) http.HandlerFunc { return s.patchModel }},
 	{method: http.MethodGet, path: "/models/{id}/versions", bind: func(s *server) http.HandlerFunc { return s.modelVersions }},
+	{method: http.MethodGet, path: "/models/{id}/package", bind: func(s *server) http.HandlerFunc { return s.downloadPackage }},
 	{method: http.MethodPost, path: "/models/bulk-tag", bind: func(s *server) http.HandlerFunc { return s.bulkTag }},
 	{method: http.MethodGet, path: "/models/{id}/revisions/{rev}/preview", bind: func(s *server) http.HandlerFunc { return s.preview }},
 	{method: http.MethodGet, path: "/models/{id}/revisions/{rev}/resources/{rid}", bind: func(s *server) http.HandlerFunc { return s.previewResource }},

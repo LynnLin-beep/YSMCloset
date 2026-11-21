@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
@@ -51,6 +52,15 @@ type Options struct {
 	IDs app.IDGen
 	// EnableJobLoop 为 true 时在后台消费持久队列。
 	EnableJobLoop bool
+	// AllowPackageDownload 打开原包下载（YMM_ALLOW_PACKAGE_DOWNLOAD）。
+	//
+	// 显式字段优先于环境变量：进程内的测试与嵌入方不应靠改进程环境来配置一个用例。
+	// 两处任一为真即放行（false 无法"压过"环境变量）——环境变量是部署期旋钮，
+	// 运行期收紧走 roots.download_enabled（第二道开关，见 app.Config）。
+	AllowPackageDownload bool
+	// PackageMaxBytes 是原包下载的单包上限（YMM_PACKAGE_MAX_BYTES，默认 512 MiB）。
+	// 零值交给 app.Config 归一（<=0 回落到默认值），这里不重复定义默认值。
+	PackageMaxBytes int64
 }
 
 // Backend 是存储后端标识。
@@ -107,6 +117,47 @@ func DBPath(dataDir string) string { return filepath.Join(dataDir, "ymm.db") }
 // CacheRoot 返回预览缓存目录。
 func CacheRoot(dataDir string) string { return filepath.Join(dataDir, "cache") }
 
+// PackageTempDir 返回原包下载临时 zip 的目录（设计稿 §6：`<data-dir>/tmp`）。
+func PackageTempDir(dataDir string) string { return filepath.Join(dataDir, "tmp") }
+
+// envFlag 解析布尔型环境变量：1/true/yes/on（大小写不敏感）为真，其余（含未设置）为假。
+//
+// 不做 strconv.ParseBool 的原因：ParseBool 接受 "t"/"T"/"TRUE"/"0"/"f" 等一堆写法，
+// 而运维文档只承诺一组；静默接受更多写法会让"我配了 on 为什么没生效"变成猜谜。
+func envFlag(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// envBytes 解析字节数型环境变量（纯十进制字节数）；未设置或非法返回 0。
+//
+// 非法值返回 0 而不是报错：0 会由 app.Config 归一成默认上限（512 MiB），
+// 属于"配错就退回安全默认值"；若在此处报错，一个手误就会让服务起不来。
+func envBytes(name string) int64 {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+// firstPositive 返回第一个正数；全非正返回 0（交给下游归一成默认值）。
+func firstPositive(values ...int64) int64 {
+	for _, v := range values {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
 	if opts.Backend() == "" {
@@ -140,6 +191,13 @@ func Build(opts Options) (*Runtime, error) {
 	}
 	if err := os.MkdirAll(cacheRoot, 0o750); err != nil {
 		return nil, fmt.Errorf("wire: create cache dir: %w", err)
+	}
+	// 原包下载的临时 zip 落地目录（<data-dir>/tmp，设计稿 §6）。
+	// 必须在数据目录里（而不是系统 /tmp）：许多部署把 /tmp 挂在 tmpfs 上，
+	// 512 MiB 的包会把内存挤爆；同时保证轮换/备份能按同一棵树清理。
+	packageTempDir := PackageTempDir(opts.DataDir)
+	if err := os.MkdirAll(packageTempDir, 0o750); err != nil {
+		return nil, fmt.Errorf("wire: create package temp dir: %w", err)
 	}
 
 	db, err := openStore(opts)
@@ -209,6 +267,14 @@ func Build(opts Options) (*Runtime, error) {
 		Bindings:     db.Bindings(),
 		FilenameSync: filenameSyncAdapter{inner: sc},
 		Logger:       log,
+		Config: app.Config{
+			// 全局开关：显式参数或环境变量，任一为真即放行；都没配就是关闭（fail-closed）。
+			AllowPackageDownload: opts.AllowPackageDownload || envFlag("YMM_ALLOW_PACKAGE_DOWNLOAD"),
+			// 上限：显式参数优先，其次环境变量，最后留给 app.Config 归一成 512 MiB。
+			PackageMaxBytes: firstPositive(opts.PackageMaxBytes, envBytes("YMM_PACKAGE_MAX_BYTES")),
+			// 临时 zip 的落脚点；app 侧若拿到空串会回落到系统临时目录（仅测试路径会走到）。
+			PackageTempDir: packageTempDir,
+		},
 	})
 	if err != nil {
 		_ = db.Close()

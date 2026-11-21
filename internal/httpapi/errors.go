@@ -21,6 +21,19 @@ var errPayloadTooLarge = errors.New("httpapi: payload too large")
 // 而稳定码（以及它们的先后顺序）集中在本文件，不散落在 handler 里。
 var errDuplicateVersion = fmt.Errorf("%w: duplicate version label in group", domain.ErrConflict)
 
+// errSourceUnavailable / errDownloadDisabled 是下载端点的两个具体码载体。
+//
+// 与 errDuplicateVersion 同一个套路：用例层只返回通用哨兵（T8 签名已冻结），
+// 由 handler 把它们包成"带稳定码"的错误，classify 再翻译。下载用例里
+//   - domain.ErrConflict 只有"源不可用"（未发布 / 来源非 active）一种含义；
+//   - domain.ErrForbidden 只有"下载未开启"（全局或根）一种含义。
+//
+// 因此这两个具体码不会与其它用例的 409/403 混淆，顺序上仍排在通用码之前。
+var (
+	errSourceUnavailable = fmt.Errorf("%w: package source unavailable", domain.ErrConflict)
+	errDownloadDisabled  = fmt.Errorf("%w: package download disabled", domain.ErrForbidden)
+)
+
 // 对外错误码。只使用稳定码，便于前端与测试分支判断。
 const (
 	codeUnauthorized       = "UNAUTHORIZED"
@@ -29,6 +42,8 @@ const (
 	codeCursorStale        = "CURSOR_STALE"
 	codeConflict           = "CONFLICT"
 	codeDuplicateVersion   = "DUPLICATE_VERSION"
+	codeSourceUnavailable  = "SOURCE_UNAVAILABLE"
+	codeDownloadDisabled   = "DOWNLOAD_DISABLED"
 	codePreconditionFailed = "PRECONDITION_FAILED"
 	codeValidationFailed   = "VALIDATION_FAILED"
 	codeRateLimited        = "RATE_LIMITED"
@@ -45,6 +60,8 @@ const (
 	msgCursorStale        = "cursor is stale; re-run the query"
 	msgConflict           = "resource state does not allow this operation"
 	msgDuplicateVersion   = "duplicate version label in group"
+	msgSourceUnavailable  = "package source is unavailable"
+	msgDownloadDisabled   = "package download is disabled"
 	msgPreconditionFailed = "resource version conflict"
 	msgValidationFailed   = "request validation failed"
 	msgRateLimited        = "too many requests"
@@ -77,6 +94,9 @@ func classify(err error) (status int, code, message string) {
 		return http.StatusUnauthorized, codeUnauthorized, msgUnauthorized
 	case errors.Is(err, domain.ErrNotFound):
 		return http.StatusNotFound, codeNotFound, msgNotFound
+	// 具体码排在通用的 ErrForbidden 之前：errDownloadDisabled 自身也 Is(ErrForbidden)。
+	case errors.Is(err, errDownloadDisabled):
+		return http.StatusForbidden, codeDownloadDisabled, msgDownloadDisabled
 	case errors.Is(err, domain.ErrForbidden):
 		return http.StatusForbidden, codeForbidden, msgForbidden
 	case errors.Is(err, domain.ErrPreconditionFailed):
@@ -86,6 +106,8 @@ func classify(err error) (status int, code, message string) {
 	// 具体码必须排在通用 ErrConflict 之前：errDuplicateVersion 自身也 Is(ErrConflict)。
 	case errors.Is(err, errDuplicateVersion):
 		return http.StatusConflict, codeDuplicateVersion, msgDuplicateVersion
+	case errors.Is(err, errSourceUnavailable):
+		return http.StatusConflict, codeSourceUnavailable, msgSourceUnavailable
 	case errors.Is(err, domain.ErrConflict):
 		return http.StatusConflict, codeConflict, msgConflict
 	case errors.Is(err, domain.ErrValidation):

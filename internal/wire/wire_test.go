@@ -53,3 +53,64 @@ func TestOpenStoreRequiresBackend(t *testing.T) {
 		t.Fatal("openStore 在没有后端时应报错")
 	}
 }
+
+// TestEnvFlag 锁定布尔环境变量的解析口径：只承认文档承诺的四种真值。
+//
+// 多认写法（t/T/TRUE/0）会让"我明明配了 on 为什么没生效/关不掉"变成猜谜，
+// 这正是部署期开关最容易出的运维事故。
+func TestEnvFlag(t *testing.T) {
+	cases := map[string]bool{
+		"1": true, "true": true, "TRUE": true, " on ": true, "yes": true, "Yes": true,
+		"0": false, "false": false, "off": false, "": false, "enabled": false, "2": false,
+	}
+	for raw, want := range cases {
+		t.Setenv("YMM_TEST_ENV_FLAG", raw)
+		if got := envFlag("YMM_TEST_ENV_FLAG"); got != want {
+			t.Fatalf("envFlag(%q) = %v, want %v", raw, got, want)
+		}
+	}
+	if envFlag("YMM_TEST_ENV_FLAG_UNSET") {
+		t.Fatal("未设置应视为关闭（fail-closed）")
+	}
+}
+
+// TestEnvBytes 锁定字节数解析：只接受正整数，非法值回落 0（由 app.Config 归一成默认上限）。
+func TestEnvBytes(t *testing.T) {
+	cases := map[string]int64{
+		"": 0, "0": 0, "-1": 0, "abc": 0, "1048576": 1048576, " 2048 ": 2048, "1.5": 0,
+	}
+	for raw, want := range cases {
+		t.Setenv("YMM_TEST_ENV_BYTES", raw)
+		if got := envBytes("YMM_TEST_ENV_BYTES"); got != want {
+			t.Fatalf("envBytes(%q) = %d, want %d", raw, got, want)
+		}
+	}
+}
+
+// TestFirstPositive 锁定"显式参数 > 环境变量 > 默认"的取舍只剩一个正数。
+func TestFirstPositive(t *testing.T) {
+	cases := []struct {
+		in   []int64
+		want int64
+	}{
+		{[]int64{5, 9}, 5},
+		{[]int64{0, 9}, 9},
+		{[]int64{-1, 0}, 0},
+		{nil, 0},
+	}
+	for _, c := range cases {
+		if got := firstPositive(c.in...); got != c.want {
+			t.Fatalf("firstPositive(%v) = %d, want %d", c.in, got, c.want)
+		}
+	}
+}
+
+// TestPackageTempDirUnderDataDir 锁定临时 zip 落在 <data-dir>/tmp（设计稿 §6）。
+//
+// 落到系统 /tmp 会在 tmpfs 部署上把 512 MiB 的包塞进内存，而且备份/清理策略看不到它。
+func TestPackageTempDirUnderDataDir(t *testing.T) {
+	dataDir := filepath.Join("srv", "ymm")
+	if got, want := PackageTempDir(dataDir), filepath.Join(dataDir, "tmp"); got != want {
+		t.Fatalf("PackageTempDir = %q, want %q", got, want)
+	}
+}

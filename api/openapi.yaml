@@ -166,6 +166,60 @@ paths:
               schema: { $ref: '#/components/schemas/ModelVersionList' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /models/{id}/package:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [library]
+      summary: 下载该版本的源包（受控，默认关闭；流式返回）
+      description: >-
+        前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、
+        全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、
+        目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、
+        包大小 ≤ YMM_PACKAGE_MAX_BYTES（默认 512 MiB）。
+        目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径），
+        不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。
+        任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。
+        注意：当前可见性谓词已包含「已发布 + 来源 active」，因此未发布与来源 missing
+        的版本与"不存在"同形（404），409 只在"可见但源已不可用（如根被停用）"时出现。
+      responses:
+        '200':
+          description: 源包字节流（单文件直传，或目录现场打包的 zip）
+          headers:
+            Content-Disposition:
+              description: 'attachment; filename="<safe name>"'
+              schema: { type: string }
+            X-Content-Type-Options:
+              schema: { type: string, enum: [nosniff] }
+            Cache-Control:
+              schema: { type: string, enum: ['private, no-store'] }
+            Content-Length:
+              description: 精确字节数（目录包为打包后的 zip 大小）
+              schema: { type: integer, format: int64 }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: 下载未开启（全局开关或根开关关闭），code = DOWNLOAD_DISABLED
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '404':
+          description: 不可见、不存在，或目标路径未通过路径守卫（含符号链接与根外路径）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: 源不可用（版本未发布、来源非 active、根已停用），code = SOURCE_UNAVAILABLE
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413':
+          description: 源包超过 YMM_PACKAGE_MAX_BYTES，code = PAYLOAD_TOO_LARGE
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /models/bulk-tag:
     post:
       tags: [library]

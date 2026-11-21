@@ -39,6 +39,12 @@ type Service interface {
 	MergeGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
 	SplitGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
 	RenameGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, title string) error
+	// OpenPackage 返回该版本的原包字节流（受控：默认关闭，见设计稿 §6）。
+	//
+	// 契约：全部守卫（可见/发布状态/来源状态/全局开关/根开关/路径/大小）都在
+	// **返回流之前**完成；返回非 nil error 时响应还没有开始写，handler 仍能给出
+	// 正确的状态码。成功返回的流的 Close 会释放文件句柄并删除临时 zip。
+	OpenPackage(ctx context.Context, p domain.Principal, modelID domain.ModelID) (*domain.PackageStream, error)
 
 	// Preview 返回已审 IR 字节与资源索引；资源本身经 PreviewResource 单独取。
 	Preview(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, adminRoute bool) (*PreviewBundle, error)

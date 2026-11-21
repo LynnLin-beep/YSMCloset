@@ -74,10 +74,14 @@ func sortedKeys(m map[string]bool) []string {
 //	POST /admin/model-groups/{id}/members
 //	POST /admin/model-groups/{id}/split
 //
+// 43 → 44（ADR 0003 / Task 8）：新增 1 个操作
+//
+//	GET  /models/{id}/package
+//
 // `GET /models?grouped=false` 只是既有路径新增查询参数，不新增操作。
 // 组端点用 /admin/model-groups 而不是 /admin/groups：后者已是 ACL 用户组
 // （GET/POST/PUT members），同一路径段不能同时表示两种资源。
-const wantOperationCount = 43
+const wantOperationCount = 44
 
 // TestRoutesMatchOpenAPI 是任务要求的「路由表 ↔ OpenAPI 对齐」测试。
 // 少一条、多一条或方法写错都会失败。
