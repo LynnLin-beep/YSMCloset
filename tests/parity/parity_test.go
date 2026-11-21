@@ -523,6 +523,18 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 	//   - lock_v20（locked=0，2.0）+ 空组键 → 退成自成一组、版本号清空；
 	//   - 缺行 → ErrNotFound（不能把"被锁定"误报成 404，也不能反过来）。
 	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		// 先来一次"锁定行被重扫到新版本号"（组键不变）：锁定行只跟版本号，
+		// 不改归属、也不该在组表里留下任何东西。
+		if err := tx.Models().AssignGroup(ctx, s.models["lock_v10"], "locked_set", "Locked Set",
+			"1.5", 1_000_500_000_000, time.Now().UTC()); err != nil {
+			return err
+		}
+		rescanned, err := tx.Models().Detail(ctx, visFor(s, "a", "b"), s.models["lock_v10"])
+		if err != nil {
+			return err
+		}
+		snap.GroupOps["locked-rescan"] = detailString(rescanned)
+
 		if err := tx.Models().AssignGroup(ctx, s.models["lock_v10"], "  ", "ignored", "", 0, time.Now().UTC()); err != nil {
 			return err
 		}
@@ -1147,7 +1159,7 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	afterLocked := rowOf(t, s.Rows["after-detach"], "mdl_lock_v10")
 	assertFields(t, afterLocked, map[int]string{
 		1: "locked_set", // 组归属没被抹掉
-		3: "1.0",        // 版本徽标没被抹掉
+		3: "1.5",        // 重扫写入的新版本号，没被空组键抹掉
 		5: "1",          // 组内只剩它自己
 	})
 	afterUnlocked := rowOf(t, s.Rows["after-detach"], "mdl_lock_v20")
@@ -1158,6 +1170,19 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	})
 	if s.GroupOps["detach-missing"] != "true" {
 		t.Fatalf("空组键作用于不存在的模型应返回 ErrNotFound，got %q", s.GroupOps["detach-missing"])
+	}
+	// 锁定行被重扫到**新版本号**（组键不变）：只跟版本号，归属与组表都不动。
+	// 组内成员数仍是 2（locked + 尚未解除的 lock_v20），且组表没有多出条目
+	// （下面 len(s.Groups)==3 也守着这一点）。
+	rescan := strings.Split(s.GroupOps["locked-rescan"], "|")
+	if len(rescan) != 7 {
+		t.Fatalf("locked-rescan = %q, want 7 fields", s.GroupOps["locked-rescan"])
+	}
+	if rescan[0] != "locked_set" || rescan[2] != "1.5" || rescan[3] != "1000500000000" {
+		t.Fatalf("locked-rescan = %v, want locked_set / 1.5 / 1000500000000（锁定行仍跟版本号）", rescan)
+	}
+	if rescan[4] != "2" {
+		t.Fatalf("locked-rescan versionCount = %s, want 2（组内 locked + lock_v20）", rescan[4])
 	}
 
 	// 版本列表：可见性过滤 + 版本号降序 + IsCurrent 只对传入的版本为真。

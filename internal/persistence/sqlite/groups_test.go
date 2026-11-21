@@ -1051,6 +1051,130 @@ func TestSearchRepresentativeBreaksTiesLikeTheADR(t *testing.T) {
 	}
 }
 
+// TestAssignGroupLockedSkipsGroupCreation 钉住「锁定行不产生任何自动组」。
+//
+// 背景（T5 的历史回填暴露的坏状态）：Ensure 若在写归属前无条件执行，而 group_id 由
+// `CASE WHEN group_locked = 1` 保住，回填/重扫就会给每个锁定模型留下一个**0 成员的自动组**：
+// 组表被垃圾灌满、管理端组列表出现空条目。锁定的语义恰恰是"别自动动它"，
+// 所以锁定行必须在 Ensure **之前**早退。
+//
+// 三条断言对应裁决的三步：锁定行不建组、未锁定行照常建组、缺行 ErrNotFound。
+func TestAssignGroupLockedSkipsGroupCreation(t *testing.T) {
+	db := openTestDB(t)
+
+	const (
+		locked   = domain.ModelID("skip-locked")
+		unlocked = domain.ModelID("skip-unlocked")
+	)
+	countGroups := func() int {
+		t.Helper()
+		var n int
+		if err := db.sql.QueryRow(`SELECT COUNT(*) FROM model_groups`).Scan(&n); err != nil {
+			t.Fatalf("count model_groups: %v", err)
+		}
+		return n
+	}
+
+	var homeID domain.ModelGroupID
+	// 两个模型先归到同一个"原组"，然后把 locked 标成人工归属（locked=1）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		for i, id := range []domain.ModelID{locked, unlocked} {
+			updated := testNow.Add(minutes(i))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(id)), RootID: "root", RelPath: string(id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: id, SourceID: src.ID, DisplayName: "Home Model", SearchKey: normalizeKey("Home Model"),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", id)
+			}
+			if err := tx.Models().AssignGroup(ctx, id, "home group", "Home", "1.0", 1_000_000_000_000, updated); err != nil {
+				return err
+			}
+		}
+		grp, err := tx.Groups().Ensure(ctx, "home group", "Home", testNow)
+		if err != nil {
+			return err
+		}
+		homeID = grp.ID
+		return tx.Groups().AssignMembers(ctx, grp.ID, []domain.ModelID{locked}, true, testNow)
+	}); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+
+	before := readGroupRow(t, db, locked)
+	if before.groupID != string(homeID) || before.locked != 1 || before.label != "1.0" {
+		t.Fatalf("precondition: %+v should be a locked member of %s with label 1.0", before, homeID)
+	}
+	groupsBefore := countGroups()
+	if groupsBefore != 1 {
+		t.Fatalf("model_groups = %d, want 1 before the re-scan", groupsBefore)
+	}
+
+	// 1) 锁定行 + **非空**新组键：只更新版本号，不建组、不改归属。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, locked, "auto group", "Auto", "2.0", 2_000_000_000_000,
+			testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup(non-empty key) on locked row: %v", err)
+	}
+	if got := countGroups(); got != groupsBefore {
+		t.Fatalf("model_groups %d → %d after assigning a locked row: 锁定行不得产生自动组", groupsBefore, got)
+	}
+	afterLocked := readGroupRow(t, db, locked)
+	if afterLocked.groupID != string(homeID) {
+		t.Fatalf("group_id = %q, want the manual %q (locked row must keep its group)", afterLocked.groupID, homeID)
+	}
+	if afterLocked.label != "2.0" || afterLocked.sort != 2_000_000_000_000 {
+		t.Fatalf("version = %q/%d, want 2.0/2e12 (locked rows still track the version)",
+			afterLocked.label, afterLocked.sort)
+	}
+	if afterLocked.locked != 1 {
+		t.Fatalf("group_locked = %d, want 1", afterLocked.locked)
+	}
+
+	// 2) 未锁定行 + 同一个新组键：正常建组并改归属（证明早退只作用于锁定行）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, unlocked, "auto group", "Auto", "2.0", 2_000_000_000_000,
+			testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup(non-empty key) on unlocked row: %v", err)
+	}
+	if got := countGroups(); got != groupsBefore+1 {
+		t.Fatalf("model_groups = %d, want %d (unlocked row must create/reuse the group)", got, groupsBefore+1)
+	}
+	afterUnlocked := readGroupRow(t, db, unlocked)
+	if afterUnlocked.groupID == string(homeID) || afterUnlocked.groupID == "" {
+		t.Fatalf("group_id = %q, want the new auto group", afterUnlocked.groupID)
+	}
+	if afterUnlocked.label != "2.0" {
+		t.Fatalf("version_label = %q, want 2.0", afterUnlocked.label)
+	}
+
+	// 3) 缺行：ErrNotFound（且不留下任何组）。
+	groupsNow := countGroups()
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, "skip-missing", "auto group 2", "Auto2", "1.0", 1_000_000_000_000, testNow)
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing model err = %v, want ErrNotFound", err)
+	}
+	if got := countGroups(); got != groupsNow {
+		t.Fatalf("model_groups = %d, want %d (missing model must not create a group)", got, groupsNow)
+	}
+}
+
 // versionIDs 取出 ModelVersion 的 model id 列表（断言失败信息用）。
 func versionIDs(vs []domain.ModelVersion) []domain.ModelID {
 	out := make([]domain.ModelID, len(vs))
