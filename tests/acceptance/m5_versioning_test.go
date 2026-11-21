@@ -35,13 +35,24 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// ysmSingleName 是单文件版本的显示名。
+// ysmModelName 返回单文件版本的显示名。
 //
 // 文件来源的显示名**带扩展名**（见 m3_ysm_test.go 对 protected.ysm 的断言），
-// 与目录来源不同；这里把它固定成常量，避免两处各写一份字面量后悄悄分叉。
-const ysmSingleName = "单文件_1.0.ysm"
+// 与目录来源不同；集中成函数，避免用例各处各写一份字面量后悄悄分叉。
+func ysmModelName(label string) string { return "单文件_" + label + ".ysm" }
 
-// versionSet 是「同一模型三个版本」的完整现场：真根目录、真模型、真组。
+// ysmSeed 是单文件版本的字节：两个版本的**内容不同**。
+//
+// 为什么必须不同：单文件下载要证明"交付的是请求的那个版本"，若两个版本字节相同，
+// 一个"总是交付组代表"的回归就会照样通过（sha256 一致）。
+func ysmSeed(label string) []byte {
+	if label == "1.9" {
+		return []byte{'Y', 'S', 'M', '3', 0x00, 0xBB, 0x11, 0x22}
+	}
+	return []byte{'Y', 'S', 'M', '3', 0x00, 0xAA}
+}
+
+// versionSet 是「同一模型多个版本」的完整现场：真根目录、真模型、真组。
 type versionSet struct {
 	e      *env
 	admin  *session
@@ -49,11 +60,14 @@ type versionSet struct {
 	rootID domain.RootID
 	// byLabel 是目录版本的版本号 → 模型 ID（目录名即版本来源）。
 	byLabel map[string]domain.ModelID
-	// ysm 是单文件 `.ysm` 版本的模型 ID（withYSM 时有效）。
-	ysm domain.ModelID
+	// ysmByLabel 是单文件 `.ysm` 版本的版本号 → 模型 ID（withYSM 时有效）。
+	//
+	// 与 byLabel 分开：两条子链的版本号相同（都是 1.0/1.9），混在一张表里
+	// 后写的那条会覆盖前一条，断言就会在不报错的情况下测错对象。
+	ysmByLabel map[string]domain.ModelID
 }
 
-// newVersionSet 写出三个版本目录、扫描、等 ingest、逐个批准，返回现场。
+// newVersionSet 写出三个版本目录（withYSM 时再加两个单文件版本）、扫描、等 ingest、逐个批准。
 //
 // 版本号刻意选 1.0 / 1.9 / 1.10：字符串比较会把 1.10 排在 1.9 之前，数值比较则相反，
 // 于是"最高版本是哪个"就直接暴露了排序键是不是数值口径（ADR 0003 §1）。
@@ -63,26 +77,32 @@ func newVersionSet(t *testing.T, e *env, admin *session, rating domain.TagID, wi
 	for _, label := range []string{"1.0", "1.9", "1.10"} {
 		writePlainModelDir(t, filepath.Join(root, "模型_"+label))
 	}
+	ysmLabels := []string{}
 	if withYSM {
 		// 只需要魔数：本用例只走索引口径，不依赖解码（可信根/沙箱都不参与）。
-		writeYSM(t, filepath.Join(root, ysmSingleName), 'Y', 'S', 'M', '3', 0x00, 0xAA)
+		// 造两个版本是为了让单文件下载也能区分"交付的是请求的那一条"。
+		ysmLabels = []string{"1.0", "1.9"}
+		for _, label := range ysmLabels {
+			writeYSM(t, filepath.Join(root, ysmModelName(label)), ysmSeed(label)...)
+		}
 	}
 	created := createRootAndScan(t, e, admin, root)
 
-	want := 3
-	if withYSM {
-		want = 4
-	}
-	waitReviews(t, admin, want)
+	waitReviews(t, admin, 3+len(ysmLabels))
 	e.approvePending(t, admin, rating)
 
 	set := &versionSet{
 		e: e, admin: admin, root: root, rootID: created.ID,
-		byLabel: map[string]domain.ModelID{},
+		byLabel:    map[string]domain.ModelID{},
+		ysmByLabel: map[string]domain.ModelID{},
+	}
+	ysmNames := map[string]string{} // 显示名 → 版本号
+	for _, label := range ysmLabels {
+		ysmNames[ysmModelName(label)] = label
 	}
 	for _, it := range listModels(t, admin, "?grouped=false&limit=50") {
-		if it.DisplayName == ysmSingleName {
-			set.ysm = it.ID
+		if label, ok := ysmNames[it.DisplayName]; ok {
+			set.ysmByLabel[label] = it.ID
 			continue
 		}
 		set.byLabel[it.VersionLabel] = it.ID
@@ -94,8 +114,10 @@ func newVersionSet(t *testing.T, e *env, admin *session, rating domain.TagID, wi
 				label, labelsOfModels(t, admin), displayNames(listModels(t, admin, "?grouped=false&limit=50")))
 		}
 	}
-	if withYSM && set.ysm == "" {
-		t.Fatalf("装置不成立：缺少 .ysm 单文件模型 %q", ysmSingleName)
+	for _, label := range ysmLabels {
+		if set.ysmByLabel[label] == "" {
+			t.Fatalf("装置不成立：缺少 .ysm 单文件版本 %q（显示名 %q）", label, ysmModelName(label))
+		}
 	}
 	return set
 }
@@ -215,12 +237,16 @@ func modelETag(id domain.ModelID, version int64) string {
 	return `"m-` + string(id) + `-` + itoa(version) + `"`
 }
 
-// touchFile 只改 mtime、不改内容。
+// touchFile 只改包内某个文件的 mtime、不改内容。
 //
-// 为什么用改 mtime 而不是改内容来触发重扫：内容一改，来源的代次递进、模型回到待审、
-// 包字节也随之变化——那会让"分组/备注没被覆盖"和"内容本来就变了"混在一起。
-// 而扫描器的变化判定同时看 kind/size/mtime（scanner.quickIdentityEqual），
-// 只动 mtime 就足以让 ingest 重跑，且不动被测数据的其余部分。
+// 为什么这样能触发重扫：包目录的候选身份（kind/size/mtime，见 scanner.walker 里
+// 对 `job.rel` 的 Lstat）来自**目录自身**，所以改子文件的 mtime 不会让
+// scanner.quickIdentityEqual 变假；真正让来源判定为"变化"的是**包摘要**——
+// scanner.digestEntries 把每个条目的 (kind, 规范路径, 大小, mtime 纳秒) 都写进哈希，
+// 因此子文件 mtime 一变，目录摘要就变，digestMatches 为假，于是重跑 ingest。
+//
+// 为什么不用改内容：内容一改，来源代次递进、模型回到待审、交付字节也变——
+// 那会让"分组/备注没被覆盖"和"内容本来就变了"混在一起，断言就不再有诊断力。
 func touchFile(t *testing.T, path string) {
 	t.Helper()
 	now := time.Now()
@@ -256,6 +282,33 @@ func (e *env) tagModelDirect(t *testing.T, modelID domain.ModelID, tagID domain.
 	}); err != nil {
 		t.Fatalf("给 %s 挂标签 %s: %v", modelID, tagID, err)
 	}
+}
+
+// groupLockedFlag 直查 models.group_locked（0/1）。
+//
+// 用参数化查询而不是把 ID 拼进 SQL 字符串：值虽然是服务端生成的 ID（无注入面），
+// 但拼串写法一旦被复制到别处就会变成真正的注入面，仓库风格也统一用占位符。
+func groupLockedFlag(t *testing.T, e *env, id domain.ModelID) int {
+	t.Helper()
+	db, err := sql.Open("mysql", e.dsn)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM models WHERE id = ? AND group_locked = 1", string(id)).Scan(&n); err != nil {
+		t.Fatalf("查询 %s 的 group_locked: %v", id, err)
+	}
+	return n
+}
+
+// firstRunes 返回字符串前 n 个字符（失败信息里给出可辨认的内容片段）。
+func firstRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 // labelsOfModels 返回列表里所有版本号（失败信息用）。
@@ -389,9 +442,13 @@ func TestVersioning(t *testing.T) {
 			}
 		}
 
-		// 直接用 1.0 的 ID 也读不到（少一条侧信道）。
+		// 直接用 1.0 的 ID 也读不到（少一条侧信道）。两条读路径都封：
+		// 详情与版本列表（后者以 Detail 为门，所以"版本列表"这条路会先 404，
+		// 而不是返回一条别的组的可见版本）。
 		admin.GetJSON("/api/v1/models/"+string(set.byLabel["1.0"]), nil).
 			mustStatus(t, http.StatusNotFound, "不可见版本的详情")
+		admin.GetJSON("/api/v1/models/"+string(set.byLabel["1.0"])+"/versions", nil).
+			mustStatus(t, http.StatusNotFound, "不可见版本的版本列表")
 	})
 
 	// 4) 备注：写读一致、1001 字符 422（字段名 notes）、If-Match 不匹配 412。
@@ -422,9 +479,10 @@ func TestVersioning(t *testing.T) {
 
 		// 长度边界：1000 合法、1001 拒绝。两侧都断，才能证明 422 是长度判定的结果，
 		// 而不是"这个字段一律 422"。
+		boundary := strings.Repeat("字", 1000)
 		fresh := modelDetailOf(t, admin, target).RowVersion
 		admin.DoH(http.MethodPatch, "/api/v1/models/"+string(target), map[string]any{
-			"notes": strings.Repeat("字", 1000),
+			"notes": boundary,
 		}, map[string]string{"If-Match": modelETag(target, fresh)}).
 			mustStatus(t, http.StatusOK, "1000 字符备注")
 
@@ -446,12 +504,16 @@ func TestVersioning(t *testing.T) {
 		}
 
 		// If-Match 不匹配：拒绝而不是静默覆盖（并发编辑的唯一防线）。
+		//
+		// 断言的是"备注仍是上一步刚写入的 1000 字"而不是"不是这次的内容"：
+		// 后者对"备注被清空/被别人改坏"也会通过，诊断力不够。
 		admin.DoH(http.MethodPatch, "/api/v1/models/"+string(target), map[string]any{
 			"notes": "并发覆盖尝试",
 		}, map[string]string{"If-Match": modelETag(target, fresh-1)}).
 			mustStatus(t, http.StatusPreconditionFailed, "过期 If-Match")
-		if got := modelDetailOf(t, admin, target).Notes; got == "并发覆盖尝试" {
-			t.Fatalf("过期 If-Match 仍然写入了备注（notes=%q）", got)
+		if got := modelDetailOf(t, admin, target).Notes; got != boundary {
+			t.Fatalf("过期 If-Match 之后 notes 变了：len=%d want 上一步写入的 1000 字（内容前 20 字 %q）",
+				len([]rune(got)), firstRunes(got, 20))
 		}
 	})
 
@@ -496,7 +558,7 @@ func TestVersioning(t *testing.T) {
 			t.Fatalf("重扫后拆分组 memberCount=%d want 1（groups=%v）", got, groupFingerprints(after))
 		}
 		// 标记本身直查一次：它是「重扫不能改归属」的唯一依据，且没有对外读端点。
-		if n := countRows(t, e, "SELECT COUNT(*) FROM models WHERE id = '"+string(mid)+"' AND group_locked = 1"); n != 1 {
+		if n := groupLockedFlag(t, e, mid); n != 1 {
 			t.Fatalf("拆出的版本 group_locked 标记=%d want 1", n)
 		}
 
@@ -542,6 +604,11 @@ func TestVersioning(t *testing.T) {
 		offAdmin := off.login("admin", "admin-password-123")
 		offSet := newVersionSet(t, off, offAdmin, off.seedTag("all-ages", domain.TagRating), true)
 
+		// 关闭态：与 tests/acceptance/m5_download_test.go 的
+		// TestPackageDownloadDisabledByDefaultReturns403 有意重复一次。
+		// 那一组用 seedPackageModel 直写库造模型，覆盖的是"守卫矩阵逐条"；
+		// 这里用**扫描 + 审核出来的真模型**，是端到端链路上"默认关"的落点——
+		// 少了它，"版本管理做完了但默认就对外发文件"这种回归在验收里没有观察点。
 		r := offAdmin.Do(http.MethodGet, "/api/v1/models/"+string(offSet.byLabel["1.10"])+"/package", nil)
 		r.mustStatus(t, http.StatusForbidden, "默认关闭的下载")
 		if code := apiErrorCode(t, r); code != "DOWNLOAD_DISABLED" {
@@ -561,21 +628,35 @@ func TestVersioning(t *testing.T) {
 		set := newVersionSet(t, on, onAdmin, on.seedTag("all-ages", domain.TagRating), true)
 
 		// 6a) 目录来源：现场打包成 zip。
-		dirResp := onAdmin.Do(http.MethodGet, "/api/v1/models/"+string(set.byLabel["1.10"])+"/package", nil)
-		dirResp.mustStatus(t, http.StatusOK, "目录包下载")
+		//
+		// 刻意请求 **1.9（非代表版本）**，而不是收敛后的代表版本 1.10：
+		// 组代表是 1.10（前面的用例已断言），若下载端点"总是交付组代表/最新版本"，
+		// 请求 1.10 会照样通过。请求 1.9 并核对附件名 / zip 条目前缀 / 审计版本号，
+		// 才真正证明"交付的是请求的那一个版本"。
+		const wantLabel = "1.9"
+		dirID := set.byLabel[wantLabel]
+		dirResp := onAdmin.Do(http.MethodGet, "/api/v1/models/"+string(dirID)+"/package", nil)
+		dirResp.mustStatus(t, http.StatusOK, "目录包下载（请求 1.9）")
 		dirCD := dirResp.Header.Get("Content-Disposition")
 		if !strings.Contains(dirCD, "filename*=UTF-8''") {
 			t.Fatalf("Content-Disposition=%q 缺少 RFC 6266 的 filename*（中文名会落成乱码）", dirCD)
 		}
-		if got := rfc5987Name(t, dirCD); got != "模型_1.10.zip" {
-			t.Fatalf("Content-Disposition=%q 的 filename* 解出 %q，want %q", dirCD, got, "模型_1.10.zip")
+		wantZipName := "模型_" + wantLabel + ".zip"
+		if got := rfc5987Name(t, dirCD); got != wantZipName {
+			t.Fatalf("请求版本 %s 的附件名解出 %q，want %q（交付的不是请求的那个版本）",
+				wantLabel, got, wantZipName)
 		}
 		zr, err := zip.NewReader(bytes.NewReader(dirResp.Body), int64(len(dirResp.Body)))
 		if err != nil {
 			t.Fatalf("目录包响应不是可解开的 zip：%v（%d 字节）", err, len(dirResp.Body))
 		}
 		entry := map[string][]byte{}
+		prefix := "模型_" + wantLabel + "/"
 		for _, f := range zr.File {
+			// zip 内条目名是 `<包目录名>/<相对路径>`：前缀即"打包的是哪个版本目录"。
+			if !strings.HasPrefix(f.Name, prefix) {
+				t.Fatalf("zip 条目 %q 不在前缀 %q 下（请求版本 %s）", f.Name, prefix, wantLabel)
+			}
 			if f.FileInfo().IsDir() {
 				continue
 			}
@@ -591,44 +672,67 @@ func TestVersioning(t *testing.T) {
 			entry[f.Name] = data
 		}
 		for _, name := range []string{"geometry.json", "animation.json", "texture.png"} {
-			want, err := os.ReadFile(filepath.Join(set.root, "模型_1.10", name))
+			want, err := os.ReadFile(filepath.Join(set.root, "模型_"+wantLabel, name))
 			if err != nil {
 				t.Fatalf("读源文件 %s: %v", name, err)
 			}
-			key := "模型_1.10/" + name
+			key := prefix + name
 			if !bytes.Equal(entry[key], want) {
 				t.Fatalf("zip 条目 %q 内容=%d 字节，与源文件 %d 字节不一致", key, len(entry[key]), len(want))
 			}
 		}
+		// 临时 zip 必须随响应结束被删除（端到端路径上唯一观察点）。
+		on.assertTmpEmpty(t, "目录包下载后")
 
 		// 6b) 单文件来源：交付字节的 sha256 必须与磁盘上的源包一致。
-		srcPath := filepath.Join(set.root, ysmSingleName)
+		//
+		// 单文件这一路同样请求非代表版本（组里还有 1.9），且两个版本的字节不同，
+		// 因此"交付了组代表"会立刻表现为 sha256 不一致。
+		const fileLabel = "1.0"
+		srcName := ysmModelName(fileLabel)
+		srcPath := filepath.Join(set.root, srcName)
 		srcBytes, err := os.ReadFile(srcPath)
 		if err != nil {
 			t.Fatalf("读源包 %s: %v", srcPath, err)
 		}
-		fileResp := onAdmin.Do(http.MethodGet, "/api/v1/models/"+string(set.ysm)+"/package", nil)
-		fileResp.mustStatus(t, http.StatusOK, "单文件下载")
+		// 装置自证：同组另一版本的字节必须不同，否则 sha256 断言区分不出交付了哪一条。
+		otherBytes, err := os.ReadFile(filepath.Join(set.root, ysmModelName("1.9")))
+		if err != nil {
+			t.Fatalf("读另一版本源包: %v", err)
+		}
+		if bytes.Equal(otherBytes, srcBytes) {
+			t.Fatal("装置不成立：单文件两个版本字节相同，sha256 无法证明交付的是请求版本")
+		}
+		fileResp := onAdmin.Do(http.MethodGet, "/api/v1/models/"+string(set.ysmByLabel[fileLabel])+"/package", nil)
+		fileResp.mustStatus(t, http.StatusOK, "单文件下载（请求 1.0）")
 		wantSum := sha256.Sum256(srcBytes)
 		gotSum := sha256.Sum256(fileResp.Body)
 		if wantSum != gotSum {
-			t.Fatalf("sha256(交付)=%x sha256(源包)=%x（交付 %d 字节，源包 %d 字节）",
-				gotSum, wantSum, len(fileResp.Body), len(srcBytes))
+			t.Fatalf("请求版本 %s：sha256(交付)=%x sha256(源包)=%x（交付 %d 字节，源包 %d 字节）",
+				fileLabel, gotSum, wantSum, len(fileResp.Body), len(srcBytes))
 		}
 		cd := fileResp.Header.Get("Content-Disposition")
 		// ASCII 兜底会把非 ASCII 换成 '_'，因此文件名只能从 filename* 解回来。
-		if got := rfc5987Name(t, cd); got != ysmSingleName {
+		if got := rfc5987Name(t, cd); got != srcName {
 			t.Fatalf("Content-Disposition=%q 的 filename* 解出 %q，want 源包名 %q（中文名只有 filename* 能正确落盘）",
-				cd, got, ysmSingleName)
+				cd, got, srcName)
 		}
+		on.assertTmpEmpty(t, "单文件下载后")
 
-		// 6c) 审计：两次取件各一条，detail 里带版本号。
+		// 6c) 审计：两次取件各一条，detail 里的版本号必须是**请求的那个**（1.9 与 1.0），
+		// 不是组代表 1.10 —— 否则"审计记的是本次交付"就无从证明。
 		details := on.auditDetails(t, "model.package_download")
 		if len(details) != 2 {
 			t.Fatalf("model.package_download 审计=%d 条 want 2（%v）", len(details), details)
 		}
-		if !strings.Contains(strings.Join(details, "|"), "version=1.10") {
-			t.Fatalf("审计 detail=%v 缺少 version=1.10（目录包那一次）", details)
+		joined := strings.Join(details, "|")
+		for _, want := range []string{"version=" + wantLabel, "version=" + fileLabel} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("审计 detail=%v 缺少 %q（目录包请求 1.9、单文件请求 1.0）", details, want)
+			}
+		}
+		if strings.Contains(joined, "version=1.10") {
+			t.Fatalf("审计 detail=%v 记成了组代表 1.10，而不是本次请求的版本", details)
 		}
 	})
 
