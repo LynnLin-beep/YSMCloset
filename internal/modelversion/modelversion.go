@@ -30,7 +30,11 @@ type Parsed struct {
 	HasVersion   bool
 }
 
-// Parse 解析文件名（可带扩展名）或目录名。base 必须是单个路径段，取末段是调用方的事。
+// Parse 解析文件名（可带扩展名）或目录名。
+//
+// base 必须是**单个路径段**：传 "dir/模型_1.0.ysm" 不会报错，但 "/" 不是分隔符，
+// 整串会被当成名称，Title 因此带上目录名、组键随之算错。取末段是调用方的事
+// （ingest 从来源相对路径取最后一段）。
 func Parse(p Policy, base string) Parsed {
 	if p.MaxLabelLen <= 0 {
 		p = DefaultPolicy()
@@ -82,23 +86,22 @@ func groupKey(s string) string {
 
 // SortKey 把版本段映射成可比较的数值键（1.10 > 1.9；字符串比较会排错）。
 //
-// 编码假设每段 < 1000（major*1_000_000 + minor*1_000 + patch），
-// 因此 1.1000 与 2.0 会得到同一个键；超出这个量级的版本号在实践中不存在。
+// 编码：major*1e12 + minor*1e6 + patch。
+//
+// 段宽取 1e6 而不是 1e3，是因为解析允许每段 6 位十进制（parseVersionToken 拒绝 7 位以上），
+// 段宽必须 ≥ 该上限，否则 1.1000 与 2.0 会撞同一个键——排序并列且没有任何报错，
+// 属于"看起来正常但顺序是错的"这类最难发现的缺陷。
+// 上限：999999*1e12 + 999999*1e6 + 999999 ≈ 1.0e18，在 int64（9.2e18）内，不会溢出。
 func SortKey(parts []int) int64 {
+	// 段宽与段数一一对应：下标 i 的权重是 1e(6*(2-i))。
+	weights := [...]int64{1_000_000_000_000, 1_000_000, 1}
 	var key int64
-	for i := 0; i < 3; i++ {
+	for i, w := range weights {
 		v := 0
 		if i < len(parts) {
 			v = parts[i]
 		}
-		switch i {
-		case 0:
-			key += int64(v) * 1_000_000
-		case 1:
-			key += int64(v) * 1_000
-		default:
-			key += int64(v)
-		}
+		key += int64(v) * w
 	}
 	return key
 }

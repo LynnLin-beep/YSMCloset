@@ -11,16 +11,17 @@ func TestParseRecognizesExplicitVersions(t *testing.T) {
 		sortKey int64
 		has     bool
 	}{
-		{"初音_未来_1.0.ysm", "初音_未来", "1.0", 1_000_000, true},
-		{"初音_未来_1.10.ysm", "初音_未来", "1.10", 1_010_000, true},
-		{"初音_未来_1.9.zip", "初音_未来", "1.9", 1_009_000, true},
-		{"Miku_v2", "Miku", "v2", 2_000_000, true},
-		{"Miku_VER3.1.4", "Miku", "VER3.1.4", 3_001_004, true},
-		{"模型 2.10", "模型", "2.10", 2_010_000, true},
+		{"初音_未来_1.0.ysm", "初音_未来", "1.0", 1_000_000_000_000, true},
+		{"初音_未来_1.10.ysm", "初音_未来", "1.10", 1_000_010_000_000, true},
+		{"初音_未来_1.9.zip", "初音_未来", "1.9", 1_000_009_000_000, true},
+		{"Miku_v2", "Miku", "v2", 2_000_000_000_000, true},
+		{"Miku_VER3.1.4", "Miku", "VER3.1.4", 3_000_001_000_004, true},
+		{"模型 2.10", "模型", "2.10", 2_000_010_000_000, true},
 		{"初音_未来 002", "初音_未来 002", "", 0, false},
 		{"初音未来", "初音未来", "", 0, false},
 		{"1.0.ysm", "1.0", "", 0, false}, // 整名即版本 → 不分组（见 ledger 冲突①）
 	}
+	// sortKey 期望值 = major*1e12 + minor*1e6 + patch（段宽 1e6，见 SortKey 注释）。
 	for _, c := range cases {
 		got := Parse(p, c.base)
 		if got.Title != c.title || got.VersionLabel != c.label || got.VersionSort != c.sortKey || got.HasVersion != c.has {
@@ -103,6 +104,38 @@ func TestStripExtUsesAllowlist(t *testing.T) {
 func TestSortKeyPadsMissingSegments(t *testing.T) {
 	if SortKey([]int{2}) != SortKey([]int{2, 0, 0}) {
 		t.Fatalf("1 与 1.0 应等值：%d vs %d", SortKey([]int{2}), SortKey([]int{2, 0, 0}))
+	}
+}
+
+// 段宽必须容纳"每段 6 位十进制"这一解析上限，否则不同版本会撞同一个排序键。
+// 旧编码（minor*1_000）下 1.1000 与 2.0 同为 2_000_000，排序并列且无法察觉。
+func TestSortKeySegmentWidthPreventsCollision(t *testing.T) {
+	if SortKey([]int{1, 1000}) == SortKey([]int{2, 0}) {
+		t.Fatalf("1.1000 与 2.0 撞了同一个键：%d", SortKey([]int{1, 1000}))
+	}
+	if SortKey([]int{1, 1000}) >= SortKey([]int{2, 0}) {
+		t.Fatalf("1.1000 应排在 2.0 之前：%d vs %d", SortKey([]int{1, 1000}), SortKey([]int{2, 0}))
+	}
+	// patch 位同理：1.0.1000 不能与 1.1.0 撞。
+	if SortKey([]int{1, 0, 1000}) == SortKey([]int{1, 1, 0}) {
+		t.Fatalf("1.0.1000 与 1.1.0 撞了同一个键：%d", SortKey([]int{1, 0, 1000}))
+	}
+}
+
+// 每段最大 999999（解析拒绝 7 位以上）：最大键约 1e18，仍在 int64（9.2e18）内，
+// 且严格有序——所以"段宽 1e6"不会以溢出换取不撞键。
+func TestSortKeyNoOverflowAtMaxSegments(t *testing.T) {
+	max := SortKey([]int{999999, 999999, 999999})
+	prev := SortKey([]int{999998, 999999, 999999})
+	if max <= 0 || prev <= 0 {
+		t.Fatalf("最大段溢出成非正数：max=%d prev=%d", max, prev)
+	}
+	if max <= prev {
+		t.Fatalf("最大段应严格大于次大段：max=%d prev=%d", max, prev)
+	}
+	// 1e18 量级的上界估计：超过说明编码用掉了不安全的位宽。
+	if max > 9_000_000_000_000_000_000 {
+		t.Fatalf("最大键 %d 已贴近 int64 上限", max)
 	}
 }
 
