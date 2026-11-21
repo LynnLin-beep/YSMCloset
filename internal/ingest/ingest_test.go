@@ -1,10 +1,13 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -411,6 +414,8 @@ func TestIngestKeepsUserEditedNotes(t *testing.T) {
 func TestIngestGroupFailureDoesNotFailIngest(t *testing.T) {
 	f := newFixture(t)
 	f.ing.Store = &failingGroupStore{Store: f.store}
+	var logs bytes.Buffer
+	f.ing.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	id := f.addSource("模型_1.0", `{"min_engine_version":"1.7.10"}`)
 	f.ingest(id) // 不得 t.Fatal
 
@@ -420,6 +425,14 @@ func TestIngestGroupFailureDoesNotFailIngest(t *testing.T) {
 	}
 	if groups := f.groups(); len(groups) != 0 {
 		t.Fatalf("分组应当失败了，实际组：%v", keysOf(groups))
+	}
+	// 裁决 5：失败可以放过，但必须"能被日志发现"。只断言"不报错"会让
+	// 有人删掉那行 warn 之后测试照样绿——失败就彻底隐身了。
+	if !strings.Contains(logs.String(), "ingest: assign group failed") {
+		t.Fatalf("分组失败没有留下 warning 日志，实际日志：%q", logs.String())
+	}
+	if !strings.Contains(logs.String(), "assign group: injected failure") {
+		t.Fatalf("warning 里没有原始错误，排查不到原因：%q", logs.String())
 	}
 }
 

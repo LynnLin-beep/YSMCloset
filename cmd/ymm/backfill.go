@@ -16,6 +16,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/ingest"
@@ -28,7 +30,7 @@ func runBackfillGroups(args []string) error {
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（预览缓存）")
 	batch := fs.Int("batch", 500, "每批处理的来源数（一批一个事务）")
-	limit := fs.Int("limit", 0, "本次最多处理多少个模型（0 = 不限）")
+	limit := fs.Int("limit", 0, "本次最多处理多少个模型（0 = 不限；每次运行都从最小来源 ID 重新开始，不会续跑到表尾）")
 	dryRun := fs.Bool("dry-run", false, "只统计不写库")
 	asJSON := fs.Bool("json", false, "以 JSON 输出统计结果")
 	if err := fs.Parse(args); err != nil {
@@ -56,10 +58,14 @@ func runBackfillGroups(args []string) error {
 		Limit:  *limit,
 		DryRun: *dryRun,
 	})
-	printBackfillResult(res, *dryRun, *asJSON)
 	if err != nil {
+		// 中途出错（数据库/事务失败）：未提交的那一批已回滚，统计是**部分**结果，
+		// 因此打到 stderr 并明确标注；stdout 保持"只有成功才有统计"的口径，
+		// 免得脚本把半截输出当成完成。
+		printBackfillResult(os.Stderr, res, *dryRun, *asJSON, "回填中断（失败批次已回滚，统计为部分结果）")
 		return err
 	}
+	printBackfillResult(os.Stdout, res, *dryRun, *asJSON, "")
 	if res.Failed > 0 {
 		// 分组失败不中断回填（派生动作），但整条命令要给出非零退出码，
 		// 否则定时脚本会把"部分模型没分组"当成成功。
@@ -69,7 +75,9 @@ func runBackfillGroups(args []string) error {
 }
 
 // printBackfillResult 输出统计：处理条数 / 变更条数（写入归属、解除归属）/ 耗时。
-func printBackfillResult(res ingest.BackfillResult, dryRun, asJSON bool) {
+//
+// prefix 非空时先打一行状态说明（用于中断/部分结果），并输出到调用方指定的流。
+func printBackfillResult(out io.Writer, res ingest.BackfillResult, dryRun, asJSON bool, prefix string) {
 	if asJSON {
 		payload := struct {
 			DryRun     bool  `json:"dryRun"`
@@ -85,19 +93,25 @@ func printBackfillResult(res ingest.BackfillResult, dryRun, asJSON bool) {
 			Groups: res.Groups, Skipped: res.Skipped, Failed: res.Failed,
 			DurationMS: res.Duration.Milliseconds(),
 		}
-		out, err := json.MarshalIndent(payload, "", "  ")
+		raw, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
-			fmt.Println(`{"error":"marshal result"}`)
+			fmt.Fprintln(out, `{"error":"marshal result"}`)
 			return
 		}
-		fmt.Println(string(out))
+		if prefix != "" {
+			fmt.Fprintln(out, prefix)
+		}
+		fmt.Fprintln(out, string(raw))
 		return
 	}
 	mode := "已写库"
 	if dryRun {
 		mode = "预演（不写库）"
 	}
-	fmt.Printf("回填完成｜%s｜处理 %d｜写入归属 %d｜解除归属 %d｜组 %d｜跳过 %d｜失败 %d｜耗时 %s\n",
+	if prefix != "" {
+		fmt.Fprintln(out, prefix)
+	}
+	fmt.Fprintf(out, "回填完成｜%s｜处理 %d｜写入归属 %d｜解除归属 %d｜组 %d｜跳过 %d｜失败 %d｜耗时 %s\n",
 		mode, res.Scanned, res.Assigned, res.Detached, res.Groups, res.Skipped, res.Failed,
 		res.Duration.Round(time.Millisecond))
 }

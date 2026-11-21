@@ -168,10 +168,12 @@ type geometryHeader struct {
 // manifestHeader 是探测阶段需要的清单头部字段。
 type manifestHeader struct {
 	FormatVersion string `json:"format_version"`
-	// MinEngineVersion 是作者声明的最低引擎版本；探测不用它判定格式，
-	// 但备注预填要读（见 manifest.go 的 ReadManifestInfo）。放在这里是为了让
-	// 「清单里有哪些引擎相关字段」只有一份定义，而不是两处各自解析。
-	MinEngineVersion string          `json:"min_engine_version"`
+	// MinEngineVersion 是作者声明的最低引擎版本。**必须用 RawMessage**：Bedrock 导出
+	// 工具常把它写成数组 `[1,16,0]`，声明成 string 会让整份 json.Unmarshal 失败，
+	// 于是 probe 把一篇完好清单降级成 invalid_json/Confidence 0.5/Version=""，
+	// 并连带丢掉 format_version 与 YSM 专有字段（"未知版本"被误报成"清单坏了"）。
+	// 宽容解析放在 manifest.go 的 parseEngineVersion（与 Model/ExtraAnimation 同一种写法）。
+	MinEngineVersion json.RawMessage `json:"min_engine_version"`
 	ModelVersion     string          `json:"model_version"`
 	Model            json.RawMessage `json:"model"`
 	ExtraAnimation   json.RawMessage `json:"extra_animation"`

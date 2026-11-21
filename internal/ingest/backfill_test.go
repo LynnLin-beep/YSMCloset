@@ -1,7 +1,10 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
@@ -221,6 +224,8 @@ func TestBackfillGroupsContinuesAfterFailure(t *testing.T) {
 	f.seedModel(f.addSource("Nendoroid 1.0", ""))
 	f.seedModel(f.addSource("Nendoroid 2.0", ""))
 	f.ing.Store = &failingGroupStore{Store: f.store}
+	var logs bytes.Buffer
+	f.ing.Log = slog.New(slog.NewTextHandler(&logs, nil))
 
 	res := f.backfill(BackfillOptions{})
 	if res.Failed != 2 || res.Assigned != 0 {
@@ -228,5 +233,9 @@ func TestBackfillGroupsContinuesAfterFailure(t *testing.T) {
 	}
 	if groups := f.groups(); len(groups) != 0 {
 		t.Fatalf("注入失败后不该建组，实际：%v", keysOf(groups))
+	}
+	// 回填"继续跑"不等于"静默跳过"：每条失败都要留一条 warning（裁决 5）。
+	if got := strings.Count(logs.String(), "backfill: assign group failed"); got != 2 {
+		t.Fatalf("warning 条数=%d want 2，实际日志：%q", got, logs.String())
 	}
 }

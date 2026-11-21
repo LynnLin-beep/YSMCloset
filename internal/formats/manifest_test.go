@@ -125,3 +125,91 @@ func TestReadManifestInfoFromZip(t *testing.T) {
 		t.Fatalf("Requirement()=%q want 1.8.0", got)
 	}
 }
+
+// probeOf 直接探测一个目录样本（探测路径是"清单解析失败"最先波及的地方）。
+func probeOf(t *testing.T, dir string) FormatMatch {
+	t.Helper()
+	m, err := ProbeSource(context.Background(), NewSnapshotSource(SourceSnapshot{
+		Path: dir, Kind: domain.FileDir, Digest: "sha256:fixture",
+	}), DefaultLimits())
+	if err != nil {
+		t.Fatalf("ProbeSource: %v", err)
+	}
+	return m
+}
+
+// Bedrock 导出工具常把 min_engine_version 写成数组 [1,16,0]。
+//
+// 这是**既有能力的回归点**：把该字段声明成 string 会让整份清单 json.Unmarshal 失败，
+// probe 于是降级成 invalid_json + Confidence 0.5 + Version=""，
+// 顺带把 format_version / model / YSM 专有字段一起丢掉（"未知新版本"被误报成"清单坏了"）。
+func TestProbeToleratesArrayMinEngineVersion(t *testing.T) {
+	const base = `"format_version":"1.8.0","model":"main"`
+	absent := probeOf(t, writeManifestDir(t, `{`+base+`}`))
+	array := probeOf(t, writeManifestDir(t, `{"min_engine_version":[1,16,0],`+base+`}`))
+
+	if got := array.Version; got != "1.8.0" {
+		t.Fatalf("数组形态 version=%q want 1.8.0（清单其余字段必须照常解析）", got)
+	}
+	if array.Confidence != absent.Confidence {
+		t.Fatalf("数组形态 confidence=%v want %v（应与字段缺失一致）", array.Confidence, absent.Confidence)
+	}
+	if hasEvidence(array, CodeInvalidJSON) {
+		t.Fatalf("数组形态被判成清单损坏：evidence=%v", array.Evidence)
+	}
+	if !hasEvidence(array, "manifest_file") {
+		t.Fatalf("数组形态丢了 manifest_file 证据：evidence=%v", array.Evidence)
+	}
+	if array.Family != absent.Family {
+		t.Fatalf("数组形态 family=%q want %q", array.Family, absent.Family)
+	}
+}
+
+// 数组形态的引擎要求要归一成 "1.16.0"（与字符串形态同构），而不是原样丢掉。
+func TestReadManifestInfoAcceptsArrayMinEngineVersion(t *testing.T) {
+	dir := writeManifestDir(t, `{"min_engine_version":[1,16,0],"format_version":"1.8.0"}`)
+	info, err := ReadManifestInfo(context.Background(), SourceSnapshot{Path: dir, Kind: domain.FileDir}, DefaultLimits())
+	if err != nil {
+		t.Fatalf("ReadManifestInfo: %v", err)
+	}
+	if info.MinEngineVersion != "1.16.0" {
+		t.Fatalf("MinEngineVersion=%q want 1.16.0（[1,16,0] 用 . 连接）", info.MinEngineVersion)
+	}
+	if got := info.Requirement(); got != "1.16.0" {
+		t.Fatalf("Requirement()=%q want 1.16.0", got)
+	}
+	if info.FormatVersion != "1.8.0" {
+		t.Fatalf("FormatVersion=%q want 1.8.0（同一份清单里的其它字段不得受牵连）", info.FormatVersion)
+	}
+}
+
+// 非法形态（对象/布尔/数字）一律返回空串：不猜、不把不可解释的值写进备注，
+// 但**不能**因此破坏探测或整份清单的解析。
+func TestReadManifestInfoIgnoresIllegalMinEngineVersion(t *testing.T) {
+	cases := []struct {
+		name     string
+		manifest string
+	}{
+		{"对象", `{"min_engine_version":{"major":1,"minor":16}}`},
+		{"布尔", `{"min_engine_version":true}`},
+		{"数字", `{"min_engine_version":1.16}`},
+		{"数组含非数字", `{"min_engine_version":[1,"beta",0]}`},
+	}
+	for _, c := range cases {
+		dir := writeManifestDir(t, c.manifest)
+		info, err := ReadManifestInfo(context.Background(), SourceSnapshot{Path: dir, Kind: domain.FileDir}, DefaultLimits())
+		if err != nil {
+			t.Fatalf("%s: ReadManifestInfo: %v（非法字段不该让整份解析失败）", c.name, err)
+		}
+		if info.MinEngineVersion != "" {
+			t.Fatalf("%s: MinEngineVersion=%q want 空串", c.name, info.MinEngineVersion)
+		}
+		if got := info.Requirement(); got != "" {
+			t.Fatalf("%s: Requirement()=%q want 空串（没有可用的引擎要求）", c.name, got)
+		}
+		// 探测也不能因为该字段被影响。
+		if m := probeOf(t, dir); m.Family != FamilyPlainDir || hasEvidence(m, CodeInvalidJSON) {
+			t.Fatalf("%s: 探测结果异常 family=%q evidence=%v", c.name, m.Family, m.Evidence)
+		}
+	}
+}

@@ -1,6 +1,11 @@
 package formats
 
-import "context"
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+)
 
 // ManifestInfo 是清单里与「引擎要求」相关的版本声明（ADR 0003 §5、设计稿 §7）。
 //
@@ -9,7 +14,9 @@ import "context"
 // 加字段等于改协议；而引擎要求只是备注预填用的展示信息，不值得为它动协议。
 // 两者共用同一份 manifestHeader 解析，字段口径不会漂移。
 type ManifestInfo struct {
-	// MinEngineVersion 是清单 `min_engine_version` 原文（作者声明的最低引擎版本）。
+	// MinEngineVersion 是 `min_engine_version` 归一后的原文：字符串形态原样保留，
+	// Bedrock 常见的数组形态 `[1,16,0]` 按 "." 连接成 "1.16.0"；
+	// 无法解释的形态（对象/布尔/单数字/数组含非数字）为空串（见 parseEngineVersion）。
 	MinEngineVersion string `json:"minEngineVersion,omitempty"`
 	// FormatVersion 是清单 `format_version` 原文（清单格式版本）。
 	FormatVersion string `json:"formatVersion,omitempty"`
@@ -56,5 +63,38 @@ func ReadManifestInfo(ctx context.Context, snap SourceSnapshot, lim Limits) (Man
 	if err != nil {
 		return ManifestInfo{}, err
 	}
-	return ManifestInfo{MinEngineVersion: doc.MinEngineVersion, FormatVersion: doc.FormatVersion}, nil
+	return ManifestInfo{
+		MinEngineVersion: parseEngineVersion(doc.MinEngineVersion),
+		FormatVersion:    doc.FormatVersion,
+	}, nil
+}
+
+// parseEngineVersion 宽容解析清单的 `min_engine_version`。
+//
+// 真实素材里两种写法都存在：
+//   - 字符串 `"min_engine_version": "1.16.0"`；
+//   - Bedrock 系导出工具常见的数组 `"min_engine_version": [1,16,0]`（按 "." 连接）。
+//
+// 其它形态（对象、布尔、单数字、数组里含非数字）返回空串——备注预填的规矩是
+// "读不到就留空"，猜一个引擎要求比留空更有害（用户会照着错的版本去升降游戏）。
+//
+// 这个函数**只做归一，不做校验**：它不判断版本号是否真实存在。
+func parseEngineVersion(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(trimmed, &asString); err == nil {
+		return strings.TrimSpace(asString)
+	}
+	var asParts []json.Number
+	if err := json.Unmarshal(trimmed, &asParts); err == nil {
+		parts := make([]string, 0, len(asParts))
+		for _, p := range asParts {
+			parts = append(parts, p.String())
+		}
+		return strings.Join(parts, ".")
+	}
+	return ""
 }

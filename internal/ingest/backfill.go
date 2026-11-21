@@ -17,6 +17,10 @@ import (
 // 「group_id IS NULL AND group_locked = 0」对无版本号的模型永远成立（它们本就不该
 // 入组），启动自动回填会每次重扫全表并重写这批行，永远收敛不了。
 // 显式命令让"大库上一次全表重写"成为一次有意的运维动作，而不是每次启动的固定成本。
+//
+// 没有持久游标：每次运行都从**最小的来源 ID** 重新开始（见 nextSources）。
+// `--limit` 只限制单次工作量（例如先跑一小批看效果），**不能**"接着上次继续"——
+// 它总是重做最前面的那一段，永远推进不到表尾。要处理完大库就把它跑完整一遍。
 
 // defaultBackfillBatch 是缺省批量（设计稿 §3.3 的"每批 500"）。
 const defaultBackfillBatch = 500
@@ -25,7 +29,10 @@ const defaultBackfillBatch = 500
 type BackfillOptions struct {
 	// Batch 是每批处理的来源数（一批一个事务）；<= 0 取 500。
 	Batch int
-	// Limit 是本次最多处理多少个模型（0 = 不限）。大库可分成多次跑。
+	// Limit 是本次最多处理多少个模型（0 = 不限）。
+	//
+	// 只限制单次工作量，不是"断点续跑"：每次运行都从最小来源 ID 重新开始，
+	// 所以 `--limit N` 反复执行会反复处理同一批前缀，无法推进到表尾。
 	Limit int
 	// DryRun 只统计不写库（预演）。
 	DryRun bool
@@ -64,6 +71,9 @@ type BackfillResult struct {
 
 // BackfillGroups 全表回填组归属：按来源 ID 升序分批，逐条调用与 ingest 相同的
 // groupAssignment 判定后写库。可重复执行（幂等：同一批数据反复跑收敛到同一结果）。
+//
+// 游标只活在**单次调用内部**：下一次运行仍从最小来源 ID 开始，没有持久化的断点。
+// 因此 `--limit` 不能用来分多次跑完一个库（见 BackfillOptions.Limit）。
 //
 // 枚举走来源而不是模型：冻结端口里没有"扫 group_id IS NULL 的 models"的方法，
 // 持久层不在本任务写作用域内；而组键本来就由来源相对路径算出（与 ingest 同源），
@@ -191,6 +201,9 @@ func (i *Ingester) allSources(ctx context.Context) ([]domain.Source, error) {
 //
 // 用 ID 游标而不是下标：批量大小可调，但游标始终是"上一批最后一条的 ID"，
 // 重复执行时的分批边界完全一致，失败重跑不需要记状态。
+//
+// cursor 只在一次 BackfillGroups 调用里推进，**不持久化**：每次运行的第一批
+// 都是"ID 最小的那批"，所以分批边界可复现，但也意味着没有断点续跑。
 func nextSources(all []domain.Source, cursor domain.SourceID, n int) []domain.Source {
 	start := sort.Search(len(all), func(i int) bool { return all[i].ID > cursor })
 	end := start + n
