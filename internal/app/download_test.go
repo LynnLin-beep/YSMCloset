@@ -18,11 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -472,8 +474,8 @@ func TestOpenPackageEntryCountCap(t *testing.T) {
 			t.Fatalf("write %d: %v", i, err)
 		}
 	}
-	if _, err := f.open(t); !errors.Is(err, domain.ErrPayloadTooLarge) {
-		t.Fatalf("err = %v, want ErrPayloadTooLarge（条目数超过 %d）", err, maxPackageEntries)
+	if _, err := f.open(t); !errors.Is(err, ErrPackageTooManyEntries) {
+		t.Fatalf("err = %v, want ErrPackageTooManyEntries（条目数超过 %d；不是 size limit）", err, maxPackageEntries)
 	}
 	assertEmptyDir(t, f.ta.cfg.PackageTempDir)
 }
@@ -669,4 +671,210 @@ func TestPackageProbeSkipsAudit(t *testing.T) {
 	if got := f.ta.audit.actions(); len(got) != 1 || got[0] != auditPackageDownload {
 		t.Fatalf("取件应写一条 %s 审计，实际 %v", auditPackageDownload, got)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// fix round 3：panic 清理（m7）、名字口径 parity（m2）、条目数上限文案（m3）
+// ---------------------------------------------------------------------------
+
+// TestBuildTempPackageCleansUpOnEveryPath 覆盖临时 zip 的三条退出路径：
+// panic（m7 的核心）、build 返回错误、以及正常交接后由 Close 删除。
+//
+// 为什么必须覆盖 panic：写入循环依赖 archive/zip 与源文件读取，任何意外 panic
+// 若走不到 cleanup，就会在 <data-dir>/tmp 留下 pkg-*.zip（评审实测过）。
+func TestBuildTempPackageCleansUpOnEveryPath(t *testing.T) {
+	f := newDownloadFixture(t)
+
+	t.Run("panic", func(t *testing.T) {
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			_, _ = f.ta.buildTempPackage("x.zip", func(*os.File) (int64, error) {
+				panic("boom in write loop")
+			})
+		}()
+		if !panicked {
+			t.Fatal("panic 必须继续向上传播（清理不能吞掉它）")
+		}
+		assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+	})
+
+	t.Run("build error", func(t *testing.T) {
+		wantErr := errors.New("write failed")
+		if _, err := f.ta.buildTempPackage("x.zip", func(*os.File) (int64, error) {
+			return 0, wantErr
+		}); !errors.Is(err, wantErr) {
+			t.Fatalf("err = %v, want %v", err, wantErr)
+		}
+		assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+	})
+
+	t.Run("handed off", func(t *testing.T) {
+		stream, err := f.ta.buildTempPackage("x.zip", func(tmp *os.File) (int64, error) {
+			if _, err := tmp.WriteString("payload"); err != nil {
+				return 0, err
+			}
+			st, err := tmp.Stat()
+			if err != nil {
+				return 0, err
+			}
+			return st.Size(), nil
+		})
+		if err != nil {
+			t.Fatalf("buildTempPackage: %v", err)
+		}
+		// 交接之后临时文件必须存在（Content-Length 依赖它已落盘）。
+		entries, err := os.ReadDir(f.ta.cfg.PackageTempDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("交接后应有 1 个临时 zip，实际 %v (err=%v)", names(entries), err)
+		}
+		if err := stream.Reader.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		assertEmptyDir(t, f.ta.cfg.PackageTempDir)
+	})
+}
+
+// TestPackageNameParity 锁定与扫描器的**单向**口径（fix round 3 / m2）：
+// 扫描器拒绝的名字，下载必须也拒绝；允许下载更严格（Windows 非法形态），
+// 不允许反向。扫描器一侧的口径由 internal/scanner 的
+// TestValidNameRejectsUnsafeNames / TestValidRelPathRejectsTraversal 锁定，
+// 两边各锁一半——这里没有自动 parity 机制，两份实现是有意的。
+func TestPackageNameParity(t *testing.T) {
+	// 扫描器拒绝集（抄自 internal/scanner/walk.go 的 validName）。
+	scannerRejects := []string{
+		"", ".", "..", "a/b", `a\b`, "/abs", "C:evil", "//server/share",
+		"a\x00b", "a\x1fb", "a\x7fb",
+	}
+	for _, name := range scannerRejects {
+		if validPackageName(name) {
+			t.Fatalf("parity 违约：扫描器拒绝 %q，下载却接受", name)
+		}
+	}
+	// 两边都接受的名字（共同子集）。
+	both := []string{"pkg", "模型_1.0", "a b", "a-b_c.d", "console.txt", "com10"}
+	for _, name := range both {
+		if !validPackageName(name) {
+			t.Fatalf("validPackageName(%q) = false, want true（两边都该接受）", name)
+		}
+	}
+	// 允许的差异方向：扫描器接受、下载拒绝（Windows 解压侧非法形态）。
+	downloadOnly := []string{"ab:c", "a*b", "a?b", `a"b`, "a<b", "a>b", "a|b", "CON", "NUL.txt", "COM1", "LPT9", "trailing.", "trailing "}
+	for _, name := range downloadOnly {
+		if validPackageName(name) {
+			t.Fatalf("validPackageName(%q) = true；这些是下载侧必须额外拒绝的 Windows 非法形态", name)
+		}
+	}
+	// rel_path 层面的单向关系同样成立。
+	for _, rel := range []string{"../x", "a/../b", "/abs", `a\b`, "a\x00b"} {
+		if _, err := cleanPackageRel(rel); err == nil {
+			t.Fatalf("cleanPackageRel(%q) = nil, want error（扫描器拒绝的 rel_path 下载也必须拒绝）", rel)
+		}
+	}
+}
+
+// captureHandler 是一个把日志记录留在内存里的 slog.Handler（只用于测试断言）。
+type captureHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *captureHandler) all() []slog.Record {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]slog.Record(nil), h.records...)
+}
+
+// TestPackageEntryRejectedLogsRelativePath 断言"整包 404"之前留下可定位的告警（m2）：
+// 日志必须带 zip 相对条目名，且**不能**带根目录绝对路径。
+func TestPackageEntryRejectedLogsRelativePath(t *testing.T) {
+	f := newDownloadFixture(t)
+	pkg := filepath.Join(f.dir, "pkg")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Linux 上合法、Windows 上非法：扫描器会接受，下载必须拒绝并留下告警。
+	if err := os.WriteFile(filepath.Join(pkg, "ab:c"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cap := &captureHandler{}
+	f.ta.App.log = slog.New(cap)
+
+	if _, err := f.open(t); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound（fail-closed）", err)
+	}
+
+	records := cap.all()
+	if len(records) == 0 {
+		t.Fatal("条目被拒时必须留下 Warn 日志：否则「列表可见、下载永远 404」无从排查")
+	}
+	found := false
+	for _, r := range records {
+		var entry, reason string
+		r.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "entry":
+				entry = a.Value.String()
+			case "reason":
+				reason = a.Value.String()
+			}
+			return true
+		})
+		if entry != "pkg/ab:c" {
+			continue
+		}
+		found = true
+		if reason != "unsafe name" {
+			t.Fatalf("reason = %q, want unsafe name", reason)
+		}
+		if strings.Contains(r.Message+entry, f.dir) {
+			t.Fatalf("日志泄露了根目录绝对路径 %q：msg=%q entry=%q", f.dir, r.Message, entry)
+		}
+	}
+	if !found {
+		t.Fatalf("日志里没有 entry=pkg/ab:c 的记录：%v", records)
+	}
+}
+
+// TestOpenPackageEntryCountBoundary 锁定条目数上限的**边界方向**：
+// 恰好 maxPackageEntries 条必须放行（上限是"至多 10000"，不是"少于 10000"），
+// 多一条才拒。与 TestOpenPackageEntryCountCap 成对，避免把边界写成 off-by-one。
+func TestOpenPackageEntryCountBoundary(t *testing.T) {
+	f := newDownloadFixture(t)
+	pkg := filepath.Join(f.dir, "pkg")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	for i := 0; i < maxPackageEntries; i++ {
+		if err := os.WriteFile(filepath.Join(pkg, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	stream, err := f.open(t)
+	if err != nil {
+		t.Fatalf("恰好 %d 条应放行：%v", maxPackageEntries, err)
+	}
+	if stream.Size <= 0 {
+		t.Fatalf("Size = %d, want > 0", stream.Size)
+	}
+	if err := stream.Reader.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	assertEmptyDir(t, f.ta.cfg.PackageTempDir)
 }

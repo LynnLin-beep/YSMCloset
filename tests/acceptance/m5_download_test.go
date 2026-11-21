@@ -752,3 +752,36 @@ func assertDownloadHeaders(t *testing.T, r resp, wantName string, wantSize int64
 		t.Fatalf("Cache-Control=%q want %q", v, "private, no-store")
 	}
 }
+
+// TestPackageDownloadTooManyEntries 断言条目数上限走**独立文案**：
+// 413 PAYLOAD_TOO_LARGE 但消息是 "package has too many entries"——
+// 调 YMM_PACKAGE_MAX_BYTES 解决不了它，运维需要知道这是条目数（资源保护）问题。
+func TestPackageDownloadTooManyEntries(t *testing.T) {
+	e := newDownloadEnv(t, true, 0)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+
+	root := t.TempDir()
+	pkg := filepath.Join(root, "many_entries")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// 上限是 10000 条，写 10001 个空文件即可命中（净内容仍是 0）。
+	for i := 0; i < 10001; i++ {
+		name := "f" + itoa(int64(i))
+		if err := os.WriteFile(filepath.Join(pkg, name), nil, 0o644); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	modelID, _ := e.seedPackageModel(t, root, "many_entries", domain.FileDir, true)
+
+	r := admin.Do(http.MethodGet, "/api/v1/models/"+string(modelID)+"/package", nil)
+	r.mustStatus(t, http.StatusRequestEntityTooLarge, "条目数超限")
+	if code := apiErrorCode(t, r); code != "PAYLOAD_TOO_LARGE" {
+		t.Fatalf("code=%q want PAYLOAD_TOO_LARGE", code)
+	}
+	if msg := apiErrorMessage(t, r); !strings.Contains(msg, "too many entries") {
+		t.Fatalf("message=%q want 条目数专用文案（package has too many entries）", msg)
+	}
+	e.assertTmpEmpty(t, "条目数超限拒绝后")
+}

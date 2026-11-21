@@ -236,9 +236,11 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '413':
           description: >-
-            源包（交付物）超过 YMM_PACKAGE_MAX_BYTES，code = PAYLOAD_TOO_LARGE。
-            文案是下载专用的 "package exceeds the configured size limit"，
-            与"请求体过大"区分（处置不同：换版本/调上限 vs 分页/缩小请求）。
+            源包（交付物）超过 YMM_PACKAGE_MAX_BYTES，或条目数超过上限（10000），
+            code = PAYLOAD_TOO_LARGE。两种原因的文案不同：
+            - 体积超限："package exceeds the configured size limit"（调字节上限可解决）；
+            - 条目数超限："package has too many entries"（调字节上限解决不了，需拆分来源）。
+            两者都与"请求体过大"区分（处置方向完全不同）。
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }

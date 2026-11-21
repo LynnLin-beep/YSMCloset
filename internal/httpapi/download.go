@@ -19,6 +19,13 @@ import (
 // 会把人引到错误的方向。状态码与稳定码仍与 413 / PAYLOAD_TOO_LARGE 保持一致。
 const msgPackageTooLarge = "package exceeds the configured size limit"
 
+// msgPackageTooManyEntries 是"条目数超过上限"的专用文案。
+//
+// 与 msgPackageTooLarge 一样是 413 / PAYLOAD_TOO_LARGE，但处置不同：字节上限可以调
+// YMM_PACKAGE_MAX_BYTES 解决，条目数上限（资源保护）只能拆分来源或改常量——
+// 复用 size limit 文案会把运维引到调字节上限上。
+const msgPackageTooManyEntries = "package has too many entries"
+
 // downloadPackage 处理 GET /models/{id}/package：流式返回该版本源包。
 //
 // 为什么所有守卫都在用例层、handler 只负责映射：
@@ -59,6 +66,8 @@ func (s *server) downloadPackage(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, r, errSourceUnavailable)
 		case errors.Is(err, domain.ErrForbidden):
 			s.fail(w, r, errDownloadDisabled)
+		case errors.Is(err, app.ErrPackageTooManyEntries):
+			s.failPackageTooManyEntries(w, r)
 		case errors.Is(err, domain.ErrPayloadTooLarge):
 			s.failPackageTooLarge(w, r)
 		default:
@@ -140,4 +149,13 @@ func encodeRFC5987(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// failPackageTooManyEntries 用"条目数超限"文案写 413（码与状态码与通用 413 一致）。
+func (s *server) failPackageTooManyEntries(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{
+		Code:      codePayloadTooLarge,
+		Message:   msgPackageTooManyEntries,
+		RequestID: requestIDFrom(r.Context()),
+	})
 }

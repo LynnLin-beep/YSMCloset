@@ -93,6 +93,13 @@ func packageProbe(ctx context.Context) bool {
 // 也不回显任何物理路径片段）。
 var errUnsafePackagePath = errors.New("app: unsafe package path")
 
+// ErrPackageTooManyEntries 表示源包条目数超过 maxPackageEntries。
+//
+// 为什么与"包太大"分开：调 YMM_PACKAGE_MAX_BYTES 解决不了它——条目数上限是资源
+// 保护（堆/CPU/临时磁盘），处置是拆分来源或调整上限常量，不是放宽字节上限。
+// 对外仍是 413 PAYLOAD_TOO_LARGE（同一个大类），但文案不同，运维才不会被引到错方向。
+var ErrPackageTooManyEntries = errors.New("app: package has too many entries")
+
 // packageTarget 是通过全部"数据库侧"守卫后解析出的物理目标。
 //
 // 它与 packageStream 的区别：这里还没有碰文件系统，因此失败时响应完全干净。
@@ -223,8 +230,10 @@ func (a *App) resolvePackage(ctx context.Context, p domain.Principal, modelID do
 //
 // os.OpenRoot 是 Go 1.24+ 的路径安全原语：返回的句柄只能访问该目录之下的内容，
 // `..`、绝对路径、以及指向根外的符号链接都会在 syscall 层被拒绝。
-// 这与 internal/scanner 的 walker 用的是同一个锚点，因此"扫描器认可的名字"
-// 与"下载器肯发的名字"不会出现两套口径。
+// 这与 internal/scanner 的 walker 用的是同一个锚点（根内相对路径、拒绝符号链接），
+// 但名字规则是**扫描器的超集**：下载侧是产出跨平台 zip 的一方，额外拒绝 Windows
+// 非法形态（见 validPackageName）。因此"扫描器登记成功、下载被拒"是可能出现且
+// 有意保留的差异，parity 只要求单向（扫描器拒绝的，下载也拒绝，见 TestPackageNameParity）。
 func (a *App) openPackageTarget(ctx context.Context, t packageTarget) (*domain.PackageStream, error) {
 	rel, err := cleanPackageRel(t.relPath)
 	if err != nil {
@@ -297,7 +306,7 @@ func (a *App) packPackageDir(ctx context.Context, root *os.Root, rel string) (*d
 		// rel 合法但最后一段不是合法名字（例如根目录自身 "."）：没有可用的附件名。
 		return nil, domain.ErrNotFound
 	}
-	entries, estimated, err := collectPackageEntries(ctx, root, rel, base, a.cfg.PackageMaxBytes)
+	entries, estimated, err := a.collectPackageEntries(ctx, root, rel, base)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +315,18 @@ func (a *App) packPackageDir(ctx context.Context, root *os.Root, rel string) (*d
 		// 因此"400 个 0 字节文件 + 1 KiB 上限"这类包**不会**走到创建临时文件这一步。
 		return nil, domain.ErrPayloadTooLarge
 	}
+	return a.buildTempPackage(base+".zip", func(tmp *os.File) (int64, error) {
+		return writePackageZip(ctx, tmp, root, entries, a.cfg.PackageMaxBytes)
+	})
+}
 
+// buildTempPackage 创建临时 zip、用 build 填充内容，并在**未成功交接**时删除它。
+//
+// 清理用 defer 而不是在每个失败分支各写一次（fix round 3 / m7）：
+// 写入循环依赖 archive/zip 与源文件读取，任何意外 panic 都可能在
+// <data-dir>/tmp 留下 pkg-*.zip；defer 覆盖 panic、提前 return、ctx 取消三条路径。
+// 只有把流交给调用方（handedOff）之后，删除责任才转给 tempPackageFile.Close。
+func (a *App) buildTempPackage(name string, build func(tmp *os.File) (int64, error)) (*domain.PackageStream, error) {
 	tmpDir := a.cfg.PackageTempDir
 	if tmpDir == "" {
 		// 仅未走组合根（wire）的嵌入方会走到这里；生产的 <data-dir>/tmp 由 wire 注入。
@@ -320,23 +340,27 @@ func (a *App) packPackageDir(ctx context.Context, root *os.Root, rel string) (*d
 		return nil, fmt.Errorf("app: create package temp file: %w", err)
 	}
 	tmpPath := tmp.Name()
-	// 失败路径统一从这里清理：少一处 os.Remove，坏包就能把磁盘占满一次。
-	discard := func(err error) (*domain.PackageStream, error) {
+	handedOff := false
+	defer func() {
+		if handedOff {
+			return
+		}
+		// 删除失败只影响磁盘占用（运维可按前缀清理），不覆盖原始错误/panic。
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
+	}()
+
+	size, err := build(tmp)
+	if err != nil {
 		return nil, err
 	}
-
-	size, err := writePackageZip(ctx, tmp, root, entries, a.cfg.PackageMaxBytes)
-	if err != nil {
-		return discard(err)
-	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return discard(fmt.Errorf("app: rewind package temp file: %w", err))
+		return nil, fmt.Errorf("app: rewind package temp file: %w", err)
 	}
+	handedOff = true
 	return &domain.PackageStream{
 		Reader: &tempPackageFile{File: tmp, path: tmpPath},
-		Name:   base + ".zip",
+		Name:   name,
 		Size:   size,
 	}, nil
 }
@@ -431,7 +455,11 @@ func writePackageZip(ctx context.Context, dst *os.File, root *os.Root, entries [
 //   - 字节估算 = Σ(净内容 + 每条目结构开销)，不是只数净内容（否则 400 个空文件=0 B）；
 //   - 条目数 ≤ maxPackageEntries（否则 entries 切片本身先吃掉同量级堆内存）；
 //   - 逐目录分批 ReadDir，避免先一次性读入某个病态目录的全部目录项。
-func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string, maxBytes int64) ([]packageEntry, int64, error) {
+//
+// 被拒的条目一律打 Warn（只带 zip 相对路径，绝不含根路径/绝对路径）：
+// 名字不合规或符号链接时整包 404 是 fail-closed 的正确方向，但"列表里能看见、
+// 下载永远 404"如果没有日志，运维只能猜（fix round 3 / m2）。
+func (a *App) collectPackageEntries(ctx context.Context, root *os.Root, rel, base string) ([]packageEntry, int64, error) {
 	type job struct{ rel, zipBase string }
 	queue := []job{{rel: rel, zipBase: base}}
 	var entries []packageEntry
@@ -440,14 +468,20 @@ func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string,
 	// addEntry 累加估算并在越界时立刻失败（早失败 = 不白走完整棵树）。
 	addEntry := func(e packageEntry, nameLen int, content int64) error {
 		if len(entries) >= maxPackageEntries {
-			return domain.ErrPayloadTooLarge
+			return ErrPackageTooManyEntries
 		}
 		total += content + packageEntryOverhead + int64(2*nameLen)
-		if total > maxBytes {
+		if total > a.cfg.PackageMaxBytes {
 			return domain.ErrPayloadTooLarge
 		}
 		entries = append(entries, e)
 		return nil
+	}
+	// reject 记一条可定位的告警（zip 相对路径），再按 fail-closed 返回 404。
+	reject := func(zipName, reason string) ([]packageEntry, int64, error) {
+		a.log.WarnContext(ctx, "package entry rejected",
+			"entry", zipName, "reason", reason)
+		return nil, 0, domain.ErrNotFound
 	}
 
 	for len(queue) > 0 {
@@ -473,26 +507,25 @@ func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string,
 				sort.Slice(items, func(i, j int) bool { return items[i].Name() < items[j].Name() })
 				for _, item := range items {
 					name := item.Name()
+					zipName := cur.zipBase + "/" + name
 					if !validPackageName(name) {
 						_ = dir.Close()
-						// 扫描器不会登记这种名字；下载也不肯把它们放进 zip
-						// （反斜杠/控制字符/Windows 非法形态在别的平台上会被解压成
-						// 另一条路径或直接失败）。
-						return nil, 0, domain.ErrNotFound
+						// 名字规则比扫描器更严（多了 Windows 非法形态），因此会出现
+						// "扫描器登记成功、下载被拒"这种情况——必须有 Warn 可查。
+						return reject(zipName, "unsafe name")
 					}
 					childRel := path.Join(cur.rel, name)
-					zipName := cur.zipBase + "/" + name
 					fi, statErr := root.Lstat(childRel)
 					if statErr != nil {
 						_ = dir.Close()
-						return nil, 0, domain.ErrNotFound
+						return reject(zipName, "stat failed")
 					}
 					mode := fi.Mode()
 					switch {
 					case mode&fs.ModeSymlink != 0:
 						_ = dir.Close()
 						// 包内符号链接：内容可能指向根外，zip 里也不该出现"看起来像文件"的链接。
-						return nil, 0, domain.ErrNotFound
+						return reject(zipName, "symbolic link")
 					case mode.IsDir():
 						if err := addEntry(packageEntry{name: zipName, rel: childRel, dir: true}, len(zipName)+1, 0); err != nil {
 							_ = dir.Close()
@@ -506,7 +539,7 @@ func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string,
 						}
 					default:
 						_ = dir.Close()
-						return nil, 0, domain.ErrNotFound
+						return reject(zipName, "special file")
 					}
 				}
 			}
@@ -525,12 +558,15 @@ func collectPackageEntries(ctx context.Context, root *os.Root, rel, base string,
 	}
 	return entries, total, nil
 }
-
 // cleanPackageRel 校验来源 rel_path 是"根内相对路径"，返回原值（不改写落盘路径）。
 //
-// 规则与 internal/scanner 的 validName/validRelPath 一致：绝对路径、盘符、UNC、
-// 反斜杠、NUL、空段与 "."/".." 段全部拒绝。真正阻止穿越的是 os.Root；
-// 这里做的是"早失败并给出统一口径"，同时避免把绝对路径交给 path.Join 之类的函数。
+// 规则以 internal/scanner 的 validName/validRelPath 为底，**再加** Windows 非法形态
+// （见 validPackageName）：绝对路径、盘符、UNC、反斜杠、NUL、空段与 "."/".." 段、
+// 保留设备名、尾随点/空格全部拒绝。真正阻止穿越的是 os.Root；
+// 这里做的是"早失败并给出可定位的口径"，同时避免把绝对路径交给 path.Join 之类的函数。
+//
+// 与扫描器的关系是**单向**的：扫描器拒绝的名字下载一定拒绝，反之不成立
+// （TestPackageNameParity 锁这条，不假设两边永远一致——没有自动 parity 机制）。
 func cleanPackageRel(rel string) (string, error) {
 	if rel == "" || strings.ContainsRune(rel, 0) || strings.Contains(rel, `\`) {
 		return "", errUnsafePackagePath
@@ -554,9 +590,10 @@ func cleanPackageRel(rel string) (string, error) {
 
 // validPackageName 校验单段名字（来源路径的每一段、以及包内每个条目名）。
 //
-// 与 internal/scanner 的 validName 同一套规则（有意重复十几行而不是导出扫描器内部
-// 函数：那个包是"发现"，这里是"分发"，两者的信任边界不同，但判定口径必须一致；
-// 差异出现时应由两边的测试同时失败来提醒）。
+// 规则 = internal/scanner 的 validName + Windows 解压侧的非法形态。为什么是超集：
+// 那个包是"发现"（Linux 上能读就算候选），这里是"分发"（交付物要能在 Windows 解压）。
+// 两份实现是**有意**的（不导出扫描器内部函数：信任边界不同），没有自动 parity 机制，
+// 因此只有单向约束由 TestPackageNameParity 守着：扫描器拒绝的，下载必须也拒绝。
 func validPackageName(name string) bool {
 	if name == "" || name == "." || name == ".." {
 		return false
