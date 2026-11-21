@@ -166,7 +166,7 @@ COUNT(*) OVER (
 - 人工并入会导致"同组两个相同版本号" → 409 `DUPLICATE_VERSION`
 - 下载未开启 → 403 `DOWNLOAD_DISABLED`
 - 下载源不可用（来源 missing/非 active）→ 409 `SOURCE_UNAVAILABLE`
-- 包超过上限 → 413 `PACKAGE_TOO_LARGE`
+- 包超过上限 → 413 `PAYLOAD_TOO_LARGE`
 
 ## 6. 原包下载（受控）
 

@@ -606,7 +606,7 @@ Expected: `TestBackendsBehaveIdentically` PASS，且快照里出现 `groupKey/ve
 - Produces: `func (a *App) OpenPackage(ctx, p domain.Principal, modelID domain.ModelID) (*domain.PackageStream, error)`
   - `domain.PackageStream{ Reader io.ReadCloser; Name string; Size int64 }`
 - 守卫顺序：可见+published → 来源 active → 全局开关 → 根 `download_enabled` → 路径守卫 → 大小上限
-- 失败码：`DOWNLOAD_DISABLED` 403、`SOURCE_UNAVAILABLE` 409、`PACKAGE_TOO_LARGE` 413、不可见 404
+- 失败码：`DOWNLOAD_DISABLED` 403、`SOURCE_UNAVAILABLE` 409、`PAYLOAD_TOO_LARGE` 413、不可见 404
 - 目录打包：写 `<data-dir>/tmp/pkg-<rand>.zip`，返回后由 handler `defer os.Remove`
 - 审计：`model.package_download`（`version=<label> bytes=<n>`）
 
