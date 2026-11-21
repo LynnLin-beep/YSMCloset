@@ -93,8 +93,53 @@ type ModelRepo interface {
 	ListPending(ctx context.Context, vis domain.VisibilityFilter, after *domain.CursorPosition, limit int) ([]domain.ReviewItem, error)
 	// CountVisibleWithTag 统计可见集合内引用某标签的模型数；用于策略变更前的影响面展示。
 	CountVisibleWithTag(ctx context.Context, vis domain.VisibilityFilter, tagID domain.TagID) (int, error)
+	// TagsForModel 返回模型当前挂载的标签。
 	TagsForModel(ctx context.Context, id domain.ModelID) ([]domain.Tag, error)
 	Detail(ctx context.Context, vis domain.VisibilityFilter, id domain.ModelID) (*domain.ModelDetail, error)
+	// AssignGroup 计算并写入组归属（ingest 与历史回填调用）。
+	//
+	// groupKey 为空表示"不分组"：实现不得写入 group_id（保持 NULL），也不得建组。
+	// group_locked=1 的模型只更新 versionLabel/versionSort，不改 group_id（ADR 0003 §3：
+	// 人工调整过的归属不被自动分组覆盖）。
+	AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title string, versionLabel string, versionSort int64, now time.Time) error
+	// Versions 返回同组内**当前主体可见**的版本，按 version_sort 降序（同值按
+	// updated_at DESC, id ASC）。
+	//
+	// 可见性过滤先于收敛：被 ACL 挡掉的版本既不出现也不计数。不复用 group_id 的上层
+	// 推断，实现必须自己按 modelID 找到其组（未分组时即该模型自身）。
+	Versions(ctx context.Context, vis domain.VisibilityFilter, modelID domain.ModelID) ([]domain.ModelVersion, error)
+}
+
+// GroupRepo 是模型组（同模型多版本，ADR 0003）的存储端口。
+//
+// 与 Tx 内的仓储不同，本端口由组合根直接注入（app.Deps.Groups），因为历史回填与
+// 管理端组操作需要独立于目录事务的批量写入；组操作不参与可见性判定，
+// 与权限相关的判定仍留在 ModelRepo.Detail/Versions。
+type GroupRepo interface {
+	// Ensure 按 group_key 取或建，返回持久化后的组。
+	//
+	// 幂等：同一 groupKey 并发/重复调用返回同一个组，且不覆盖已有的 title 与 manual
+	// （自动分组只负责建立，人工改名后 manual=1 必须保留）。
+	// id 与 CreatedAt 由实现生成：适配器里没有 IDGen，实现可用确定性派生（如
+	// groupKey 的摘要）或 crypto/rand，但必须保证同一 groupKey 只对应一个 id。
+	Ensure(ctx context.Context, groupKey, title string, now time.Time) (*domain.ModelGroup, error)
+	// Get 按 id 取组；不存在返回 domain.ErrNotFound。
+	Get(ctx context.Context, id domain.GroupID) (*domain.ModelGroup, error)
+	// List 返回全部组（仅管理端；不受可见性限制，MemberCount 为全量成员数）。
+	List(ctx context.Context) ([]domain.ModelGroup, error)
+	// Rename 改组标题并置 manual=1（人工命名后自动分组不再覆盖）；组不存在返回
+	// domain.ErrNotFound。
+	Rename(ctx context.Context, id domain.GroupID, title string, now time.Time) error
+	// AssignMembers 把模型移入组（groupID 为空表示移出到"独立"），并设置 group_locked。
+	//
+	// locked=true 表示这是人工决定，之后 ingest 的自动分组不再改动归属。空 modelIDs
+	// 是空操作；不存在的模型返回 domain.ErrNotFound（不静默忽略）。
+	AssignMembers(ctx context.Context, groupID domain.GroupID, modelIDs []domain.ModelID, locked bool, now time.Time) error
+	// Members 返回组内成员（每个版本一行 ModelSummary，含版本号与版本数）。
+	//
+	// 管理端视图：不做可见性收敛，但也不因此获得任何资产读取能力——
+	// 预览仍走 /models/{id} 的可见性判定。
+	Members(ctx context.Context, id domain.GroupID) ([]domain.ModelSummary, error)
 }
 
 // RevisionRepo 是版本与发布指针。

@@ -78,14 +78,36 @@ type Config struct {
 	// BulkTagLimit 是批量打标单批上限（设计稿 §7.2：默认 100）。
 	BulkTagLimit int
 	// RateLimits 等由 httpapi 负责；此处只保留用例相关参数。
+
+	// AllowPackageDownload 是原包下载的全局总开关（YMM_ALLOW_PACKAGE_DOWNLOAD）。
+	//
+	// 零值 false = 关闭，与设计稿 §6 的 fail-closed 口径一致：不配置就不提供下载。
+	// 根级开关（roots.download_enabled）是全局之外的二次收紧，只能更严不能更松。
+	AllowPackageDownload bool
+	// PackageMaxBytes 是允许下载的源包上限（YMM_PACKAGE_MAX_BYTES，默认 512 MiB）。
+	//
+	// 目录先估算再打包，估算或文件大小超过此值返回 domain.ErrPayloadTooLarge（413），
+	// 且在打开响应流之前失败——避免半截响应。
+	PackageMaxBytes int64
 }
+
+// defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6.5）。
+//
+// 取这么大是为了容下常见整合包（含贴图/音频），又不至于让单个请求长期占住连接。
+const defaultPackageMaxBytes int64 = 512 << 20
 
 // DefaultConfig 返回首版默认参数。
 func DefaultConfig() Config {
-	return Config{SessionTTL: 12 * time.Hour, BulkTagLimit: 100}
+	return Config{
+		SessionTTL:           12 * time.Hour,
+		BulkTagLimit:         100,
+		AllowPackageDownload: false,
+		PackageMaxBytes:      defaultPackageMaxBytes,
+	}
 }
 
-// Deps 是组装依赖。除 Preview/Scanner/Queue 可暂缺外，其余为必需。
+// Deps 是组装依赖。除 Preview/Scanner/Queue 与 Groups（版本组适配器补齐后才注入）可暂缺外，
+// 其余为必需。
 type Deps struct {
 	Store        Store
 	Clock        Clock
@@ -96,6 +118,7 @@ type Deps struct {
 	Planner      QueryPlanner
 	Hasher       PasswordHasher
 	Bindings     BindingRepo
+	Groups       GroupRepo // 模型组仓储：由适配器直接提供（不在 Tx 内）；适配器补齐前为 nil
 	FilenameSync FilenameSyncer
 	Preview      PreviewStore
 	Scanner      Scanner
@@ -114,6 +137,7 @@ type App struct {
 	catalog      CatalogEditor
 	planner      QueryPlanner
 	bindings     BindingRepo
+	groups       GroupRepo
 	filenameSync FilenameSyncer
 	hasher       PasswordHasher
 	preview      PreviewStore
@@ -158,6 +182,9 @@ func New(d Deps) (*App, error) {
 	if d.Config.BulkTagLimit == 0 {
 		d.Config.BulkTagLimit = DefaultConfig().BulkTagLimit
 	}
+	if d.Config.PackageMaxBytes == 0 {
+		d.Config.PackageMaxBytes = DefaultConfig().PackageMaxBytes
+	}
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
@@ -170,6 +197,7 @@ func New(d Deps) (*App, error) {
 		catalog:      d.Catalog,
 		planner:      d.Planner,
 		bindings:     d.Bindings,
+		groups:       d.Groups,
 		filenameSync: d.FilenameSync,
 		hasher:       d.Hasher,
 		preview:      d.Preview,

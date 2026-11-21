@@ -23,6 +23,25 @@ var (
 	ErrUnauthorized = errors.New("unauthorized")
 	// ErrUnsupported：格式不受支持（仅索引路径）。对外 200 带能力标记，不当作错误。
 	ErrUnsupported = errors.New("unsupported format")
+	// ErrConflict：资源当前状态不允许该操作。对外 409。
+	//
+	// 谁返回：模型组用例（人工并入导致同组两个相同版本号 → 409 DUPLICATE_VERSION）、
+	// 原包下载用例（版本非 published 或来源非 active → 409 SOURCE_UNAVAILABLE）。
+	//
+	// 为什么不是 412：412 专指 If-Match / row_version 前置条件失败——客户端拿新版本号
+	// 重发即可成功；而 ErrConflict 与客户端携带的版本号无关，重发同样的请求依旧失败，
+	// 必须先改变资源状态（改版本号、恢复来源、重新发布）。混用会让前端的
+	// "刷新后重试" 提示给出错误指引。
+	ErrConflict = errors.New("conflict")
+	// ErrPayloadTooLarge：要返回的数据规模超过配置上限。对外 413。
+	//
+	// 谁返回：原包下载用例（目录估算或文件大小超过 Config.PackageMaxBytes → 413
+	// PAYLOAD_TOO_LARGE）。httpapi 的请求体超限用的是包内私有哨兵，与此值同状态码
+	// 但方向相反（一个拒收请求、一个拒绝产出响应）。
+	//
+	// 为什么不是 412：请求本身完全合法且 If-Match 匹配，失败原因是响应体的规模上限，
+	// 属于"服务端配置决定的拒绝"，不是请求的前置条件不成立。
+	ErrPayloadTooLarge = errors.New("payload too large")
 )
 
 // FieldError 携带字段级验证细节，用于 422 响应体 details。
