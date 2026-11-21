@@ -38,6 +38,7 @@ var routeSpecs = []routeSpec{
 	{method: http.MethodGet, path: "/tags/suggest", bind: func(s *server) http.HandlerFunc { return s.suggestTags }},
 	{method: http.MethodGet, path: "/models/{id}", bind: func(s *server) http.HandlerFunc { return s.modelDetail }},
 	{method: http.MethodPatch, path: "/models/{id}", bind: func(s *server) http.HandlerFunc { return s.patchModel }},
+	{method: http.MethodGet, path: "/models/{id}/versions", bind: func(s *server) http.HandlerFunc { return s.modelVersions }},
 	{method: http.MethodPost, path: "/models/bulk-tag", bind: func(s *server) http.HandlerFunc { return s.bulkTag }},
 	{method: http.MethodGet, path: "/models/{id}/revisions/{rev}/preview", bind: func(s *server) http.HandlerFunc { return s.preview }},
 	{method: http.MethodGet, path: "/models/{id}/revisions/{rev}/resources/{rid}", bind: func(s *server) http.HandlerFunc { return s.previewResource }},
@@ -62,6 +63,12 @@ var routeSpecs = []routeSpec{
 	{method: http.MethodGet, path: "/admin/groups", bind: func(s *server) http.HandlerFunc { return s.groups }},
 	{method: http.MethodPost, path: "/admin/groups", bind: func(s *server) http.HandlerFunc { return s.createGroup }},
 	{method: http.MethodPut, path: "/admin/groups/{id}/members", bind: func(s *server) http.HandlerFunc { return s.setGroupMembers }},
+
+	// 模型组（同一模型的多个版本）与上面的 ACL 用户组是两种资源，因此另立路径段。
+	{method: http.MethodGet, path: "/admin/model-groups", bind: func(s *server) http.HandlerFunc { return s.listModelGroups }},
+	{method: http.MethodPatch, path: "/admin/model-groups/{id}", bind: func(s *server) http.HandlerFunc { return s.renameModelGroup }},
+	{method: http.MethodPost, path: "/admin/model-groups/{id}/members", bind: func(s *server) http.HandlerFunc { return s.mergeModelGroup }},
+	{method: http.MethodPost, path: "/admin/model-groups/{id}/split", bind: func(s *server) http.HandlerFunc { return s.splitModelGroup }},
 
 	{method: http.MethodGet, path: "/admin/tags", bind: func(s *server) http.HandlerFunc { return s.tags }},
 	{method: http.MethodPost, path: "/admin/tags", bind: func(s *server) http.HandlerFunc { return s.createTag }},

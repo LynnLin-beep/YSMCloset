@@ -207,3 +207,40 @@ func TestRateLimited429(t *testing.T) {
 		t.Errorf("不同用户名 status = %d, want 401", otherUser.Code)
 	}
 }
+
+// TestDomainConflict409 断言用例层的通用 domain.ErrConflict 映射到 409 CONFLICT。
+//
+// ErrConflict 专指"资源当前状态不允许该操作"（如拆出非成员），与 412（If-Match 不匹配）
+// 严格分开：409 重发同样请求仍失败，412 刷新后重发即可成功——前端提示不同。
+func TestDomainConflict409(t *testing.T) {
+	svc, h := newAdminHandler(t, httpapi.Config{})
+	svc.splitGroupFn = func(context.Context, domain.Principal, domain.ModelGroupID, []domain.ModelID) error {
+		return domain.ErrConflict
+	}
+	rec := serve(h, http.MethodPost, "/api/v1/admin/model-groups/g1/split", `{"modelIds":["m1"]}`, authed()...)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeError(t, rec); body.Code != "CONFLICT" {
+		t.Errorf("code = %q, want CONFLICT", body.Code)
+	}
+}
+
+// TestDomainPayloadTooLarge413 断言 domain.ErrPayloadTooLarge（响应规模上限）与包内私有
+// 哨兵 errPayloadTooLarge（请求体上限）落在同一状态码与错误码上。
+//
+// 方向不同但对外同形：一个是"你发的太大"，一个是"要给的太大"，
+// 客户端处置都是"分页/缩小再试"；两个码名会让前端出现第二个真相。
+func TestDomainPayloadTooLarge413(t *testing.T) {
+	svc, h := newAdminHandler(t, httpapi.Config{})
+	svc.searchFn = func(context.Context, domain.Principal, app.SearchRequest) (*app.SearchResult, error) {
+		return nil, domain.ErrPayloadTooLarge
+	}
+	rec := serve(h, http.MethodGet, "/api/v1/models", "", sessionCookie("s"))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if body := decodeError(t, rec); body.Code != "PAYLOAD_TOO_LARGE" {
+		t.Errorf("code = %q, want PAYLOAD_TOO_LARGE", body.Code)
+	}
+}

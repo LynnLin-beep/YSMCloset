@@ -60,10 +60,17 @@ func parseSearchRequest(r *http.Request) (app.SearchRequest, error) {
 	if err != nil {
 		return req, err
 	}
+	// `grouped` 默认 true（按组收敛）；只有显式 false 才逐版本返回。
+	// 反向布尔进 app.SearchRequest.Ungrouped：零值 = 收敛，漏赋值不会 fail-open。
+	grouped, err := queryBool(q, "grouped", true)
+	if err != nil {
+		return req, err
+	}
 
 	req.Query = raw
 	req.Cursor = q.Get("cursor")
 	req.Limit = limit
+	req.Ungrouped = !grouped
 	req.Filters = domain.Filters{
 		Author:    tagIDs(q, "author"),
 		Work:      tagIDs(q, "work"),
@@ -131,6 +138,11 @@ type patchBody struct {
 	DisplayName *string        `json:"displayName,omitempty"`
 	AddTags     []domain.TagID `json:"addTags,omitempty"`
 	RemoveTags  []domain.TagID `json:"removeTags,omitempty"`
+	// Notes 是版本备注（≤1000 字符）。指针三态：nil = 不改动、"" = 清空、有值 = 覆盖。
+	//
+	// 长度上限由用例层校验（SQLite 是 TEXT、MariaDB 是 VARCHAR(1000)，
+	// 越界行为不同，只能有一处判定）；handler 只负责把三态原样透传。
+	Notes *string `json:"notes,omitempty"`
 }
 
 // patchModel 处理 PATCH /models/{id}：If-Match 强校验 + 普通字段编辑。
@@ -163,6 +175,7 @@ func (s *server) patchModel(w http.ResponseWriter, r *http.Request) {
 		DisplayName: body.DisplayName,
 		AddTags:     body.AddTags,
 		RemoveTags:  body.RemoveTags,
+		Notes:       body.Notes,
 	})
 	if err != nil {
 		s.fail(w, r, err)
@@ -357,6 +370,24 @@ func queryInt(q url.Values, name string, def, min, max int) (int, error) {
 	v, err := strconv.Atoi(raw)
 	if err != nil || v < min || v > max {
 		return 0, invalid(name, "RANGE")
+	}
+	return v, nil
+}
+
+// queryBool 解析布尔查询参数；缺省返回默认值。
+//
+// 非法值一律 422 而不是回落默认值：`?grouped=false` 决定返回条数的语义
+// （每组一条 vs 每版本一条），静默回落到默认会让脚本拿到与预期相反的结果，
+// 而这正是本次发布里最容易被误读的一处（设计稿 §12）。
+// 接受 strconv.ParseBool 的写法（true/false/1/0/t/f），覆盖脚本与前端两种来源。
+func queryBool(q url.Values, name string, def bool) (bool, error) {
+	raw := strings.TrimSpace(q.Get(name))
+	if raw == "" {
+		return def, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, invalid(name, "ENUM")
 	}
 	return v, nil
 }

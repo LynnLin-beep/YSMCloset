@@ -52,6 +52,10 @@ type Service interface {
 	CreateRoot(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
 	// SetRootTrusted 变更根目录可信标记（管理员，写审计）。
 	SetRootTrusted(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
+	// SetRootDownloadEnabled 收紧/放开该根的原包下载（管理员，写审计）。
+	//
+	// 全局开关 Config.AllowPackageDownload 之外的第二道收紧：两处都允许才放行。
+	SetRootDownloadEnabled(ctx context.Context, p domain.Principal, rootID domain.RootID, enabled bool) error
 
 	// ---- 文件名 ↔ 自定义标签同步（ADR 0002）----
 	// SetRootFilenameTags 开启/关闭某根的文件名同步（会重命名用户文件，需管理员 + 审计）。

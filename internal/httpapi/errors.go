@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -12,12 +13,22 @@ import (
 // errPayloadTooLarge 是请求体超限的内部哨兵；映射为 413。
 var errPayloadTooLarge = errors.New("httpapi: payload too large")
 
+// errDuplicateVersion 是「并入后同组出现相同版本号」的对外码载体。
+//
+// 用例层（app.MergeGroup）只返回通用 domain.ErrConflict（T6 签名已冻结，错误不带码），
+// 而设计稿 §5.3 要求这个场景对外的码是 DUPLICATE_VERSION；merge 处理器因此把它包一层，
+// classify 再翻译成具体码。好处是"哪里能产生 409"仍由用例层决定，
+// 而稳定码（以及它们的先后顺序）集中在本文件，不散落在 handler 里。
+var errDuplicateVersion = fmt.Errorf("%w: duplicate version label in group", domain.ErrConflict)
+
 // 对外错误码。只使用稳定码，便于前端与测试分支判断。
 const (
 	codeUnauthorized       = "UNAUTHORIZED"
 	codeForbidden          = "FORBIDDEN"
 	codeNotFound           = "NOT_FOUND"
 	codeCursorStale        = "CURSOR_STALE"
+	codeConflict           = "CONFLICT"
+	codeDuplicateVersion   = "DUPLICATE_VERSION"
 	codePreconditionFailed = "PRECONDITION_FAILED"
 	codeValidationFailed   = "VALIDATION_FAILED"
 	codeRateLimited        = "RATE_LIMITED"
@@ -32,6 +43,8 @@ const (
 	msgForbidden          = "operation not permitted"
 	msgNotFound           = "not found"
 	msgCursorStale        = "cursor is stale; re-run the query"
+	msgConflict           = "resource state does not allow this operation"
+	msgDuplicateVersion   = "duplicate version label in group"
 	msgPreconditionFailed = "resource version conflict"
 	msgValidationFailed   = "request validation failed"
 	msgRateLimited        = "too many requests"
@@ -56,6 +69,10 @@ func classify(err error) (status int, code, message string) {
 		return http.StatusInternalServerError, codeInternal, msgInternal
 	case errors.Is(err, errPayloadTooLarge):
 		return http.StatusRequestEntityTooLarge, codePayloadTooLarge, msgPayloadTooLarge
+	// domain.ErrPayloadTooLarge 是"要产出的数据超上限"（下载包），与上面"请求体超限"
+	// 方向相反但对外同形：同一状态码 + 同一错误码，前端只需按 413 处理一次。
+	case errors.Is(err, domain.ErrPayloadTooLarge):
+		return http.StatusRequestEntityTooLarge, codePayloadTooLarge, msgPayloadTooLarge
 	case errors.Is(err, domain.ErrUnauthorized):
 		return http.StatusUnauthorized, codeUnauthorized, msgUnauthorized
 	case errors.Is(err, domain.ErrNotFound):
@@ -66,6 +83,11 @@ func classify(err error) (status int, code, message string) {
 		return http.StatusPreconditionFailed, codePreconditionFailed, msgPreconditionFailed
 	case errors.Is(err, domain.ErrCursorStale):
 		return http.StatusConflict, codeCursorStale, msgCursorStale
+	// 具体码必须排在通用 ErrConflict 之前：errDuplicateVersion 自身也 Is(ErrConflict)。
+	case errors.Is(err, errDuplicateVersion):
+		return http.StatusConflict, codeDuplicateVersion, msgDuplicateVersion
+	case errors.Is(err, domain.ErrConflict):
+		return http.StatusConflict, codeConflict, msgConflict
 	case errors.Is(err, domain.ErrValidation):
 		return http.StatusUnprocessableEntity, codeValidationFailed, msgValidationFailed
 	case errors.Is(err, domain.ErrRateLimited):

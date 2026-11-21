@@ -441,3 +441,32 @@ func (a *App) SetRootTrusted(ctx context.Context, p domain.Principal, rootID dom
 		return a.audit(ctx, tx, p, "root.trust", "root", string(rootID), detail)
 	})
 }
+
+// SetRootDownloadEnabled 收紧/放开该根的原包下载（管理员）。
+//
+// 这是全局开关（Config.AllowPackageDownload，默认关）之外的第二道收紧：
+// 两处都允许才放行，任一处关闭即可收紧（设计稿 §6）。默认值 true 表示"不额外限制"，
+// 所以这里真正会被执行的是"关闭"这一侧，属安全相关的显式动作，必须写审计
+// （与 SetRootTrusted / SetRootFilenameTags 同口径：值未变时不写、返回 nil）。
+func (a *App) SetRootDownloadEnabled(ctx context.Context, p domain.Principal, rootID domain.RootID, enabled bool) error {
+	if !p.IsAdmin() {
+		return domain.ErrForbidden
+	}
+	return a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		root, err := tx.Roots().Get(ctx, rootID)
+		if err != nil {
+			return domain.ErrNotFound
+		}
+		if root.DownloadEnabled == enabled {
+			return nil
+		}
+		if err := tx.Roots().SetDownloadEnabled(ctx, rootID, enabled); err != nil {
+			return err
+		}
+		detail := "download_enabled=false"
+		if enabled {
+			detail = "download_enabled=true"
+		}
+		return a.audit(ctx, tx, p, "root.download_enabled", "root", string(rootID), detail)
+	})
+}

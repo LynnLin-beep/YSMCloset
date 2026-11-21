@@ -64,6 +64,21 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
+// wantOperationCount 是冻结的契约操作数。
+//
+// 38 → 43（ADR 0003 / Task 7）：新增 5 个操作
+//
+//	GET  /models/{id}/versions
+//	GET  /admin/model-groups
+//	PATCH /admin/model-groups/{id}
+//	POST /admin/model-groups/{id}/members
+//	POST /admin/model-groups/{id}/split
+//
+// `GET /models?grouped=false` 只是既有路径新增查询参数，不新增操作。
+// 组端点用 /admin/model-groups 而不是 /admin/groups：后者已是 ACL 用户组
+// （GET/POST/PUT members），同一路径段不能同时表示两种资源。
+const wantOperationCount = 43
+
 // TestRoutesMatchOpenAPI 是任务要求的「路由表 ↔ OpenAPI 对齐」测试。
 // 少一条、多一条或方法写错都会失败。
 func TestRoutesMatchOpenAPI(t *testing.T) {
@@ -83,6 +98,9 @@ func TestRoutesMatchOpenAPI(t *testing.T) {
 	if len(got) != len(want) {
 		t.Fatalf("路由数量不一致：路由表=%d OpenAPI=%d\n路由表=%v\nOpenAPI=%v",
 			len(got), len(want), sortedKeys(got), sortedKeys(want))
+	}
+	if len(got) != wantOperationCount {
+		t.Fatalf("操作数 = %d，want %d（新增/删除路由时同步 OpenAPI 与这个常量）", len(got), wantOperationCount)
 	}
 	if len(got) < 30 {
 		t.Fatalf("路由数量异常偏少：%d", len(got))

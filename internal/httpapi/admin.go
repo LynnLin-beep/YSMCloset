@@ -554,15 +554,20 @@ func (s *server) mergeTags(w http.ResponseWriter, r *http.Request) {
 
 // rootSettingsBody 是 PATCH /admin/roots/{id} 的请求体。
 //
-// 两个字段都可选，但至少要给一个；同时给两个就都改（各写一条审计）。
+// 三个字段都可选，但至少要给一个；同时给多个就都改（各自写一条审计）。
 type rootSettingsBody struct {
 	Trusted      *bool `json:"trusted"`
 	FilenameTags *bool `json:"filenameTags"`
+	// DownloadEnabled 是该根的原包下载开关（全局开关之外的第二道收紧）。
+	//
+	// 默认 true = 不额外限制，所以"关闭"永远是显式的管理员动作；真正的总开关是
+	// 配置里的 AllowPackageDownload（默认关），两处都允许才放行（设计稿 §6）。
+	DownloadEnabled *bool `json:"downloadEnabled"`
 }
 
-// patchRoot 处理 PATCH /admin/roots/{id}：变更根目录的可信标记与文件名同步开关（管理员）。
+// patchRoot 处理 PATCH /admin/roots/{id}：变更根目录的可信标记、文件名同步开关与下载开关（管理员）。
 //
-// 两件事都是安全/破坏性相关的授权，用例层都会写审计，前端与会话无法绕过。
+// 三件事都是安全/破坏性相关的授权，用例层都会写审计，前端与会话无法绕过。
 func (s *server) patchRoot(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.principal(w, r)
 	if !ok {
@@ -578,8 +583,9 @@ func (s *server) patchRoot(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	if body.Trusted == nil && body.FilenameTags == nil {
-		s.fail(w, r, invalid("trusted", "REQUIRED"))
+	if body.Trusted == nil && body.FilenameTags == nil && body.DownloadEnabled == nil {
+		// 三个字段都缺：报 body 而不是某个具体字段——现在没有"隐式必填"的那一个了。
+		s.fail(w, r, invalid("body", "REQUIRED"))
 		return
 	}
 	if body.Trusted != nil {
@@ -590,6 +596,12 @@ func (s *server) patchRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.FilenameTags != nil {
 		if err := s.svc.SetRootFilenameTags(r.Context(), *p, id, *body.FilenameTags); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	if body.DownloadEnabled != nil {
+		if err := s.svc.SetRootDownloadEnabled(r.Context(), *p, id, *body.DownloadEnabled); err != nil {
 			s.fail(w, r, err)
 			return
 		}

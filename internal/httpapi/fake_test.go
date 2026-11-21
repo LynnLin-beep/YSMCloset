@@ -35,6 +35,7 @@ type fakeService struct {
 	decideFn              func(ctx context.Context, p domain.Principal, rev domain.RevisionID, expected int64, dec app.ReviewDecision) (*domain.ReviewItem, error)
 	createRootFn          func(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
 	setRootTrustedFn      func(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
+	setRootDownloadFn     func(ctx context.Context, p domain.Principal, rootID domain.RootID, enabled bool) error
 	setRootFilenameTagsFn func(ctx context.Context, p domain.Principal, rootID domain.RootID, enabled bool) error
 	syncFilenamesFn       func(ctx context.Context, p domain.Principal, rootID domain.RootID, apply bool) (*domain.FilenameSyncReport, error)
 	bindingsFn            func(ctx context.Context, p domain.Principal) ([]domain.PreviewBinding, error)
@@ -50,6 +51,11 @@ type fakeService struct {
 	groupsFn              func(ctx context.Context, p domain.Principal) ([]domain.Group, error)
 	createGroupFn         func(ctx context.Context, p domain.Principal, name string) (*domain.Group, error)
 	setMembersFn          func(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error
+	versionsFn            func(ctx context.Context, p domain.Principal, modelID domain.ModelID) ([]domain.ModelVersion, error)
+	listModelGroupsFn     func(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error)
+	mergeGroupFn          func(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
+	splitGroupFn          func(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
+	renameGroupFn         func(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, title string) error
 	tagsFn                func(ctx context.Context, p domain.Principal, typ *domain.TagType, after string, limit int) ([]domain.Tag, error)
 	createTagFn           func(ctx context.Context, p domain.Principal, typ domain.TagType, name string) (*domain.Tag, error)
 	renameTagFn           func(ctx context.Context, p domain.Principal, id domain.TagID, name string) error
@@ -492,4 +498,61 @@ func (f *fakeService) SyncFilenames(ctx context.Context, p domain.Principal, roo
 		return nil, errNotImplemented
 	}
 	return f.syncFilenamesFn(ctx, p, rootID, apply)
+}
+
+// SetRootDownloadEnabled 记录调用；默认未实现。
+//
+// 根级下载开关与下载端点本身分属两处（T7 管开关、T8 管下载），
+// 因此这里单独一个函数字段，避免与 SetRootFilenameTags 的断言互相干扰。
+func (f *fakeService) SetRootDownloadEnabled(ctx context.Context, p domain.Principal, rootID domain.RootID, enabled bool) error {
+	f.note("SetRootDownloadEnabled")
+	if f.setRootDownloadFn == nil {
+		return errNotImplemented
+	}
+	return f.setRootDownloadFn(ctx, p, rootID, enabled)
+}
+
+// Versions 记录调用；默认未实现。
+func (f *fakeService) Versions(ctx context.Context, p domain.Principal, modelID domain.ModelID) ([]domain.ModelVersion, error) {
+	f.note("Versions")
+	if f.versionsFn == nil {
+		return nil, errNotImplemented
+	}
+	return f.versionsFn(ctx, p, modelID)
+}
+
+// ListGroups 记录调用；默认未实现（注意：参数与返回值都是**模型组**，不是 ACL 用户组）。
+func (f *fakeService) ListGroups(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error) {
+	f.note("ListGroups")
+	if f.listModelGroupsFn == nil {
+		return nil, errNotImplemented
+	}
+	return f.listModelGroupsFn(ctx, p)
+}
+
+// MergeGroup 记录调用；默认未实现。
+func (f *fakeService) MergeGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error {
+	f.note("MergeGroup")
+	if f.mergeGroupFn == nil {
+		return errNotImplemented
+	}
+	return f.mergeGroupFn(ctx, p, groupID, modelIDs)
+}
+
+// SplitGroup 记录调用；默认未实现。
+func (f *fakeService) SplitGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error {
+	f.note("SplitGroup")
+	if f.splitGroupFn == nil {
+		return errNotImplemented
+	}
+	return f.splitGroupFn(ctx, p, groupID, modelIDs)
+}
+
+// RenameGroup 记录调用；默认未实现。
+func (f *fakeService) RenameGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, title string) error {
+	f.note("RenameGroup")
+	if f.renameGroupFn == nil {
+		return errNotImplemented
+	}
+	return f.renameGroupFn(ctx, p, groupID, title)
 }

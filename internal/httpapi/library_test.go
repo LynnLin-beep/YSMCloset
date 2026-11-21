@@ -396,3 +396,98 @@ func TestSuggestValidatesPrefixAndTypes(t *testing.T) {
 		t.Errorf("limit 越界 status = %d, want 422", rec.Code)
 	}
 }
+
+// TestSearchGroupedFalseSetsUngrouped 钉住 `grouped` 查询参数到 app.SearchRequest.Ungrouped 的翻译。
+//
+// 语义是**反向**的：`grouped` 默认 true（按组收敛），`grouped=false` 才逐版本返回，
+// 对应 Ungrouped=true。零值必须是收敛——否则任何忘记赋值的构造点都会静默退化成
+// 逐版本（fail-open），列表条数与分面全变。
+func TestSearchGroupedFalseSetsUngrouped(t *testing.T) {
+	cases := []struct {
+		query string
+		want  bool
+	}{
+		{"", false},              // 默认：收敛
+		{"?grouped=true", false}, // 显式收敛
+		{"?grouped=false", true}, // 逐版本
+		{"?grouped=0", true},     // 布尔字面量同样接受
+		{"?grouped=false&limit=5", true},
+	}
+	for _, tc := range cases {
+		t.Run("q="+tc.query, func(t *testing.T) {
+			var got bool
+			svc := &fakeService{}
+			svc.principalFn = allowPrincipal(testAdmin())
+			svc.searchFn = func(_ context.Context, _ domain.Principal, req app.SearchRequest) (*app.SearchResult, error) {
+				got = req.Ungrouped
+				res := &app.SearchResult{AppliedLimit: req.Limit}
+				res.Items = []domain.ModelSummary{}
+				return res, nil
+			}
+			h := httpapi.New(svc, httpapi.Config{})
+			rec := serve(h, http.MethodGet, "/api/v1/models"+tc.query, "", sessionCookie("s"))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got != tc.want {
+				t.Fatalf("Ungrouped = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSearchGroupedRejectsNonBoolean 断言非法 grouped 值是 422 而不是静默当成 true。
+//
+// 静默回落会让"我以为是逐版本"的脚本拿到收敛结果（或反之），
+// 而条数语义变化正是本次发布里最容易被误读的一处。
+func TestSearchGroupedRejectsNonBoolean(t *testing.T) {
+	svc := &fakeService{}
+	svc.principalFn = allowPrincipal(testAdmin())
+	svc.searchFn = func(context.Context, domain.Principal, app.SearchRequest) (*app.SearchResult, error) {
+		t.Error("非法 grouped 不应触达用例层")
+		return nil, nil
+	}
+	h := httpapi.New(svc, httpapi.Config{})
+
+	rec := serve(h, http.MethodGet, "/api/v1/models?grouped=maybe", "", sessionCookie("s"))
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+	body := decodeError(t, rec)
+	if body.Code != "VALIDATION_FAILED" || len(body.Details) != 1 || body.Details[0].Field != "grouped" {
+		t.Fatalf("body = %+v, want VALIDATION_FAILED/grouped", body)
+	}
+}
+
+// TestPatchModelPassesNotes 断言 `notes` 三态透传：给值 → 指针非空；不给 → nil（不改动）。
+//
+// 长度上限（>1000 → 422）由用例层校验（T6）：SQLite 是 TEXT、MariaDB 是 VARCHAR(1000)，
+// 两边越界行为不同，只能有一处判定。
+func TestPatchModelPassesNotes(t *testing.T) {
+	var gotPatch app.PatchRequest
+	svc := &fakeService{}
+	svc.principalFn = allowPrincipal(testAdmin())
+	svc.patchModelFn = func(_ context.Context, _ domain.Principal, _ domain.ModelID, expected int64, patch app.PatchRequest) (*domain.ModelDetail, error) {
+		gotPatch = patch
+		return okDetail("m1", expected+1), nil
+	}
+	h := httpapi.New(svc, httpapi.Config{})
+
+	opts := append(authed(), header("If-Match", `"m-m1-7"`))
+	rec := serve(h, http.MethodPatch, "/api/v1/models/m1", `{"notes":"需要 YSM 2.5+"}`, opts...)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if gotPatch.Notes == nil || *gotPatch.Notes != "需要 YSM 2.5+" {
+		t.Fatalf("notes = %v", gotPatch.Notes)
+	}
+
+	// 空串是"清空"，同样是显式意图（与 nil = 不改动区分）。
+	rec = serve(h, http.MethodPatch, "/api/v1/models/m1", `{"notes":""}`, opts...)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("清空 status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if gotPatch.Notes == nil || *gotPatch.Notes != "" {
+		t.Fatalf("清空时 notes = %v, want 指向空串", gotPatch.Notes)
+	}
+}

@@ -390,3 +390,38 @@ func TestAdminTagsPoliciesAudit(t *testing.T) {
 		t.Errorf("audit filter = %+v", gotAudit)
 	}
 }
+
+// TestPatchRootDownloadEnabled 断言根级下载开关（全局开关之外的第二道收紧）能被管理端写入。
+//
+// 默认 true（列默认 1 = 不额外限制），因此"关掉"必须是显式动作并写审计；
+// 三个字段各自可选、可同时给（各写一条审计），至少要给一个。
+func TestPatchRootDownloadEnabled(t *testing.T) {
+	svc, h := newAdminHandler(t, httpapi.Config{})
+	svc.setRootDownloadFn = func(_ context.Context, _ domain.Principal, rootID domain.RootID, enabled bool) error {
+		if rootID != "root1" {
+			t.Errorf("rootID = %q", rootID)
+		}
+		if enabled {
+			t.Error("收到 true，期望 false")
+		}
+		return nil
+	}
+	svc.setRootFilenameTagsFn = func(context.Context, domain.Principal, domain.RootID, bool) error {
+		t.Error("未提供 filenameTags 时不应触发它")
+		return nil
+	}
+
+	rec := serve(h, http.MethodPatch, "/api/v1/admin/roots/root1", `{"downloadEnabled":false}`, authed()...)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !svc.called("SetRootDownloadEnabled") {
+		t.Error("未调用 SetRootDownloadEnabled")
+	}
+
+	// 三个都缺 → 422（没有可改的字段，多半是客户端写错了）
+	rec = serve(h, http.MethodPatch, "/api/v1/admin/roots/root1", `{}`, authed()...)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("空 body status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
