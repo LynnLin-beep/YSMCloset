@@ -21,13 +21,16 @@ var _ = func(ctx context.Context, r app.ModelRepo, vis domain.VisibilityFilter) 
 }
 
 // GroupRepo 的全部方法签名（Task 6/7 调用）。
+//
+// 组 ID 一律是 domain.ModelGroupID：它与 ACL 用户组的 domain.GroupID 是不同类型，
+// 故意不能互换（见 ModelGroupID 的注释）。
 var _ = func(ctx context.Context, g app.GroupRepo) {
 	_, _ = g.Ensure(ctx, "k", "title", time.Now())
-	_, _ = g.Get(ctx, "g")
+	_, _ = g.Get(ctx, domain.ModelGroupID("g"))
 	_, _ = g.List(ctx)
-	_ = g.Rename(ctx, "g", "new", time.Now())
-	_ = g.AssignMembers(ctx, "g", []domain.ModelID{"m"}, true, time.Now())
-	_, _ = g.Members(ctx, "g")
+	_ = g.Rename(ctx, domain.ModelGroupID("g"), "new", time.Now())
+	_ = g.AssignMembers(ctx, domain.ModelGroupID("g"), []domain.ModelID{"m"}, true, time.Now())
+	_, _ = g.Members(ctx, domain.ModelGroupID("g"))
 }
 
 // 领域类型字段可读可写，且 JSON 视图与 OpenAPI 的 lowerCamel 约定一致。
@@ -51,7 +54,7 @@ var _ = func() {
 		IsCurrent:                true,
 	}
 	group := domain.ModelGroup{
-		ID:          "g",
+		ID:          domain.ModelGroupID("g"),
 		GroupKey:    summary.GroupKey,
 		Title:       summary.GroupTitle,
 		Manual:      false,
@@ -59,6 +62,12 @@ var _ = func() {
 		CreatedAt:   time.Now(),
 	}
 	_ = domain.ModelDetail{Group: &group, Versions: []domain.ModelVersion{version}}
+}
+
+// SearchSpec.Ungrouped 是反向布尔：零值 = 按组收敛（默认行为）。
+var _ = func(spec domain.SearchSpec) {
+	_ = spec.Ungrouped
+	_ = domain.SearchSpec{Ungrouped: true}
 }
 
 // MetadataPatch.Notes 是三态指针：nil（不改）/ 空串（清空）/ 有值（覆盖）。

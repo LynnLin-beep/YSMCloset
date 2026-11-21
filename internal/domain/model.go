@@ -106,17 +106,22 @@ type ModelDetail struct {
 	Versions []ModelVersion `json:"versions,omitempty"`
 }
 
+// ModelGroupID 是模型组（model_groups 表）的标识。
+//
+// 与 identity 的 GroupID 是**两个不同的实体**，故意不共用类型：
+// GroupID 指 ACL 用户组（domain.Group，Principal.Groups、TagPolicy.GroupIDs），
+// ModelGroupID 指"同一模型的多个版本"的聚合（ADR 0003）。
+// 若二者共用一个 string 类型，把 ACL 组 ID 传给 GroupRepo.AssignMembers 这类错误
+// 不会被编译器拦住，只会静默写坏 group_id——这是可预见的越权/数据错位来源。
+type ModelGroupID string
+
 // ModelGroup 是"同一模型的多个版本"的聚合标识（ADR 0003）。
 //
 // 组只做展示收敛与选择入口，**永不下放权限**：标签、可见性、审核、发布状态
 // 仍按 models（即每个版本）判定，因此分组不会扩大任何主体的可见范围。
 type ModelGroup struct {
-	// ID 是 model_groups 表主键。
-	//
-	// 类型复用了 identity 的 GroupID（计划冻结的签名）：两者都是不透明字符串，
-	// 但指向不同的表——ACL 用户组是 domain.Group，模型组是 ModelGroup。
-	// 二者 ID 不可互换，也不能拿 Principal.Groups 里的值当模型组 ID 用。
-	ID GroupID `json:"id"`
+	// ID 是 model_groups 表主键；注意不是 ACL 用户组的 GroupID（见 ModelGroupID）。
+	ID ModelGroupID `json:"id"`
 	// GroupKey 是组键（归一后），组内唯一；组内成员共享它。
 	GroupKey string `json:"groupKey"`
 	// Title 是组标题，默认取组内最早出现的原文写法。

@@ -96,6 +96,18 @@ type Config struct {
 // 取这么大是为了容下常见整合包（含贴图/音频），又不至于让单个请求长期占住连接。
 const defaultPackageMaxBytes int64 = 512 << 20
 
+// packageLimit 返回实际生效的源包上限。
+//
+// 未配置（0）或非法负值都回落到默认值：若直接把 0 当成上限，所有下载都会被判超限
+// 并返回 413，等于"配错了就整体关闭"；负值同理。抽成方法是为了让回落逻辑可以脱离
+// 存储/事务被直接测（config_test.go），不必为一条默认值断言搭假 Store。
+func (c Config) packageLimit() int64 {
+	if c.PackageMaxBytes <= 0 {
+		return defaultPackageMaxBytes
+	}
+	return c.PackageMaxBytes
+}
+
 // DefaultConfig 返回首版默认参数。
 func DefaultConfig() Config {
 	return Config{
@@ -182,9 +194,9 @@ func New(d Deps) (*App, error) {
 	if d.Config.BulkTagLimit == 0 {
 		d.Config.BulkTagLimit = DefaultConfig().BulkTagLimit
 	}
-	if d.Config.PackageMaxBytes == 0 {
-		d.Config.PackageMaxBytes = DefaultConfig().PackageMaxBytes
-	}
+	// 无条件归一：0 与负值都回落到默认上限，避免"未配置"被当成上限 0（会把所有下载
+	// 判成 413），也让后续读 cfg.PackageMaxBytes 的地方不必各自再判一次零值。
+	d.Config.PackageMaxBytes = d.Config.packageLimit()
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}

@@ -124,22 +124,22 @@ type GroupRepo interface {
 	// groupKey 的摘要）或 crypto/rand，但必须保证同一 groupKey 只对应一个 id。
 	Ensure(ctx context.Context, groupKey, title string, now time.Time) (*domain.ModelGroup, error)
 	// Get 按 id 取组；不存在返回 domain.ErrNotFound。
-	Get(ctx context.Context, id domain.GroupID) (*domain.ModelGroup, error)
+	Get(ctx context.Context, id domain.ModelGroupID) (*domain.ModelGroup, error)
 	// List 返回全部组（仅管理端；不受可见性限制，MemberCount 为全量成员数）。
 	List(ctx context.Context) ([]domain.ModelGroup, error)
 	// Rename 改组标题并置 manual=1（人工命名后自动分组不再覆盖）；组不存在返回
 	// domain.ErrNotFound。
-	Rename(ctx context.Context, id domain.GroupID, title string, now time.Time) error
+	Rename(ctx context.Context, id domain.ModelGroupID, title string, now time.Time) error
 	// AssignMembers 把模型移入组（groupID 为空表示移出到"独立"），并设置 group_locked。
 	//
 	// locked=true 表示这是人工决定，之后 ingest 的自动分组不再改动归属。空 modelIDs
 	// 是空操作；不存在的模型返回 domain.ErrNotFound（不静默忽略）。
-	AssignMembers(ctx context.Context, groupID domain.GroupID, modelIDs []domain.ModelID, locked bool, now time.Time) error
+	AssignMembers(ctx context.Context, groupID domain.ModelGroupID, modelIDs []domain.ModelID, locked bool, now time.Time) error
 	// Members 返回组内成员（每个版本一行 ModelSummary，含版本号与版本数）。
 	//
 	// 管理端视图：不做可见性收敛，但也不因此获得任何资产读取能力——
 	// 预览仍走 /models/{id} 的可见性判定。
-	Members(ctx context.Context, id domain.GroupID) ([]domain.ModelSummary, error)
+	Members(ctx context.Context, id domain.ModelGroupID) ([]domain.ModelSummary, error)
 }
 
 // RevisionRepo 是版本与发布指针。

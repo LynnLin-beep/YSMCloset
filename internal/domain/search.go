@@ -16,6 +16,14 @@ type SearchSpec struct {
 	// AfterPublished 是游标位置；nil 表示从头开始。
 	After *CursorPosition
 	// Sort 固定为 updated_at DESC, model_id ASC。
+	//
+	// Ungrouped 为 true 时持久层**不做组收敛**，逐版本返回（对应查询参数
+	// `?grouped=false`，解析时取反：参数 grouped 是正向语义，字段是反向布尔）。
+	//
+	// 为什么用反向布尔：零值必须是"收敛"（默认行为）。若定义成 Grouped bool，
+	// 任何忘记赋值的构造点（测试、内部调用、新加的用例）都会静默退化成逐版本，
+	// 让列表条数与分面、游标语义一起漂移——这是 fail-open 方向的默认值，不可接受。
+	Ungrouped bool
 }
 
 // Filters 是分面筛选集合，每个类型是标签 ID 的 OR 集合。
