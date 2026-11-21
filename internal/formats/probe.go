@@ -167,12 +167,16 @@ type geometryHeader struct {
 
 // manifestHeader 是探测阶段需要的清单头部字段。
 type manifestHeader struct {
-	FormatVersion  string          `json:"format_version"`
-	ModelVersion   string          `json:"model_version"`
-	Model          json.RawMessage `json:"model"`
-	ExtraAnimation json.RawMessage `json:"extra_animation"`
-	Roulette       json.RawMessage `json:"roulette"`
-	YSM            json.RawMessage `json:"ysm"`
+	FormatVersion string `json:"format_version"`
+	// MinEngineVersion 是作者声明的最低引擎版本；探测不用它判定格式，
+	// 但备注预填要读（见 manifest.go 的 ReadManifestInfo）。放在这里是为了让
+	// 「清单里有哪些引擎相关字段」只有一份定义，而不是两处各自解析。
+	MinEngineVersion string          `json:"min_engine_version"`
+	ModelVersion     string          `json:"model_version"`
+	Model            json.RawMessage `json:"model"`
+	ExtraAnimation   json.RawMessage `json:"extra_animation"`
+	Roulette         json.RawMessage `json:"roulette"`
+	YSM              json.RawMessage `json:"ysm"`
 }
 
 func (m manifestHeader) version() string {

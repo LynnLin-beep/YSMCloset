@@ -239,6 +239,8 @@ func (r *Runtime) Handler() *ingest.Ingester {
 		Scanner:   r.Scanner,
 		Publisher: r.Preview,
 		Bindings:  r.Bindings,
+		// 分组/备注预填失败只记 warning（不拖垮 ingest），日志是它们唯一的出口。
+		Log: r.log,
 	}
 }
 

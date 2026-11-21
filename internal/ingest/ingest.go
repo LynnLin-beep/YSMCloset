@@ -15,13 +15,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysm-model-manager/ymm/internal/modelversion"
 	"github.com/ysm-model-manager/ymm/internal/platform"
 	"github.com/ysm-model-manager/ymm/internal/preview"
 	"github.com/ysm-model-manager/ymm/internal/scanner"
@@ -36,6 +40,17 @@ type Ingester struct {
 	Scanner   *scanner.Scanner
 	Publisher *preview.Publisher
 	Bindings  app.BindingRepo
+	// Log 记录派生动作（自动分组、备注预填）的失败：这些失败不能拖垮 ingest，
+	// 但必须能被日志/doctor 发现，否则"分组悄悄没生效"会长期隐身。nil → slog.Default()。
+	Log *slog.Logger
+}
+
+// log 返回可用的日志器（零值可用）。
+func (i *Ingester) log() *slog.Logger {
+	if i.Log == nil {
+		return slog.Default()
+	}
+	return i.Log
 }
 
 // Handle 处理一个作业（scan_root 或 ingest_source）。
@@ -60,6 +75,8 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 		src      *domain.Source
 		rootPath string
 		trusted  bool
+		// newModel 表示这个来源还没有模型：备注预填只写新行（见下面的说明）。
+		newModel bool
 	)
 	// 先读元数据（短事务），I/O 与探测在事务外执行，避免长时间占用 SQLite 单写锁。
 	if err := i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
@@ -74,12 +91,22 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 		}
 		rootPath = root.Path
 		trusted = root.Trusted
+		// 顺带判断是否已有模型。为什么在这里判：备注预填要读清单（I/O），
+		// 而 HTTP/文件 I/O 不该进事务；重扫 20k 个模型时若每次都为读清单多走一遍
+		// 容器遍历，那点预填收益会被 I/O 成本吃掉。
+		if _, mErr := tx.Models().BySource(ctx, s.ID); mErr != nil {
+			if !errors.Is(mErr, domain.ErrNotFound) {
+				return mErr
+			}
+			newModel = true
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
 
 	abs := filepath.Join(rootPath, filepath.FromSlash(src.RelPath))
+	snap := formats.SourceSnapshot{Path: abs, Kind: src.FileKind, Digest: src.ContentDigest}
 
 	// 原包内容变化后，锁在旧摘要上的预览绑定必须立即失效（设计稿 §5.2）。
 	if i.Bindings != nil && !i.Clock.Now().IsZero() {
@@ -87,13 +114,31 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 			return fmt.Errorf("ingest: invalidate stale bindings: %w", err)
 		}
 	}
-	decode := i.decodeSource(ctx, src, abs, trusted)
+	decode := i.decodeSource(ctx, src, snap, trusted)
+
+	// 备注预填（设计稿 §7）：只在新模型上做。读不到清单就留空——不编造。
+	// 只在新建时写还有一层原因：ModelRepo 没有读 notes 的端口（domain.Model 不带该字段），
+	// 重扫时无法判断"备注是否为空"，贸然写入会覆盖用户编辑的内容。
+	engineRequirement := ""
+	if newModel {
+		if info, err := formats.ReadManifestInfo(ctx, snap, formats.Limits{}); err != nil {
+			// 受保护 .ysm、清单损坏等：预填是尽力而为，留空即可（降为 Debug，避免索引型来源刷屏）。
+			i.log().DebugContext(ctx, "ingest: manifest unreadable for notes prefill", "source", src.ID, "err", err)
+		} else {
+			engineRequirement = info.Requirement()
+		}
+	}
 
 	now := domain.Time(i.Clock.Now())
 	return i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-		m, err := i.ensureModel(ctx, tx, src, now)
+		m, created, err := i.ensureModel(ctx, tx, src, now)
 		if err != nil {
 			return err
+		}
+		// 每次处理模型都同步组归属：改名后版本词元消失时也要把归属解除（ADR 0003 §9）。
+		i.syncGroup(ctx, tx, src, m, now)
+		if created && engineRequirement != "" {
+			i.prefillNotes(ctx, tx, m, engineRequirement, now)
 		}
 		// 同一输入只登记一次（作业键已去重，这里再按代次防御一次）。
 		if m.CandidateRevisionID != "" {
@@ -143,14 +188,14 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 	})
 }
 
-// ensureModel 返回该来源对应的模型，不存在则创建。
-func (i *Ingester) ensureModel(ctx context.Context, tx app.Tx, src *domain.Source, now time.Time) (*domain.Model, error) {
+// ensureModel 返回该来源对应的模型，不存在则创建；第二个返回值报告是否是本次新建。
+func (i *Ingester) ensureModel(ctx context.Context, tx app.Tx, src *domain.Source, now time.Time) (*domain.Model, bool, error) {
 	m, err := tx.Models().BySource(ctx, src.ID)
 	if err == nil {
-		return m, nil
+		return m, false, nil
 	}
 	if !errors.Is(err, domain.ErrNotFound) {
-		return nil, err
+		return nil, false, err
 	}
 	name := displayNameFor(src)
 	created := domain.Model{
@@ -163,10 +208,73 @@ func (i *Ingester) ensureModel(ctx context.Context, tx app.Tx, src *domain.Sourc
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if _, err := tx.Models().Create(ctx, created); err != nil {
-		return nil, err
+	// Create 的 created=false 表示并发插入抢先（ON CONFLICT DO NOTHING）：
+	// 此时借用已有的行，不能把"别人刚建的模型"当成新行去预填备注。
+	isNew, err := tx.Models().Create(ctx, created)
+	if err != nil {
+		return nil, false, err
 	}
-	return tx.Models().BySource(ctx, src.ID)
+	m, err = tx.Models().BySource(ctx, src.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	return m, isNew, nil
+}
+
+// notesRequirementPrefix 是备注预填的固定前缀（设计稿 §7 的原文写法）。
+const notesRequirementPrefix = "引擎要求：≥ "
+
+// maxNotesRunes 与 models.notes 的列宽（VARCHAR(1000)）一致。
+const maxNotesRunes = 1000
+
+// syncGroup 计算并写入组归属（自动分组）。
+//
+// 失败只记 warning、不返回错误：分组是派生信息，不该让一次已经成功的探测与登记
+// 因为组表写不进去而失败（裁决 5）。代价是失败必须留痕，否则分组会悄悄不生效。
+func (i *Ingester) syncGroup(ctx context.Context, tx app.Tx, src *domain.Source, m *domain.Model, now time.Time) {
+	key, title, label, sort, nameErr := groupAssignment(src)
+	if nameErr != nil {
+		// 取不到名字末段（相对路径为空/只剩分隔符）：按"无版本"处理，
+		// 空组键 = 解除归属。猜一个组键的代价（并错组）比不分组大得多。
+		i.log().WarnContext(ctx, "ingest: cannot derive group key", "model", m.ID, "source", src.ID, "err", nameErr)
+	}
+	if err := tx.Models().AssignGroup(ctx, m.ID, key, title, label, sort, now); err != nil {
+		i.log().WarnContext(ctx, "ingest: assign group failed",
+			"model", m.ID, "source", src.ID, "groupKey", key, "versionLabel", label, "err", err)
+	}
+}
+
+// groupAssignment 由来源相对路径算出组归属四元组。
+//
+// **只有认出显式版本词元才给组键**（ADR 0003 §1）：无版本号时返回全空，
+// AssignGroup 在空组键下只做"解除归属"而不建组。若把无版本的名称当组键，
+// 每个模型都会变成一个 size=1 的组，版本下拉里还会多出一个"没有版本号"的假版本。
+func groupAssignment(src *domain.Source) (key, title, label string, sort int64, err error) {
+	base, err := sourceBaseName(src.RelPath)
+	if err != nil {
+		return "", "", "", 0, err
+	}
+	parsed := modelversion.Parse(modelversion.DefaultPolicy(), base)
+	if !parsed.HasVersion {
+		return "", "", "", 0, nil
+	}
+	return parsed.GroupKey, parsed.Title, parsed.VersionLabel, parsed.VersionSort, nil
+}
+
+// prefillNotes 把清单声明的引擎要求写成备注（`引擎要求：≥ <值>`）。
+//
+// 失败只记 warning：备注是辅助信息，且 Spec §7 的承诺是"尽力而为"。
+func (i *Ingester) prefillNotes(ctx context.Context, tx app.Tx, m *domain.Model, requirement string, now time.Time) {
+	notes := notesRequirementPrefix + requirement
+	if len([]rune(notes)) > maxNotesRunes {
+		// 清单可能声明一个离谱长的版本串；超长就放弃预填，而不是截断成半句假信息。
+		i.log().WarnContext(ctx, "ingest: notes prefill too long, skipped",
+			"model", m.ID, "runes", len([]rune(notes)))
+		return
+	}
+	if _, err := tx.Models().PatchMetadata(ctx, m.ID, m.RowVersion, domain.MetadataPatch{Notes: &notes}, now); err != nil {
+		i.log().WarnContext(ctx, "ingest: prefill notes failed", "model", m.ID, "err", err)
+	}
 }
 
 // publish 生成 ModelIR 并原子发布，同时按实际结果更新能力。
@@ -195,7 +303,7 @@ type decoded struct {
 }
 
 // decodeSource 决定走解码还是只索引，并把理由写进诊断。
-func (i *Ingester) decodeSource(ctx context.Context, src *domain.Source, abs string, trusted bool) decoded {
+func (i *Ingester) decodeSource(ctx context.Context, src *domain.Source, snap formats.SourceSnapshot, trusted bool) decoded {
 	out := decoded{
 		caps: domain.CapabilitySet{
 			Indexed: domain.CapabilityOK,
@@ -207,12 +315,11 @@ func (i *Ingester) decodeSource(ctx context.Context, src *domain.Source, abs str
 	if i.Registry == nil {
 		return out
 	}
-	snap := formats.SourceSnapshot{Path: abs, Kind: src.FileKind, Digest: src.ContentDigest}
 
 	// `.ysm` 容器：先看头部。受保护容器**只登记索引**——不解密、不猜内容，
 	// 也不因为受保护就判损坏（设计稿 §5.2 末段、§5.1「未知新版本不当损坏」）。
 	if src.FileKind == domain.FileYSM {
-		if head, err := readHead(abs, formats.YSMHeaderLen); err == nil {
+		if head, err := readHead(snap.Path, formats.YSMHeaderLen); err == nil {
 			if header, ok := formats.ProbeYSMHeader(head); ok {
 				out.match = header.Match
 				out.diags = append(out.diags, header.Diagnostics...)
@@ -274,11 +381,29 @@ func snapshotSource(snap formats.SourceSnapshot) formats.BoundedSource {
 
 // displayNameFor 用来源相对路径的最后一段作为初始显示名；原文保留，不猜语言。
 func displayNameFor(src *domain.Source) string {
-	base := filepath.Base(filepath.FromSlash(src.RelPath))
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return string(src.ID)
+	if base, err := sourceBaseName(src.RelPath); err == nil {
+		return base
 	}
-	return base
+	return string(src.ID)
+}
+
+// sourceBaseName 取来源相对路径的最后一段（单段），失败返回错误。
+//
+// 为什么必须是单段：modelversion.Parse 只认"名称末段的版本词元"，传整串路径不会报错，
+// 但 "/" 不是版本分隔符，组键会把目录名一起算进去——同一个模型只是放在不同目录里
+// 就会被拆成两个组，而且没有任何报错。Windows 反斜杠同样先归一成 "/"。
+func sourceBaseName(relPath string) (string, error) {
+	rel := strings.ReplaceAll(filepath.ToSlash(relPath), `\`, "/")
+	base := path.Base(rel)
+	if base == "" || base == "." || base == "/" {
+		return "", fmt.Errorf("ingest: source rel path %q has no name segment", relPath)
+	}
+	// 断言：取末段之后不该再有分隔符残留。这不是防御性冗余——调用方将来换成
+	// strings.LastIndex 之类的实现时，这条断言会把"组键里混进目录名"的回归当场挡住。
+	if strings.ContainsAny(base, `/\`) {
+		return "", fmt.Errorf("ingest: source name %q still contains a path separator", base)
+	}
+	return base, nil
 }
 
 // readHead 读取文件开头最多 n 字节；不足 n 字节时返回实际长度（不补零）。

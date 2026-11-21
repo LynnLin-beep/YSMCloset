@@ -1,0 +1,232 @@
+package ingest
+
+import (
+	"context"
+	"testing"
+
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/modelversion"
+)
+
+// 本文件是历史数据回填（`ymm backfill-groups`）的行为测试（设计稿 §3.3、§9）。
+//
+// 回填面对的是引入版本组之前入库的模型：它们的 group_id 还是 NULL。
+// 断言的四件事（brief Step 1）：回填后同组、版本号正确、group_locked=1 不被改动、
+// 重复回填不产生新组。
+
+// seedModel 造"回填前"的历史数据：来源已经有了，模型也建了，但没有组归属。
+func (f *fixture) seedModel(sourceID domain.SourceID) domain.ModelID {
+	f.t.Helper()
+	modelID := domain.ModelID("mdl-" + domain.ModelID(sourceID))
+	f.inTx(func(ctx context.Context, tx app.Tx) error {
+		_, err := tx.Models().Create(ctx, domain.Model{
+			ID: modelID, SourceID: sourceID, DisplayName: string(sourceID),
+			SearchKey: normalizeKey(string(sourceID)), State: domain.ModelPendingReview,
+			RowVersion: 1, CreatedAt: testNow, UpdatedAt: testNow,
+		})
+		return err
+	})
+	return modelID
+}
+
+// backfill 跑一次回填（默认批量 500）。
+func (f *fixture) backfill(opt BackfillOptions) BackfillResult {
+	f.t.Helper()
+	res, err := f.ing.BackfillGroups(context.Background(), opt)
+	if err != nil {
+		f.t.Fatalf("BackfillGroups(%+v): %v", opt, err)
+	}
+	return res
+}
+
+// 三个历史模型（group_id IS NULL）回填后应落进同一个组，版本号与排序键正确。
+func TestBackfillGroupsAssignsHistoricalModels(t *testing.T) {
+	f := newFixture(t)
+	names := []string{"Nendoroid 1.0", "Nendoroid 1.9", "Nendoroid 1.10"}
+	models := make(map[string]domain.ModelID, len(names))
+	for _, name := range names {
+		models[name] = f.seedModel(f.addSource(name, ""))
+	}
+	if groups := f.groups(); len(groups) != 0 {
+		t.Fatalf("前置条件：回填前不应有组，实际 %v（组不应被 scan 或建模型顺手建出来）", keysOf(groups))
+	}
+
+	res := f.backfill(BackfillOptions{Batch: 2})
+	if res.Scanned != 3 || res.Assigned != 3 || res.Detached != 0 || res.Failed != 0 {
+		t.Fatalf("回填统计=%+v want scanned=3 assigned=3 detached=0 failed=0", res)
+	}
+	if res.Groups != 1 {
+		t.Fatalf("涉及的组数=%d want 1", res.Groups)
+	}
+
+	groups := f.groups()
+	if len(groups) != 1 {
+		t.Fatalf("回填后组数=%d want 1（实际组键：%v）", len(groups), keysOf(groups))
+	}
+	group, ok := groups[modelversion.NormalizeTitle("Nendoroid")]
+	if !ok {
+		t.Fatalf("组键应为 %q，实际：%v", modelversion.NormalizeTitle("Nendoroid"), keysOf(groups))
+	}
+	members := f.members(group.ID)
+	if len(members) != 3 {
+		t.Fatalf("组内成员=%d want 3", len(members))
+	}
+	for name, id := range models {
+		want := name[len("Nendoroid "):]
+		if got := members[id].VersionLabel; got != want {
+			t.Fatalf("%s 版本号=%q want %q", name, got, want)
+		}
+	}
+	if members[models["Nendoroid 1.10"]].VersionSort <= members[models["Nendoroid 1.9"]].VersionSort {
+		t.Fatalf("1.10 的排序键未大于 1.9：%d <= %d",
+			members[models["Nendoroid 1.10"]].VersionSort, members[models["Nendoroid 1.9"]].VersionSort)
+	}
+}
+
+// 回填必须可重复执行：第二次不产生新组、成员数不变（幂等）。
+func TestBackfillGroupsIsIdempotent(t *testing.T) {
+	f := newFixture(t)
+	for _, name := range []string{"Nendoroid 1.0", "Nendoroid 2.0"} {
+		f.seedModel(f.addSource(name, ""))
+	}
+	first := f.backfill(BackfillOptions{})
+	if first.Groups != 1 {
+		t.Fatalf("首次回填组数=%d want 1", first.Groups)
+	}
+	groupsBefore := f.groups()
+	groupBefore, ok := groupsBefore[modelversion.NormalizeTitle("Nendoroid")]
+	if !ok {
+		t.Fatalf("首次回填未建组，实际：%v", keysOf(groupsBefore))
+	}
+	membersBefore := len(f.members(groupBefore.ID))
+
+	second := f.backfill(BackfillOptions{})
+	groupsAfter := f.groups()
+	if len(groupsAfter) != len(groupsBefore) {
+		t.Fatalf("重复回填产生了新组：%v → %v", keysOf(groupsBefore), keysOf(groupsAfter))
+	}
+	if got := len(f.members(groupsAfter[modelversion.NormalizeTitle("Nendoroid")].ID)); got != membersBefore {
+		t.Fatalf("重复回填改变了成员数：%d → %d", membersBefore, got)
+	}
+	if second.Failed != 0 {
+		t.Fatalf("重复回填出现失败：%+v", second)
+	}
+}
+
+// group_locked=1 是人工决定：回填只更新版本号，不改归属（设计稿 §9）。
+func TestBackfillGroupsRespectsGroupLocked(t *testing.T) {
+	f := newFixture(t)
+	lockedModel := f.seedModel(f.addSource("Nendoroid 1.0", ""))
+
+	// 人工把这个模型并入一个手建组，并置 group_locked。
+	f.inTx(func(ctx context.Context, tx app.Tx) error {
+		g, err := tx.Groups().Ensure(ctx, "人工组", "人工组", testNow)
+		if err != nil {
+			return err
+		}
+		return tx.Groups().AssignMembers(ctx, g.ID, []domain.ModelID{lockedModel}, true, testNow)
+	})
+
+	res := f.backfill(BackfillOptions{})
+	if res.Failed != 0 {
+		t.Fatalf("回填失败：%+v", res)
+	}
+
+	groups := f.groups()
+	manual, ok := groups["人工组"]
+	if !ok {
+		t.Fatalf("人工组消失，实际：%v", keysOf(groups))
+	}
+	members := f.members(manual.ID)
+	if _, ok := members[lockedModel]; !ok {
+		t.Fatalf("锁定模型被移出了人工组，实际成员=%v（组键：%v）", members, keysOf(groups))
+	}
+	// 版本号仍按文件名更新（归属是人工的，版本号是派生的）。
+	if got := members[lockedModel].VersionLabel; got != "1.0" {
+		t.Fatalf("锁定模型的版本号=%q want 1.0", got)
+	}
+	// 自动组的组行可能被 Ensure 建出来（AssignGroup 先 Ensure 再 UPDATE，
+	// 端口签名决定的既有行为），但锁定模型**不得**成为它的成员。
+	if auto, ok := groups[modelversion.NormalizeTitle("Nendoroid")]; ok {
+		if rows := f.members(auto.ID); len(rows) != 0 {
+			t.Fatalf("锁定模型被并入自动组，自动组成员=%v", rows)
+		}
+	}
+}
+
+// 预演不得写库：只看统计，不动数据。
+func TestBackfillGroupsDryRunWritesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.seedModel(f.addSource("Nendoroid 1.0", ""))
+	f.seedModel(f.addSource("Nendoroid 2.0", ""))
+
+	res := f.backfill(BackfillOptions{DryRun: true})
+	if res.Assigned != 2 || res.Groups != 1 {
+		t.Fatalf("预演统计=%+v want assigned=2 groups=1", res)
+	}
+	if groups := f.groups(); len(groups) != 0 {
+		t.Fatalf("预演建了组：%v", keysOf(groups))
+	}
+}
+
+// 没有模型的来源（已登记未 ingest）计入 Skipped，不算处理条数。
+func TestBackfillGroupsSkipsSourcesWithoutModels(t *testing.T) {
+	f := newFixture(t)
+	f.addSource("Nendoroid 1.0", "") // 只登记来源，不建模型
+	f.seedModel(f.addSource("Nendoroid 2.0", ""))
+
+	res := f.backfill(BackfillOptions{})
+	if res.Skipped != 1 {
+		t.Fatalf("跳过数=%d want 1", res.Skipped)
+	}
+	if res.Scanned != 1 || res.Assigned != 1 {
+		t.Fatalf("统计=%+v want scanned=1 assigned=1", res)
+	}
+}
+
+// --limit 限制处理条数：整表扫描要能分次跑（大库上一次跑完会长时间占锁）。
+func TestBackfillGroupsHonoursLimit(t *testing.T) {
+	f := newFixture(t)
+	for _, name := range []string{"A_1.0", "B_1.0", "C_1.0"} {
+		f.seedModel(f.addSource(name, ""))
+	}
+	res := f.backfill(BackfillOptions{Batch: 1, Limit: 2})
+	if res.Scanned != 2 {
+		t.Fatalf("处理条数=%d want 2（--limit）", res.Scanned)
+	}
+	if groups := f.groups(); len(groups) != 2 {
+		t.Fatalf("两次处理应建两个组，实际：%v", keysOf(groups))
+	}
+}
+
+// 无版本号的历史模型回填后仍是"未分组"，不得因此被并成一个大组。
+func TestBackfillGroupsLeavesVersionlessModelsUngrouped(t *testing.T) {
+	f := newFixture(t)
+	f.seedModel(f.addSource("Solo One", ""))
+	f.seedModel(f.addSource("Solo Two", ""))
+
+	res := f.backfill(BackfillOptions{})
+	if res.Assigned != 0 || res.Detached != 2 {
+		t.Fatalf("统计=%+v want assigned=0 detached=2", res)
+	}
+	if groups := f.groups(); len(groups) != 0 {
+		t.Fatalf("无版本模型不应建组，实际：%v", keysOf(groups))
+	}
+}
+
+// 单个模型分组失败不应中断整次回填（分组是派生动作，裁决 5）。
+func TestBackfillGroupsContinuesAfterFailure(t *testing.T) {
+	f := newFixture(t)
+	f.seedModel(f.addSource("Nendoroid 1.0", ""))
+	f.seedModel(f.addSource("Nendoroid 2.0", ""))
+	f.ing.Store = &failingGroupStore{Store: f.store}
+
+	res := f.backfill(BackfillOptions{})
+	if res.Failed != 2 || res.Assigned != 0 {
+		t.Fatalf("统计=%+v want failed=2 assigned=0", res)
+	}
+	if groups := f.groups(); len(groups) != 0 {
+		t.Fatalf("注入失败后不该建组，实际：%v", keysOf(groups))
+	}
+}
