@@ -2,15 +2,21 @@ import { describe, expect, it } from 'vitest';
 
 import { ApiError } from '../../api/client';
 import {
+  SERVER_NOTES_CHANGED_NOTICE,
   canEditNotes,
   downloadErrorMessage,
   downloadState,
+  isCurrentScope,
+  mergeSavedDetail,
   notesFieldError,
   orderVersions,
   pickDefaultVersion,
   resolveNotesDraft,
+  serverNotesChanged,
   shouldWriteBackSavedDetail,
   versionCountLabel,
+  type DetailScope,
+  type ModelDetail,
   type ModelVersion,
   type VersionLike,
 } from './versions';
@@ -21,6 +27,23 @@ const version = (input: Partial<ModelVersion> & { readonly modelId: string }): M
   state: 'published',
   capability: { indexed: 'ok', static: 'ok', wheel: 'ok' },
   isCurrent: false,
+  ...input,
+});
+
+const detail = (input: Partial<ModelDetail> & { readonly id: string }): ModelDetail => ({
+  displayName: '一个模型',
+  state: 'published',
+  rowVersion: 1,
+  updatedAt: '2026-01-01T00:00:00Z',
+  tags: [],
+  capability: { indexed: 'ok', static: 'ok', wheel: 'ok' },
+  groupKey: 'g',
+  groupTitle: '一个模型',
+  versionLabel: '1.0',
+  versionSort: 1,
+  versionCount: 1,
+  sourceId: 'src-a',
+  sourceStatus: 'active',
   ...input,
 });
 
@@ -165,22 +188,50 @@ describe('notesFieldError', () => {
   });
 });
 
+describe('isCurrentScope（同域校验：迟到响应只能落在发起它的那个版本上）', () => {
+  const scopeA: DetailScope = { modelId: 'm-110', sourceId: 'src-a' };
+
+  it('版本与来源根都相同 → 是当前作用域', () => {
+    expect(isCurrentScope({ modelId: 'm-110', sourceId: 'src-a' }, scopeA)).toBe(true);
+  });
+
+  it('切到别的版本 → 旧作用域失效', () => {
+    expect(isCurrentScope({ modelId: 'm-19', sourceId: 'src-a' }, scopeA)).toBe(false);
+  });
+
+  it('同一个 modelId 但换了来源根 → 旧作用域失效（下载开关按来源根分开记）', () => {
+    expect(isCurrentScope({ modelId: 'm-110', sourceId: 'src-b' }, scopeA)).toBe(false);
+  });
+
+  it('任一方的来源根未知（详情还没落地 / 已切走）→ 不算当前，宁可丢一次响应也不写错版本', () => {
+    expect(isCurrentScope(null, scopeA)).toBe(false);
+    expect(isCurrentScope({ modelId: 'm-110', sourceId: null }, scopeA)).toBe(false);
+    expect(isCurrentScope(scopeA, null)).toBe(false);
+  });
+});
+
 describe('shouldWriteBackSavedDetail（保存备注的响应只能写回发起保存的那个版本）', () => {
+  const saved: DetailScope = { modelId: 'm-110', sourceId: 'src-a' };
+
   it('同版本、仍是当前版本 → 写回', () => {
     expect(
-      shouldWriteBackSavedDetail({ savedForModelId: 'm-110', currentModelId: 'm-110', responseModelId: 'm-110' }),
+      shouldWriteBackSavedDetail({ savedForScope: saved, currentScope: saved, responseModelId: 'm-110' }),
     ).toBe(true);
   });
 
   it('保存中切走了版本 → 即使响应属于发起保存的版本也不写回', () => {
     expect(
-      shouldWriteBackSavedDetail({ savedForModelId: 'm-110', currentModelId: 'm-19', responseModelId: 'm-110' }),
+      shouldWriteBackSavedDetail({
+        savedForScope: saved,
+        currentScope: { modelId: 'm-19', sourceId: 'src-a' },
+        responseModelId: 'm-110',
+      }),
     ).toBe(false);
   });
 
   it('响应 id 与发起保存时不一致 → 不写回', () => {
     expect(
-      shouldWriteBackSavedDetail({ savedForModelId: 'm-110', currentModelId: 'm-110', responseModelId: 'm-19' }),
+      shouldWriteBackSavedDetail({ savedForScope: saved, currentScope: saved, responseModelId: 'm-19' }),
     ).toBe(false);
   });
 
@@ -194,15 +245,15 @@ describe('shouldWriteBackSavedDetail（保存备注的响应只能写回发起�
     };
 
     // 页面状态的最小模型：currentModelId 是路由，detailModelId 是写回后的 detail。
-    let currentModelId = 'm-110';
+    let currentScope: DetailScope = { modelId: 'm-110', sourceId: 'src-a' };
     let detailModelId = 'm-110';
-    const savedForModelId = currentModelId; // 发起保存时记下的版本
+    const savedForScope = currentScope; // 发起保存时记下的版本
 
     const patchResponse = deferred<string>();
     const versionDetail = deferred<string>();
 
     const applyPatch = patchResponse.promise.then((nextId) => {
-      if (!shouldWriteBackSavedDetail({ savedForModelId, currentModelId, responseModelId: nextId })) {
+      if (!shouldWriteBackSavedDetail({ savedForScope, currentScope, responseModelId: nextId })) {
         return;
       }
       detailModelId = nextId;
@@ -212,14 +263,74 @@ describe('shouldWriteBackSavedDetail（保存备注的响应只能写回发起�
     });
 
     // 用户点保存后立刻切到 1.9：路由先变，新版本详情先落地，旧版本的 PATCH 响应最后才到。
-    currentModelId = 'm-19';
+    currentScope = { modelId: 'm-19', sourceId: 'src-a' };
     versionDetail.resolve('m-19');
     await applyLoad;
     patchResponse.resolve('m-110');
     await applyPatch;
 
-    expect(currentModelId).toBe('m-19');
+    expect(currentScope.modelId).toBe('m-19');
     expect(detailModelId).toBe('m-19');
+  });
+});
+
+describe('mergeSavedDetail（PATCH 响应缺 versions 时保留已有版本列表）', () => {
+  const versions = [
+    version({ modelId: 'm-110', versionLabel: '1.10', versionSort: 1_010_000_000 }),
+    version({ modelId: 'm-19', versionLabel: '1.9', versionSort: 1_009_000_000, isCurrent: true }),
+  ];
+
+  it('响应不含 versions 键 → 沿用上一份列表（否则保存一次备注，版本面板整块消失）', () => {
+    const previous = detail({ id: 'm-110', notes: '旧备注', versions });
+    const next = detail({ id: 'm-110', notes: '新备注' });
+
+    const merged = mergeSavedDetail(previous, next);
+
+    expect(merged.notes).toBe('新备注');
+    expect(merged.versions).toBe(versions);
+  });
+
+  it('响应明确给出 versions（包括空数组）→ 以响应为准，不拿旧列表去覆盖服务端的判断', () => {
+    const previous = detail({ id: 'm-110', versions });
+
+    expect(mergeSavedDetail(previous, detail({ id: 'm-110', versions: [] })).versions).toEqual([]);
+  });
+
+  it('不修改入参（detail 是 state 里的服务端数据）', () => {
+    const previous = detail({ id: 'm-110', versions });
+
+    mergeSavedDetail(previous, detail({ id: 'm-110' }));
+
+    expect(previous.versions).toBe(versions);
+    expect(previous.versions).toHaveLength(2);
+  });
+});
+
+describe('serverNotesChanged（本地草稿遮蔽服务端新值时必须说一句）', () => {
+  it('同版本、服务端值变了、且有本地草稿 → 需要提示', () => {
+    expect(serverNotesChanged({ seenServerNotes: '旧备注', serverNotes: '别人刚写的', hasLocalDraft: true })).toBe(true);
+  });
+
+  it('没有本地草稿 → 不提示（界面直接显示服务端新值，用户看得见）', () => {
+    expect(serverNotesChanged({ seenServerNotes: '旧备注', serverNotes: '别人刚写的', hasLocalDraft: false })).toBe(false);
+  });
+
+  it('第一次见到该版本（没有基准）→ 不提示', () => {
+    expect(serverNotesChanged({ seenServerNotes: null, serverNotes: '服务端备注', hasLocalDraft: true })).toBe(false);
+  });
+
+  it('服务端值没变 → 不提示', () => {
+    expect(serverNotesChanged({ seenServerNotes: '同一份', serverNotes: '同一份', hasLocalDraft: true })).toBe(false);
+  });
+
+  it('服务端把备注清空也算变化（undefined 与空串同义）', () => {
+    expect(serverNotesChanged({ seenServerNotes: '旧备注', serverNotes: undefined, hasLocalDraft: true })).toBe(true);
+    expect(serverNotesChanged({ seenServerNotes: '旧备注', serverNotes: '', hasLocalDraft: true })).toBe(true);
+  });
+
+  it('提示文案同时说明"你的草稿还在"与"保存会覆盖"，不让用户以为没变化', () => {
+    expect(SERVER_NOTES_CHANGED_NOTICE).toContain('服务端备注已更新');
+    expect(SERVER_NOTES_CHANGED_NOTICE).toContain('保存');
   });
 });
 

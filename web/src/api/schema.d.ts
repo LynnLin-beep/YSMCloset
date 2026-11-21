@@ -1310,7 +1310,7 @@ export interface paths {
         put?: never;
         /**
          * 人工并入（置 group_locked，此后自动分组不再改归属）
-         * @description 目标模型必须逐个对调用方可见，否则 404（不泄露存在性）。并入后同组出现相同 versionLabel 时返回 409 DUPLICATE_VERSION 且不写入；空数组是合法的空操作。
+         * @description 目标模型必须逐个对调用方可见，否则 404（不泄露存在性）；空数组是合法的空操作。 并入后同组出现相同且非空的 versionLabel 时返回 409 且不写入：与**可见**成员 重复 → DUPLICATE_VERSION（处置：先改版本号再并）；只与**不可见**成员重复 → 通用 CONFLICT（不透露冲突标签，避免用并入试探隐藏成员的版本号）。
          */
         post: {
             parameters: {
@@ -1337,7 +1337,7 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
-                /** @description 并入后同组出现相同版本号（DUPLICATE_VERSION） */
+                /** @description 并入后同组出现相同版本号：与可见成员重复为 DUPLICATE_VERSION， 只与不可见成员重复为通用 CONFLICT；两种情况都不写入 */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -2007,7 +2007,7 @@ export interface components {
             title: string;
             /** @description 人工改名过；true 时自动分组不再覆盖 title */
             manual: boolean;
-            /** @description 组内全部成员数（不按可见性收敛；仅管理端视图） */
+            /** @description 组内成员数，口径随语境： GET /admin/model-groups（管理端列表）是组内**全部**成员数（不按可见性收敛）； GET/PATCH /models/{id} 的 group 里是**当前主体可见**的版本数，与同一响应的 versionCount 同源（不可见版本不计数，避免用组计数反推隐藏版本）。 */
             memberCount: number;
             /** Format: date-time */
             createdAt: string;

@@ -9,6 +9,7 @@ import { ApiError } from '../../api/client';
 import type { components } from '../../api/schema';
 
 export type ModelVersion = components['schemas']['ModelVersion'];
+export type ModelDetail = components['schemas']['ModelDetail'];
 
 /**
  * 版本行的展示视图。
@@ -108,23 +109,94 @@ export function notesFieldError(error: unknown): string | null {
 }
 
 /**
+ * 详情页当前的"作用域"：正在看的哪个版本、哪个来源根。
+ *
+ * `sourceId` 为 null 表示"路由已切到这个版本，但它的详情还没落地"——这段时间里任何
+ * 旧作用域的异步响应（保存、下载、错误）都不该写进界面。用一个值同时表达"哪个版本"
+ * 与"我到底有没有它的数据"，比两个独立的 ref 更难写错。
+ */
+export interface DetailScope {
+  readonly modelId: string;
+  readonly sourceId: string | null;
+}
+
+/**
+ * 同域校验：这个作用域还是不是界面此刻显示的那个。
+ *
+ * 为什么需要：PATCH/下载都是跨一次网络往返的异步动作，用户在途中完全可以切到别的版本。
+ * 迟到的响应如果照写 state，会把标题、版本高亮、下载按钮、错误提示拽回到**旧**版本上，
+ * 界面看起来"自己跳回去了"，路由却还停在新版本——点下载就下错包。所以每个回写点
+ * 都先问一句"我发请求时那个作用域还是当前作用域吗"。
+ *
+ * 任一方为 null 一律 false：详情未落地时界面不显示任何版本数据，丢一次响应比写错版本安全。
+ */
+export function isCurrentScope(current: DetailScope | null, expected: DetailScope | null): boolean {
+  if (current === null || expected === null) {
+    return false;
+  }
+  // 来源根未知（详情还没回来）不算"当前"：那正是最容易被旧响应污染的窗口。
+  return current.sourceId !== null && current.modelId === expected.modelId && current.sourceId === expected.sourceId;
+}
+
+/**
+ * 备注草稿遮蔽了服务端新值时给用户的一句话。
+ *
+ * 草稿必须保留（用户可能正在打字，替他丢掉更糟），但"服务端已经变了"这件事必须说出来：
+ * 否则用户看着自己的草稿，以为页面就是这个版本的全部事实，保存时静默覆盖别人的修改。
+ */
+export const SERVER_NOTES_CHANGED_NOTICE = '服务端备注已更新（他人修改）；下面保留的是你的草稿，保存会覆盖对方的内容。';
+
+/**
+ * 同一版本重取后，服务端备注是否变了、且被本地草稿遮蔽了。
+ *
+ * - 没有本地草稿 → 界面直接显示服务端新值，用户看得见，不需要提示；
+ * - 没见过该版本的服务端值（首次加载/刚切过来）→ 没有基准，谈不上"变了"；
+ * - 服务端把备注清空也是变化（undefined 与空串同义，契约里 notes 可缺省）。
+ */
+export function serverNotesChanged(args: {
+  readonly seenServerNotes: string | null;
+  readonly serverNotes: string | undefined;
+  readonly hasLocalDraft: boolean;
+}): boolean {
+  if (!args.hasLocalDraft || args.seenServerNotes === null) {
+    return false;
+  }
+  return args.seenServerNotes !== (args.serverNotes ?? '');
+}
+
+/**
+ * 保存备注成功后的详情合并：响应没带 `versions` 时沿用上一份列表。
+ *
+ * 为什么必须有：`ModelDetail.versions` 在契约里是可选字段，PATCH 的实现曾经不回它——
+ * 一旦照写 `setDetail(next)`，详情页的"版本"面板会整块消失（用户保存一次备注就丢掉
+ * 版本导航，看着像版本被删了）。服务端现在会回，但前端不能把"面板能不能用"押在
+ * 一个可选字段上：没给就沿用已知的，明确给了（哪怕空数组）就以响应为准——
+ * 空数组是服务端在说"这个主体看不到别的版本"，不该拿旧列表去反驳它。
+ */
+export function mergeSavedDetail(previous: ModelDetail, next: ModelDetail): ModelDetail {
+  if (next.versions !== undefined || previous.versions === undefined) {
+    return next;
+  }
+  return { ...next, versions: previous.versions };
+}
+
+/**
  * 保存备注的响应是否还能写回详情状态。
  *
- * 三个条件缺一不可：
- * - 响应确实属于发起保存的那个版本（`responseModelId`）；
- * - 发起保存时所在版本仍是当前路由版本（用户没在保存途中切走）；
- * - 发起保存的版本就是当前版本（同上，用入参显式表达，读代码的人不必回溯调用点）。
+ * 两个条件缺一不可：
+ * - 响应确实属于发起保存的那个版本（`responseModelId`）——防止服务端回了别的对象；
+ * - 发起保存时那个作用域仍是当前作用域（见 `isCurrentScope`）。
  *
  * 为什么必须判：PATCH 从发出到返回要跨一次网络往返，用户完全可能在这期间点开另一个版本。
  * 若照写 `setDetail(next)`，旧版本的标题、版本高亮和下载目标会被拽回切走之前——
  * 界面上看着"版本切回去了"，实际路由还停在新版本，点下载就下错包。
  */
 export function shouldWriteBackSavedDetail(args: {
-  readonly savedForModelId: string;
-  readonly currentModelId: string | null;
+  readonly savedForScope: DetailScope;
+  readonly currentScope: DetailScope | null;
   readonly responseModelId: string;
 }): boolean {
-  return args.responseModelId === args.savedForModelId && args.currentModelId === args.savedForModelId;
+  return args.responseModelId === args.savedForScope.modelId && isCurrentScope(args.currentScope, args.savedForScope);
 }
 
 /**

@@ -12,14 +12,19 @@ import {
   formatTime,
 } from '../components/ui';
 import {
+  SERVER_NOTES_CHANGED_NOTICE,
   canEditNotes,
   downloadErrorMessage,
   downloadState,
+  isCurrentScope,
+  mergeSavedDetail,
   notesFieldError,
   orderVersions,
   pickDefaultVersion,
   resolveNotesDraft,
+  serverNotesChanged,
   shouldWriteBackSavedDetail,
+  type DetailScope,
 } from '../features/detail/versions';
 import { ModelViewer } from '../viewer/ModelViewer';
 
@@ -55,10 +60,17 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
 
   // 备注草稿按 modelId 存：切到别的版本再切回来，写了一半的备注还在（不做确认弹窗）。
   const drafts = useRef(new Map<string, string>());
-  // 当前路由版本，用于判断"保存的响应回来时用户是否已经切走"（见 shouldWriteBackSavedDetail）。
-  const currentModelId = useRef(modelId);
+  // 每个版本"上一次见到的服务端备注"。用来发现"别人改了备注，而界面被本地草稿遮住"——
+  // 有草稿时界面恒显示草稿，用户看不到服务端已经变了，必须由这里提醒一句。
+  const seenServerNotes = useRef(new Map<string, string>());
+  // 当前作用域（版本 + 来源根）。所有异步响应写回 state 之前都先过 isCurrentScope：
+  // 保存、下载、错误提示、在途标记共用同一个判定，避免"某条路径忘了判"再逃逸一次。
+  const scope = useRef<DetailScope | null>(null);
+
+  // 路由一旦换成别的版本，就是新作用域。sourceId 先置 null：这表示"这个版本的详情还没
+  // 落地"，这段时间里旧版本的任何响应都不算当前——宁可丢一次响应，也不写错版本。
   useEffect(() => {
-    currentModelId.current = modelId;
+    scope.current = { modelId, sourceId: null };
   }, [modelId]);
 
   useEffect(() => {
@@ -81,44 +93,59 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
     return () => controller.abort();
   }, [modelId, reload, onSessionExpired]);
 
-  // 草稿按 modelId 取：有本地草稿就用它（切走再切回不丢），否则显示服务端值。换版本时不会把
-  // 上一版本的备注写到新版本上；412 刷新时那条草稿已被清掉，因此显示的是别人刚写的内容。
-  useEffect(() => {
-    if (!detail) {
-      return;
-    }
-    setNotesDraft(resolveNotesDraft(drafts.current, detail.id, detail.notes));
-  }, [detail?.id, detail?.notes]);
-
-  // 只有"真的换了版本"才清提示。不能用 `[detail?.id]` 直接清：412 的处理先 setNotesError 再
+  // 只有"真的换了版本"才清提示。不能直接用 `[detail?.id]` 清：412 的处理先 setNotesError 再
   // setReload，重载会把 detail 置回 null（id → undefined），那次"换值"会把刚写下的
   // "已被其他人修改，已刷新"抹掉，用户只会看到一闪而过。加载中（id 为空）一律不动提示。
   const lastVersionId = useRef<string | null>(null);
-  useEffect(() => {
-    const id = detail?.id ?? null;
-    if (id === null || lastVersionId.current === id) {
-      return;
-    }
-    lastVersionId.current = id;
-    setNotesError(null);
-    setNotesNotice(null);
-  }, [detail?.id]);
 
-  // 换版本 / 换来源根后重新给下载按钮一次机会：上一版的 403 DOWNLOAD_DISABLED 不能粘过来。
-  // 用 (版本 ID, 来源 ID) 当作用域而不是 [modelId]：换根不改 modelId 但会改 sourceId，
-  // 而 412 之后的重取只是同一作用域刷新，不该让刚收起的按钮又冒出来。
-  const downloadScope = useRef<string | null>(null);
+  // 草稿按 modelId 取：有本地草稿就用它（切走再切回不丢），否则显示服务端值。换版本时不会把
+  // 上一版本的备注写到新版本上；412 刷新时那条草稿已被清掉，因此显示的是别人刚写的内容。
+  //
+  // 与"换版本才清提示"合并成一个 effect：两者都由 detail 的 (id, notes) 驱动，拆开写会让
+  // "清提示"盖掉同一轮刚算出来的"服务端备注已更新"，而且顺序依赖声明位置——太脆。
   useEffect(() => {
     if (!detail) {
       return;
     }
-    const scope = `${detail.id}|${detail.sourceId}`;
-    if (downloadScope.current === scope) {
+    if (lastVersionId.current !== detail.id) {
+      lastVersionId.current = detail.id;
+      setNotesError(null);
+      setNotesNotice(null);
+    }
+    const draft = drafts.current.get(detail.id);
+    setNotesDraft(resolveNotesDraft(drafts.current, detail.id, detail.notes));
+    // 有草稿时界面恒显示草稿，服务端的新值被遮住了：不提示的话，用户会以为这就是全部事实，
+    // 保存时静默覆盖别人的修改。草稿保留是刻意的（用户可能正在打字），所以补一句提示而不是丢草稿。
+    if (
+      serverNotesChanged({
+        seenServerNotes: seenServerNotes.current.get(detail.id) ?? null,
+        serverNotes: detail.notes,
+        hasLocalDraft: draft !== undefined,
+      })
+    ) {
+      setNotesNotice(SERVER_NOTES_CHANGED_NOTICE);
+    }
+    seenServerNotes.current.set(detail.id, detail.notes ?? '');
+  }, [detail?.id, detail?.notes]);
+
+  // 换版本 / 换来源根后重新给下载与保存一次机会：上一版的 403 DOWNLOAD_DISABLED 和在途标记
+  // 不能粘过来。用 (版本 ID, 来源 ID) 当作用域而不是 [modelId]：换根不改 modelId 但会改
+  // sourceId，而 412 之后的重取只是同一作用域刷新，不该让刚收起的按钮又冒出来。
+  useEffect(() => {
+    if (!detail) {
       return;
     }
-    downloadScope.current = scope;
+    const next: DetailScope = { modelId: detail.id, sourceId: detail.sourceId };
+    if (isCurrentScope(scope.current, next)) {
+      return;
+    }
+    scope.current = next;
     setDownloadEnabled(true);
     setDownloadError(null);
+    setDownloading(false);
+    // 旧版本的保存还在路上时收尾会被同域校验挡掉，所以换作用域必须自己把这面旗放下，
+    // 否则新版本的表单会一直显示"保存中…"。
+    setNotesSaving(false);
   }, [detail?.id, detail?.sourceId]);
 
   const published = detail?.publishedRevision;
@@ -145,63 +172,82 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
     if (!detail || notesSaving) {
       return;
     }
-    const savedForModelId = detail.id;
+    // 发请求时就把作用域钉住：响应回来时拿它和"此刻的作用域"比，而不是和某个可疑的闭包值比。
+    const savedForScope: DetailScope = { modelId: detail.id, sourceId: detail.sourceId };
     setNotesSaving(true);
     setNotesError(null);
     setNotesNotice(null);
     api
-      .patchModel(savedForModelId, { notes: notesDraft }, modelETag(savedForModelId, detail.rowVersion))
+      .patchModel(savedForScope.modelId, { notes: notesDraft }, modelETag(savedForScope.modelId, detail.rowVersion))
       .then((next) => {
         // 响应回来时用户可能已经切到别的版本：写回会把标题/高亮/下载目标拽回旧版本。
         if (
           !shouldWriteBackSavedDetail({
-            savedForModelId,
-            currentModelId: currentModelId.current,
+            savedForScope,
+            currentScope: scope.current,
             responseModelId: next.id,
           })
         ) {
           return;
         }
         drafts.current.set(next.id, next.notes ?? '');
-        setDetail(next);
+        // 这次改动是我们自己写下去的，不是"别人改了"；先把基准挪过去，免得下面那条
+        // effect 把"已保存"改写成"服务端备注已更新"。
+        seenServerNotes.current.set(next.id, next.notes ?? '');
+        // PATCH 响应可能不带 versions（契约里是可选字段）：沿用已加载的列表，
+        // 否则保存一次备注就把版本面板写成空，看着像版本被删了。
+        setDetail((previous) => (previous === null ? next : mergeSavedDetail(previous, next)));
         setNotesNotice('已保存');
       })
       .catch((cause: unknown) => {
-        if (cause instanceof ApiError) {
-          if (cause.status === 401) {
-            onSessionExpired();
-            return;
-          }
-          if (cause.status === 412) {
-            // 乐观并发：别人先写成功了。清掉草稿再刷新，用户看到的是事实（别人写的内容）而不是自己那份。
-            drafts.current.delete(savedForModelId);
-            setNotesError('已被其他人修改，已刷新');
-            setReload((value) => value + 1);
-            return;
-          }
-          const fieldError = notesFieldError(cause);
-          if (fieldError) {
-            setNotesError(fieldError);
-            return;
-          }
+        // 401 是会话级的，无论用户现在看的是哪个版本都要回登录页。
+        if (cause instanceof ApiError && cause.status === 401) {
+          onSessionExpired();
+          return;
         }
-        setNotesError(describeError(cause));
+        if (cause instanceof ApiError && cause.status === 412) {
+          // 这条草稿基于已过期的 rowVersion，服务端已经不认它了，无论用户此刻在哪个版本都删掉
+          // （按 modelId 存，删不到新版本的草稿）。
+          drafts.current.delete(savedForScope.modelId);
+        }
+        // 迟到的失败和迟到的成功一样危险：用户已经切走时，这条错误属于旧版本——不能挂到
+        // 新版本的备注框下，也不能因为旧版本的冲突去重取新版本（那会让新版本闪一下）。
+        if (!isCurrentScope(scope.current, savedForScope)) {
+          return;
+        }
+        if (cause instanceof ApiError && cause.status === 412) {
+          setNotesError('已被其他人修改，已刷新');
+          setReload((value) => value + 1);
+          return;
+        }
+        setNotesError((cause instanceof ApiError ? notesFieldError(cause) : null) ?? describeError(cause));
       })
-      .finally(() => setNotesSaving(false));
+      .finally(() => {
+        // 收尾也只收自己那一份：新版本可能已经在保存它自己的备注了。
+        if (isCurrentScope(scope.current, savedForScope)) {
+          setNotesSaving(false);
+        }
+      });
   };
 
   const startDownload = (): void => {
     if (!detail || downloading) {
       return;
     }
+    const downloadForScope: DetailScope = { modelId: detail.id, sourceId: detail.sourceId };
     setDownloading(true);
     setDownloadError(null);
     api
-      .downloadPackage(detail.id)
+      .downloadPackage(downloadForScope.modelId)
       .then((file) => saveBlob(file.blob, file.filename))
       .catch((cause: unknown) => {
         if (cause instanceof ApiError && cause.status === 401) {
           onSessionExpired();
+          return;
+        }
+        // 403 说的是"这一版不提供下载"，不是"这台机器上的下载都关了"：迟到的 403 不得
+        // 收掉用户已经切过去的新版本按钮。
+        if (!isCurrentScope(scope.current, downloadForScope)) {
           return;
         }
         if (cause instanceof ApiError && cause.status === 403 && cause.code === 'DOWNLOAD_DISABLED') {
@@ -213,7 +259,11 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
         // 对着下载按钮讲不通，所以在下载分支单独映射。
         setDownloadError(downloadErrorMessage(cause) ?? describeError(cause));
       })
-      .finally(() => setDownloading(false));
+      .finally(() => {
+        if (isCurrentScope(scope.current, downloadForScope)) {
+          setDownloading(false);
+        }
+      });
   };
 
   return (
