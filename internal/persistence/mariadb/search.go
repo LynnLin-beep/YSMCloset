@@ -145,6 +145,20 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 	return b.String(), args
 }
 
+// hasGroupedModels 探测"库里是否已经有任何分组"（`models.group_id IS NOT NULL` 至少一行）。
+//
+// 用途：检索入口据此决定这一条请求是否值得做收敛（见 SearchVisible）。一次 EXISTS + LIMIT 1，
+// 命中即返回：有分组时走 `idx_models_group_version` 的最左列（group_id），代价 O(1)；
+// 完全没有分组时是一次索引全扫（只读索引页，不触表）。
+func (r *modelRepo) hasGroupedModels(ctx context.Context) (bool, error) {
+	var exists bool
+	if err := r.q.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL LIMIT 1)`).Scan(&exists); err != nil {
+		return false, fmt.Errorf("mariadb: probe model groups: %w", err)
+	}
+	return exists, nil
+}
+
 // SearchVisible 返回当前可见集合内的一页结果，并计算分面。
 //
 // 语义（设计稿 §4.1；与 sqlite 版逐条一致）：
@@ -154,7 +168,24 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 //   - 默认按组收敛（同组只出代表版本，见 visibleSetSQL）；spec.Ungrouped 时逐版本。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
+//
+// 库还没回填（`models.group_id` 全为 NULL）时跳过收敛：此时每行自成一组，收敛是**恒等映射**，
+// 而分组派生表要在一条请求里算三次（列表/分面/总数），在刚升级的库上是纯粹的浪费
+// （实测 20k 无组库 p95 从 920 ms 降到与 `grouped=false` 同档，见报告 Fix round 6）。
+// 探测**每条请求只做一次**，三个查询共用同一个决定；`spec` 是值拷贝，调用方不受影响。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
+	if !spec.Ungrouped {
+		grouped, err := r.hasGroupedModels(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !grouped {
+			// 恒等收敛 ⇒ 直接走逐版本路径：结果逐字段相同（含 versionCount=1）。
+			ungrouped := spec
+			ungrouped.Ungrouped = true
+			spec = ungrouped
+		}
+	}
 	limit := normalizeLimit(spec.Limit)
 	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{summary: true})
 

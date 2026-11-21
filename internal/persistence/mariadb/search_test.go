@@ -2,6 +2,9 @@ package mariadb
 
 import (
 	"context"
+	"database/sql"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
@@ -465,4 +468,168 @@ func TestSearchVisibleMultiplePrefixTermsAreANDed(t *testing.T) {
 	if len(res.Items) != 0 {
 		t.Fatalf("prefix+literal search was not ANDed: %v", summaryIDs(res.Items))
 	}
+}
+
+// TestSearchSkipsConvergenceWhenNoGroupExists 钉住 fix round 6 的等价性：
+// 库里**没有任何分组**时，默认（收敛）路径必须与 `Ungrouped=true` 逐字段一致——
+// 此时每行自成一组，收敛是恒等映射，跳过它不改变任何结果。
+//
+// 这条断言同时守住"跳过"的实现方式：一旦有人把跳过做成"少查一列/少 join 组表"，
+// groupKey/groupTitle/versionCount 会与逐版本路径分叉，这里立刻红。
+func TestSearchSkipsConvergenceWhenNoGroupExists(t *testing.T) {
+	f := newSearchFixture(t)
+	ctx := context.Background()
+
+	var groupedRows int
+	if err := f.db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM models WHERE group_id IS NOT NULL`).Scan(&groupedRows); err != nil {
+		t.Fatalf("count grouped rows: %v", err)
+	}
+	if groupedRows != 0 {
+		t.Fatalf("fixture has %d grouped rows, want 0 (this case must run on an un-grouped db)", groupedRows)
+	}
+
+	vis := f.vis()
+	converged := f.search(t, vis, domain.SearchSpec{Limit: 10})
+	ungrouped := f.search(t, vis, domain.SearchSpec{Limit: 10, Ungrouped: true})
+
+	if !reflect.DeepEqual(converged.Items, ungrouped.Items) {
+		t.Fatalf("items differ between default and grouped=false on an un-grouped db:\n default = %+v\n grouped=false = %+v",
+			converged.Items, ungrouped.Items)
+	}
+	if !reflect.DeepEqual(converged.Facets, ungrouped.Facets) {
+		t.Fatalf("facets differ:\n default = %+v\n grouped=false = %+v", converged.Facets, ungrouped.Facets)
+	}
+	if converged.TotalEstimate != ungrouped.TotalEstimate {
+		t.Fatalf("total = %d, want %d", converged.TotalEstimate, ungrouped.TotalEstimate)
+	}
+	// 每行就是它自己：versionCount 恒为 1，groupKey 仍是 "model:<id>"。
+	for _, item := range converged.Items {
+		if item.VersionCount != 1 {
+			t.Fatalf("versionCount[%s] = %d, want 1 (identity convergence)", item.ID, item.VersionCount)
+		}
+		if item.GroupKey != "model:"+string(item.ID) {
+			t.Fatalf("groupKey[%s] = %q, want model:<id>", item.ID, item.GroupKey)
+		}
+	}
+	if len(converged.Items) == 0 {
+		t.Fatal("fixture returned no items; the equivalence assertion would be vacuous")
+	}
+}
+
+// TestSearchStillConvergesWhenGroupsExist 是探测的回归保护：库里有分组时仍必须收敛，
+// 且分面/总数按组计（探测只影响"要不要收敛"，不改变口径）。
+func TestSearchStillConvergesWhenGroupsExist(t *testing.T) {
+	f := newVersionGroupFixture(t)
+
+	res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10})
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %v, want 1 collapsed row", summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	if item.VersionLabel != "1.10" || item.VersionCount != 3 {
+		t.Fatalf("representative = %s/%q count %d, want 1.10/3", item.ID, item.VersionLabel, item.VersionCount)
+	}
+	if got := facetCount(res.Facets.Custom, f.shared); got != 1 {
+		t.Fatalf("shared tag facet = %d, want 1 (per group)", got)
+	}
+	if res.TotalEstimate != 1 {
+		t.Fatalf("total = %d, want 1 (groups, not versions)", res.TotalEstimate)
+	}
+
+	// 同一个有组的库上，grouped=false 仍然逐版本返回（探测不吞掉显式开关）。
+	if res := f.search(t, f.vis(), domain.SearchSpec{Limit: 10, Ungrouped: true}); len(res.Items) != 3 {
+		t.Fatalf("ungrouped items = %d, want 3", len(res.Items))
+	}
+}
+
+// recordingQuerier 记录经过仓储的每条 SQL，供"探测只做一次""是否跳过收敛"这类
+// **行为**断言使用（等价性断言无法区分"收敛"与"恒等收敛"）。
+type recordingQuerier struct {
+	querier
+	queries []string
+}
+
+func (q *recordingQuerier) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	q.queries = append(q.queries, query)
+	return q.querier.ExecContext(ctx, query, args...)
+}
+
+func (q *recordingQuerier) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	q.queries = append(q.queries, query)
+	return q.querier.QueryContext(ctx, query, args...)
+}
+
+func (q *recordingQuerier) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	q.queries = append(q.queries, query)
+	return q.querier.QueryRowContext(ctx, query, args...)
+}
+
+// countMatching 返回包含给定片段的语句条数。
+func (q *recordingQuerier) countMatching(fragment string) int {
+	n := 0
+	for _, query := range q.queries {
+		if strings.Contains(query, fragment) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestSearchProbesGroupsOncePerRequest 是 fix round 6 的**行为**断言（等价性断言不够：
+// 无组库上"收敛"与"恒等收敛"结果一样，只有 SQL 形状能区分）：
+//   - 无组库 → 探测恰好 1 次，且列表/分面/总数三条查询都**不含**分组聚合（跳过收敛）；
+//   - 有组库 → 探测仍恰好 1 次，且三条查询都含分组聚合（照旧收敛）。
+func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
+	const (
+		probeMarker = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
+		groupMarker = `GROUP BY v.gk`
+	)
+
+	run := func(t *testing.T, db *DB, vis domain.VisibilityFilter) *recordingQuerier {
+		t.Helper()
+
+		rec := &recordingQuerier{}
+		err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			q, err := querierOf(tx)
+			if err != nil {
+				return err
+			}
+			rec.querier = q
+			repo := &modelRepo{q: rec}
+			_, err = repo.SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+			return err
+		})
+		if err != nil {
+			t.Fatalf("SearchVisible: %v", err)
+		}
+		return rec
+	}
+
+	t.Run("无组库：探测一次且跳过收敛", func(t *testing.T) {
+		f := newSearchFixture(t) // 该 fixture 不写 group_id
+		rec := run(t, f.db, f.vis())
+
+		if got := rec.countMatching(probeMarker); got != 1 {
+			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
+		}
+		if got := rec.countMatching(groupMarker); got != 0 {
+			t.Fatalf("collapsed queries = %d, want 0 on an un-grouped db (收敛应当被跳过)", got)
+		}
+		if got := rec.countMatching(`1 AS version_count`); got != 3 {
+			t.Fatalf("ungrouped-shaped queries = %d, want 3 (items + facets + count)", got)
+		}
+	})
+
+	t.Run("有组库：探测一次且照旧收敛", func(t *testing.T) {
+		f := newVersionGroupFixture(t)
+		rec := run(t, f.db, f.vis())
+
+		if got := rec.countMatching(probeMarker); got != 1 {
+			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
+		}
+		if got := rec.countMatching(groupMarker); got != 3 {
+			t.Fatalf("collapsed queries = %d, want 3 (items + facets + count)", got)
+		}
+	})
 }
