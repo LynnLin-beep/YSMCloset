@@ -272,44 +272,54 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 
 // AssignGroup 写入自动分组的归属（ingest 与历史回填调用；ADR 0003 §3、§9）。
 //
-// 语义与 MariaDB 版逐条一致（只有拼接/占位符方言不同）：
-//   - groupKey 为空 ⇒ **解除归属**（仅未锁定行）：group_id = NULL、version_label 清空、
-//     version_sort = 0；`group_locked = 1` 的行**三列都不动**（人工并入的结果不能被自动重扫
-//     抹掉，见 detachGroup）。为什么不是"什么都不做"：模型改名后版本词元可能消失
-//     （`X_1.0` → `X`），此时若保留旧 group_id 与旧版本号，列表会继续显示已经不对的版本徽标。
-//   - groupKey 非空但版本词元消失（`模型.ysm` → 组键 `模型`）：**保留在组内**，只把版本号
-//     置空——它是"未标版本"的成员，不是独立模型。调用方传空的 versionLabel/versionSort 即可。
-//   - group_locked=1 的行是**人工**调整过的归属：自动分组只更新版本号，不覆盖 group_id，
-//     而且**完全不碰组表**（见下条）。
-//   - **锁定行不产生任何自动组**：先读该行的 group_locked（缺行 ⇒ ErrNotFound），
-//     锁定则只 `UPDATE version_label/version_sort` 后返回，**不调用 Ensure**。
-//     为什么（T5 回填暴露的坏状态）：Ensure 是在写归属之前无条件执行的，若先 Ensure 再
-//     靠 `CASE WHEN group_locked = 1` 保住 group_id，回填/重扫会给每个锁定模型留下一个
-//     **0 成员的自动组**——组表被垃圾灌满，管理端组列表出现空条目，而"锁定"的语义恰恰是
-//     "别自动动它"。锁定行的问题只能由人（管理端 AssignMembers/SplitGroup）解决。
-//   - versionSort 必须 ≥ 0：负值会让收敛 SQL 的打包键（`INT64_MAX - version_sort`）溢出。
-//     MariaDB 报 ERROR 1690 使整条检索失败；SQLite 会静默算出一个没有意义的排序键（更糟：
-//     不报错但收敛结果错）。两边都在写库前拒绝，且**先校验再 Ensure**，避免留下空组。
-//     这条校验对锁定行同样生效——version_sort 参与收敛，与归属无关。
-//   - 组由 Ensure 幂等建立（标题只在首次出现时生效，人工改名后 manual=1 保留）。
+// 语义与 MariaDB 版逐条一致（只有拼接/占位符方言不同），判定顺序也一致：
+//
+//		读 group_locked（缺行 ⇒ ErrNotFound）→ 负 versionSort 校验 → 按 (空组键, locked) 分派
+//
+//	  - groupKey 为空 + 未锁定 ⇒ **解除归属**：group_id = NULL、version_label 清空、
+//	    version_sort = 0。为什么不是"什么都不做"：模型改名后版本词元可能消失
+//	    （`X_1.0` → `X`），此时若保留旧 group_id 与旧版本号，列表会继续显示已经不对的版本徽标。
+//	  - groupKey 为空 + 锁定 ⇒ **完全不动**（比"只更新版本号"更严格，与 T3 同一裁决）：
+//	    空组键意味着"调用方没有依据"，不该用它清掉人工成员的版本号。
+//	  - groupKey 非空但版本词元消失（`模型.ysm` → 组键 `模型`）：**保留在组内**，只把版本号
+//	    置空——它是"未标版本"的成员，不是独立模型。调用方传空的 versionLabel/versionSort 即可。
+//	  - groupKey 非空 + 锁定 ⇒ 只更新版本号，**不覆盖 group_id、且完全不碰组表**（见下条）。
+//	  - **锁定行不产生任何自动组**：锁定则只 `UPDATE version_label/version_sort` 后返回，
+//	    **不调用 Ensure**。为什么（T5 回填暴露的坏状态）：Ensure 是写归属之前的无条件步骤，
+//	    若先 Ensure 再靠 `CASE WHEN group_locked = 1` 保住 group_id，回填/重扫会给每个锁定模型
+//	    留下一个**0 成员的自动组**——组表被垃圾灌满、管理端组列表出现空条目，而"锁定"的语义
+//	    恰恰是"别自动动它"。锁定行的问题只能由人（管理端 AssignMembers/SplitGroup）解决。
+//	  - versionSort 必须 ≥ 0：负值会让收敛 SQL 的打包键（`INT64_MAX - version_sort`）溢出。
+//	    MariaDB 报 ERROR 1690 使整条检索失败；SQLite 会静默算出一个没有意义的排序键（更糟：
+//	    不报错但收敛结果错）。两边都在写库前拒绝；这条校验对锁定行同样生效
+//	    （version_sort 参与收敛，与归属无关），位置也与 MariaDB 相同（读完锁定标记之后）。
+//	  - 组由 Ensure 幂等建立（标题只在首次出现时生效，人工改名后 manual=1 保留）。
 //
 // 有意不动 row_version 与 updated_at：分组是派生信息，不是编辑。若这里递增 row_version，
 // 正在编辑该模型的客户端会莫名收到 412；若改 updated_at，"代表版本"竞选与游标排序会
 // 因为一次重扫而整体漂移（ADR 0003 §9：代表版本由版本号决定，与发布时间无关）。
 func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title, versionLabel string, versionSort int64, now time.Time) error {
-	if strings.TrimSpace(groupKey) == "" {
-		// 空组键 = 解除归属（锁定行是 no-op，缺行是 ErrNotFound，见 detachGroup）。
-		return r.detachGroup(ctx, modelID)
-	}
-	if versionSort < 0 {
-		return domain.NewValidation(domain.FieldError{Field: "versionSort", Reason: "must not be negative"})
-	}
-	// 先判定锁定：锁定行不能进入下面那段"Ensure + 改归属"，否则会留下 0 成员的自动组。
+	// 先读锁定标记：它决定后面每个分支的走法（锁定行绝不 Ensure），也顺带把
+	// "缺行 ⇒ ErrNotFound" 提到最前面（与 MariaDB 的顺序**逐条一致**，见
+	// internal/persistence/mariadb/models.go 的 AssignGroup）。
 	locked, err := r.groupLocked(ctx, modelID)
 	if err != nil {
 		return err
 	}
+	if versionSort < 0 {
+		return domain.NewValidation(domain.FieldError{Field: "versionSort", Reason: "must not be negative"})
+	}
+	if strings.TrimSpace(groupKey) == "" {
+		// 空组键：锁定行**完全不动**，未锁定行解除归属（MariaDB 同一条裁决）。
+		// 这里比"只更新版本号"更严格，是因为空组键意味着"调用方没有依据"，
+		// 不该用它清掉人工成员的版本号；而非空组键至少是"这个文件现在叫这个名字"。
+		if locked {
+			return nil
+		}
+		return r.detachGroup(ctx, modelID)
+	}
 	if locked {
+		// 人工归属：只跟版本号，且**不 Ensure**（不给锁定模型造 0 成员的自动组）。
 		return r.updateVersionOnly(ctx, modelID, versionLabel, versionSort)
 	}
 	if strings.TrimSpace(title) == "" {
@@ -320,9 +330,8 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 	if err != nil {
 		return err
 	}
-	// CASE 在这里已经是防御性的（锁定行上面就早退了）：同一个事务里 group_locked 不会
-	// 在读完与写之间翻转（SQLite 单写连接 + 同一快照），保留它与 MariaDB 的 SQL 同形，
-	// 万一将来这段前置判定被挪走也不会写坏 group_id。
+	// CASE 保留为**并发防御**（与 MariaDB 同一理由）：若这一行在"读 group_locked"与
+	// 这次 UPDATE 之间被人工锁定（AssignMembers 与回填并发），归属仍然不被覆盖。
 	res, err := r.q.ExecContext(ctx,
 		`UPDATE models
 		    SET version_label = ?, version_sort = ?,
@@ -356,13 +365,16 @@ func (r *modelRepo) groupLocked(ctx context.Context, modelID domain.ModelID) (bo
 
 // updateVersionOnly 只写版本号，用于人工锁定（group_locked=1）的行：归属与组表都不动。
 func (r *modelRepo) updateVersionOnly(ctx context.Context, modelID domain.ModelID, versionLabel string, versionSort int64) error {
-	if _, err := r.q.ExecContext(ctx,
+	res, err := r.q.ExecContext(ctx,
 		`UPDATE models SET version_label = ?, version_sort = ? WHERE id = ?`,
-		versionLabel, versionSort, modelID); err != nil {
+		versionLabel, versionSort, modelID)
+	if err != nil {
 		return fmt.Errorf("sqlite: update version of locked model %s: %w", modelID, err)
 	}
-	// 行存在性已由 groupLocked 在**同一事务**里确认；这里不再重复判定 0 行
-	//（SQLite 对"同值 UPDATE"的 RowsAffected 语义不应成为正确性的前提）。
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		// 只在并发删除时可达（上面刚读到这一行）；与 MariaDB 的同类判定一致。
+		return domain.ErrNotFound
+	}
 	return nil
 }
 

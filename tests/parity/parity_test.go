@@ -523,9 +523,13 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 	//   - lock_v20（locked=0，2.0）+ 空组键 → 退成自成一组、版本号清空；
 	//   - 缺行 → ErrNotFound（不能把"被锁定"误报成 404，也不能反过来）。
 	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-		// 先来一次"锁定行被重扫到新版本号"（组键不变）：锁定行只跟版本号，
-		// 不改归属、也不该在组表里留下任何东西。
-		if err := tx.Models().AssignGroup(ctx, s.models["lock_v10"], "locked_set", "Locked Set",
+		// 先来一次"锁定行被重扫到新版本号"：锁定行只跟版本号，不改归属，
+		// 也**不得**在组表里留下任何东西。
+		//
+		// 这里**故意用一个新的组键**（`fresh locked key`）：若实现先 `Ensure` 再靠
+		// `CASE WHEN group_locked = 1` 保住 group_id，就会多出一个 0 成员的自动组，
+		// `Groups` 快照随之多一条——这正是 T5 回填暴露的坏状态，两后端都必须不犯。
+		if err := tx.Models().AssignGroup(ctx, s.models["lock_v10"], "fresh locked key", "Fresh Locked",
 			"1.5", 1_000_500_000_000, time.Now().UTC()); err != nil {
 			return err
 		}
@@ -1228,6 +1232,13 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	// 组仓储：List 与 Members 是管理端口径（全量成员、versionCount = 3）。
 	if len(s.Groups) != 3 {
 		t.Fatalf("groups = %v, want 3（nendoroid + restricted set + locked set）", s.Groups)
+	}
+	// 锁定行重扫时用的是**新组键**（fresh locked key）：任何后端若先 Ensure 再保 group_id，
+	// 这里就会多出一个 0 成员的组（4 条而不是 3 条，且 memberCount 为 0）。
+	for _, g := range s.Groups {
+		if strings.HasSuffix(g, "|0") {
+			t.Fatalf("自动分组给锁定模型留下了 0 成员的组：%v（全部组：%v）", g, s.Groups)
+		}
 	}
 	if s.GroupOps["ensure-same-id"] != "true" {
 		t.Fatalf("Ensure 不幂等：%+v", s.GroupOps)

@@ -1145,6 +1145,18 @@ func TestAssignGroupLockedSkipsGroupCreation(t *testing.T) {
 		t.Fatalf("group_locked = %d, want 1", afterLocked.locked)
 	}
 
+	// 锁定行 + **相同**版本号重扫：必须幂等成功。0 行的 RowsAffected 判定不能把
+	// "没有变化"误判成"行不存在"——T5 的回填会重复跑同一批。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, locked, "auto group", "Auto", "2.0", 2_000_000_000_000,
+			testNow.Add(2*time.Hour))
+	}); err != nil {
+		t.Fatalf("idempotent re-scan of a locked row: %v", err)
+	}
+	if got := countGroups(); got != groupsBefore {
+		t.Fatalf("model_groups = %d, want %d after an idempotent re-scan", got, groupsBefore)
+	}
+
 	// 2) 未锁定行 + 同一个新组键：正常建组并改归属（证明早退只作用于锁定行）。
 	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
 		return tx.Models().AssignGroup(ctx, unlocked, "auto group", "Auto", "2.0", 2_000_000_000_000,
@@ -1172,6 +1184,24 @@ func TestAssignGroupLockedSkipsGroupCreation(t *testing.T) {
 	}
 	if got := countGroups(); got != groupsNow {
 		t.Fatalf("model_groups = %d, want %d (missing model must not create a group)", got, groupsNow)
+	}
+
+	// 判定顺序与 MariaDB 一致：`读 group_locked` 在 `versionSort < 0` 之前，
+	// 所以"缺行 + 负排序键"报 ErrNotFound 而不是校验错误。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, "skip-missing", "k", "K", "1.0", -1, testNow)
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing model with negative sort err = %v, want ErrNotFound（缺少行先于排序键校验）", err)
+	}
+	// 已有行 + 负排序键仍然是校验错误（锁定与否都一样：version_sort 参与收敛）。
+	lockedRow := readGroupRow(t, db, locked)
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, locked, "k", "K", "1.0", -1, testNow)
+	}); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("locked model with negative sort err = %v, want domain.ErrValidation", err)
+	}
+	if after := readGroupRow(t, db, locked); after != lockedRow {
+		t.Fatalf("rejected negative sort changed the locked row: before %+v after %+v", lockedRow, after)
 	}
 }
 
