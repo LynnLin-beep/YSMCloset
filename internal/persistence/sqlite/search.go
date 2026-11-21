@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -11,27 +12,156 @@ import (
 // facetLimit 是单个分面返回的计数条目上限（防止自定义标签过多时无界返回）。
 const facetLimit = 200
 
+// groupKeyExpr 是组收敛的分组键：有组的按组，无组的每条自成一组。
+//
+// "model:<id>" 与 domain.ModelSummary.GroupKey 的未分组约定一致（ADR 0003 §3）：
+// SQL 与 JSON 对"谁和谁是一组"给出同一个答案，未分组的历史数据不需要回填才能正确收敛。
+//
+// 方言：MariaDB 写 CONCAT('model:', m.id)，SQLite 用 '||'。两边都是"遇到 NULL 结果为
+// NULL"，而 m.id 是主键非 NULL，所以结果集合完全一致。
+const groupKeyExpr = `COALESCE(m.group_id, 'model:' || m.id)`
+
+// representativeKey 是「代表版本」的可排序打包键，配合 MIN() 在一个 GROUP BY 里选出代表行。
+//
+// 为什么打包而不是窗口函数（与 MariaDB 版同一裁决，见 task-3-report §0）：窗口版必须
+// 物化整个可见集、再按 (gk, version_sort…) 排序，`ORDER BY updated_at LIMIT` 因此失去
+// 提前停止能力。打包键把"取最大版本号、同版本取最新、再同时间取最小 id"变成一次 MIN()
+// 聚合，只保留一个索引友好的 PK 回表。
+//
+// 编码：两段各 19 位零填充的**补数**（INT64_MAX - x，x ≥ 0 ⇒ 仍是 19 位），再拼 id。
+// 字符串比较是字典序，补数让"最大"变成"最小"：
+//
+//	MIN(补(version_sort) ‖ 补(updated_at) ‖ id)  ==  该组 version_sort 最大、
+//	同值 updated_at 最大、再同值 id 最小的那一行（ADR 0003 §3 的完整规则）。
+//
+// 方言：MariaDB 用 CONCAT + LPAD(x, 19, '0')，SQLite 用 '||' + printf('%019d', x)。
+// 两者对非负整数给出**逐字符相同**的 19 位十进制串，所以 MIN() 的选择结果一致；
+// id 从第 39 个字符开始（19 + 19），两段定长，偏移是常量（见 representativeIDOffset）。
+//
+// version_sort / updated_at 都必须是非负：负值会让补数越过 19 位（MariaDB 直接报
+// ERROR 1690，SQLite 会算出一个比较结果没有意义的串）。因此 AssignGroup 在写库前
+// 拒绝负的 versionSort（models.go），updated_at 由 micro() 保证非负。
+const representativeKey = `(printf('%019d', 9223372036854775807 - v.version_sort)
+		|| printf('%019d', 9223372036854775807 - v.updated_at)
+		|| v.id)`
+
+// representativeIDOffset 是 representativeKey 里 id 的起始位置（1 基）。
+const representativeIDOffset = 39
+
+// visibleSetOpts 描述派生可见集的投影形态。
+type visibleSetOpts struct {
+	// summary 为 true 时投影整行模型（列表条目）并连接组、已发布版本（取预览能力）；
+	// 为 false 时只投影 id，供计数与分面聚合使用（省掉回表与两次 JOIN）。
+	//
+	// 与 MariaDB 版的差异：那里还有一个 materialize 提示（`LIMIT <最大无符号整数>`），
+	// 用来钉住优化器的派生表物化决策。SQLite 没有等价语法，也不需要：派生表被展平
+	// 只会改变执行计划，不改变结果集（收敛聚合本身带 GROUP BY，语义上不可被消除）。
+	summary bool
+}
+
+// collapsedGroupsSQL 返回「按组收敛」的聚合派生表：每组一行（代表版本 id + 可见版本数）。
+//
+// 形状（ADR 0003 §3；与 MariaDB 版逐段对应，仅方言不同）：
+//
+//	SELECT gk, COUNT(*) AS version_count, SUBSTRING(MIN(<打包键>), 39) AS rep_id
+//	  FROM (<可见集，只投影 id/gk/version_sort/updated_at>) v
+//	 GROUP BY gk
+//
+// 关键点：
+//   - **可见性过滤先于收敛**：分组聚合的输入就是可见集，被 ACL 挡掉的版本既不参与
+//     代表版本竞选，也不进 version_count；
+//   - 只需要一次可见集扫描 + 一次哈希分组，没有额外的全量排序；
+//   - 计数与分面只用到 rep_id，无需回表 models（见 visibleSetSQL 的 id-only 形态）。
+func collapsedGroupsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *domain.TagType) (string, []any) {
+	where, args := searchWhere(vis, spec, skip)
+
+	var b strings.Builder
+	b.WriteString(`(SELECT v.gk AS gk, COUNT(*) AS version_count,
+		        SUBSTR(MIN(` + representativeKey + `), ` + strconv.Itoa(representativeIDOffset) + `) AS rep_id
+		  FROM (SELECT m.id AS id, ` + groupKeyExpr + ` AS gk,
+		               m.version_sort AS version_sort, m.updated_at AS updated_at` + visibleFrom + `
+		         WHERE ` + where + `) v
+		 GROUP BY v.gk)`)
+	return b.String(), args
+}
+
+// visibleSetSQL 构造「可见集（默认按组收敛）」派生表，返回含外层括号的 SQL 与参数。
+//
+// 收敛语义（ADR 0003 §3、设计稿 §4.1；与 MariaDB 版同一条）：
+//   - 可见性过滤先于收敛（见 collapsedGroupsSQL）；
+//   - 游标、排序、LIMIT 都在这个派生表**之外**由调用方施加，因此分页按收敛后的行计算；
+//   - 分面与总数复用同一份收敛集，列表条数与分面计数不会互相矛盾。
+//
+// 两种形态：
+//   - summary：收敛 → 按 rep_id 主键回表取整行；
+//   - id-only：只投影 rep_id，计数与分面用它，省掉回表与模型/组/版本三次 JOIN。
+//
+// spec.Ungrouped 为真时**完全不加收敛**（逐版本返回，兼容 ?grouped=false）：形状与
+// 改动前的查询一致（ORDER BY updated_at + LIMIT 可提前停止），version_count 固定为 1
+// ——逐版本模式下每行就是它自己，收敛信息没有意义，为它多扫一遍全量可见集不值得
+// （与 MariaDB 版同一取舍，T4 必须照抄，否则 parity 的 versionCount 会不一致）。
+func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *domain.TagType, opts visibleSetOpts) (string, []any) {
+	if spec.Ungrouped {
+		where, args := searchWhere(vis, spec, skip)
+		var b strings.Builder
+		b.WriteString(`(SELECT `)
+		if opts.summary {
+			b.WriteString(modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities`)
+		} else {
+			b.WriteString(`m.id`)
+		}
+		b.WriteString(`, 1 AS version_count` + visibleFrom)
+		if opts.summary {
+			// 只投影 m.id 时（计数/分面）不需要组表：那里没有 g.* 引用。
+			b.WriteString(modelGroupsJoin)
+			b.WriteString(`
+			LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id`)
+		}
+		b.WriteString(` WHERE ` + where + `)`)
+		return b.String(), args
+	}
+
+	groups, args := collapsedGroupsSQL(vis, spec, skip)
+	if !opts.summary {
+		// rep_id 就是 id：计数与分面不需要回表。
+		return `(SELECT grp.rep_id AS id FROM ` + groups + ` grp)`, args
+	}
+
+	// MariaDB 在这里用 STRAIGHT_JOIN 钉住"先聚合、再回表"的顺序；SQLite 没有连接顺序提示，
+	// 但它没有 MariaDB 那种"把半连接改写回外层"的退化路径，按主键回表是唯一可用计划
+	// （grp 是聚合结果，必须物化）。顺序对结果没有影响，只影响计划，因此不加提示。
+	var b strings.Builder
+	b.WriteString(`(SELECT ` + modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities,
+			grp.version_count AS version_count
+		  FROM ` + groups + ` grp
+		  JOIN models m ON m.id = grp.rep_id
+		  JOIN sources s ON s.id = m.source_id
+		  LEFT JOIN model_groups g ON g.id = m.group_id
+		  LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id)`)
+	return b.String(), args
+}
+
 // SearchVisible 返回当前可见集合内的一页结果，并计算分面。
 //
-// 语义（设计稿 §4.1；计划 T3 要求 4）：
+// 语义（设计稿 §4.1；与 MariaDB 版逐条一致）：
 //   - 关键词 = FTS5 前缀（PrefixTerms）+ 规范化字面子串（CJKLiterals，LIKE '%…%'），两组之间 AND。
 //   - 分面筛选：同一类型多选为 OR，类型之间为 AND。
 //   - 分面计数忽略自身分面的筛选，保留关键词与其他分面，且只统计可见集合。
+//   - 默认按组收敛（同组只出代表版本，见 visibleSetSQL）；spec.Ungrouped 时逐版本。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
 	limit := normalizeLimit(spec.Limit)
-	where, args := searchWhere(vis, spec, nil)
+	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{summary: true})
 
-	query := `SELECT ` + modelColumns + `, COALESCE(pr.capabilities, '{}')` + visibleFrom + `
-		LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id
-		WHERE ` + where
+	// 游标与排序都作用在**收敛后**的行上（v 是收敛集，不是 models 表）。
+	query := `SELECT v.* FROM ` + set + ` v`
 	itemArgs := append([]any{}, args...)
 	if spec.After != nil {
-		query += ` AND (m.updated_at < ? OR (m.updated_at = ? AND m.id > ?))`
+		query += ` WHERE (v.updated_at < ? OR (v.updated_at = ? AND v.id > ?))`
 		itemArgs = append(itemArgs, spec.After.UpdatedAtMicro, spec.After.UpdatedAtMicro, string(spec.After.ModelID))
 	}
-	query += ` ORDER BY m.updated_at DESC, m.id ASC LIMIT ?`
+	query += ` ORDER BY v.updated_at DESC, v.id ASC LIMIT ?`
 	itemArgs = append(itemArgs, limit+1)
 
 	rows, err := r.q.QueryContext(ctx, query, itemArgs...)
@@ -40,25 +170,22 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 	}
 
 	type row struct {
-		model domain.Model
-		caps  string
+		row          *modelRow
+		capabilities string
+		versions     int
 	}
 	collected := make([]row, 0, limit+1)
 	for rows.Next() {
 		var (
-			m                domain.Model
-			created, updated int64
-			caps             string
+			capabilities string
+			versions     int
 		)
-		if err := rows.Scan(&m.ID, &m.SourceID, &m.DisplayName, &m.SearchKey, &m.State,
-			&m.PublishedRevisionID, &m.CandidateRevisionID, &m.RowVersion,
-			&created, &updated, &caps); err != nil {
+		scanned, err := scanModelRow(rows, &capabilities, &versions)
+		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("sqlite: scan search row: %w", err)
 		}
-		m.CreatedAt = fromMicro(created)
-		m.UpdatedAt = fromMicro(updated)
-		collected = append(collected, row{model: m, caps: caps})
+		collected = append(collected, row{row: scanned, capabilities: capabilities, versions: versions})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -68,7 +195,7 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 
 	ids := make([]domain.ModelID, len(collected))
 	for i, c := range collected {
-		ids[i] = c.model.ID
+		ids[i] = c.row.model.ID
 	}
 	tags, err := r.tagsForModels(ctx, ids)
 	if err != nil {
@@ -77,17 +204,10 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 
 	items := make([]domain.ModelSummary, 0, len(collected))
 	for _, c := range collected {
-		caps := decodeCapability(c.caps)
-		summary := domain.ModelSummary{
-			ID:          c.model.ID,
-			DisplayName: c.model.DisplayName,
-			State:       c.model.State,
-			RowVersion:  c.model.RowVersion,
-			UpdatedAt:   c.model.UpdatedAt,
-			Tags:        tags[c.model.ID],
-			Capability:  caps,
-		}
-		if c.model.PublishedRevisionID == "" || caps.Static == domain.CapabilityUnavailable {
+		summary := c.row.summary(tags[c.row.model.ID])
+		summary.Capability = decodeCapability(c.capabilities)
+		summary.VersionCount = c.versions
+		if c.row.model.PublishedRevisionID == "" || summary.Capability.Static == domain.CapabilityUnavailable {
 			summary.PreviewUnavailableReason = previewUnavailableReason
 		}
 		items = append(items, summary)
@@ -112,10 +232,12 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 }
 
 // countVisible 返回忽略游标的可见命中总数（分页总数估计）。
+//
+// 与列表共用同一份收敛后的可见集，因此总数是"组数"而不是"版本数"（ADR 0003 §3）。
 func (r *modelRepo) countVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (int, error) {
-	where, args := searchWhere(vis, spec, nil)
+	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{})
 	var n int
-	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*)`+visibleFrom+` WHERE `+where, args...).Scan(&n); err != nil {
+	if err := r.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+set+` v`, args...).Scan(&n); err != nil {
 		return 0, fmt.Errorf("sqlite: count visible models: %w", err)
 	}
 	return n, nil
@@ -147,12 +269,21 @@ func (r *modelRepo) facets(ctx context.Context, vis domain.VisibilityFilter, spe
 }
 
 // facetCounts 统计某个分面的计数：忽略该类型自身的筛选，保留关键词与其他分面。
+//
+// 可见集与列表同源（含默认的按组收敛）：分面因此按"组"计数，而不是按版本，
+// 否则列表 1 条、分面却数出 3 个（ADR 0003 §3）。
+//
+// 与 MariaDB 版的差异（仅性能形态，不涉语义）：MariaDB 把"未被筛选的分面"合成
+// 一条聚合（facetGroups），SQLite 保持每个类型一条查询——SQLite 没有 9 位数的
+// 关联表规模，省这点查询条数不值得多一层 SQL 生成逻辑；两条路径的**输入集合**
+// 是同一份 visibleSetSQL，因此计数结果逐条相同。
 func (r *modelRepo) facetCounts(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, typ domain.TagType) ([]domain.FacetCount, error) {
-	where, args := searchWhere(vis, spec, &typ)
+	// skip=typ：本分面忽略自身筛选（其余条件不变）。
+	set, args := visibleSetSQL(vis, spec, &typ, visibleSetOpts{})
 	query := `SELECT t.id, t.type, t.name, COUNT(DISTINCT mt.model_id) AS c
 	          FROM tags t JOIN model_tags mt ON mt.tag_id = t.id
 	          WHERE t.type = ?
-	            AND mt.model_id IN (SELECT m.id` + visibleFrom + ` WHERE ` + where + `)
+	            AND mt.model_id IN (SELECT v.id FROM ` + set + ` v)
 	          GROUP BY t.id, t.type, t.name
 	          ORDER BY c DESC, t.name ASC`
 	qargs := append([]any{string(typ)}, args...)

@@ -37,6 +37,7 @@ func (t *fakeTx) Settings() app.SettingsRepo   { return t.settings }
 func (t *fakeTx) Models() app.ModelRepo       { panic("policy tests must not touch Models") }
 func (t *fakeTx) Sessions() app.SessionRepo   { panic("policy tests must not touch Sessions") }
 func (t *fakeTx) Revisions() app.RevisionRepo { panic("policy tests must not touch Revisions") }
+func (t *fakeTx) Groups() app.GroupRepo       { panic("policy tests must not touch Groups") }
 func (t *fakeTx) Tags() app.TagRepo           { panic("policy tests must not touch Tags") }
 func (t *fakeTx) Roots() app.RootRepo         { panic("policy tests must not touch Roots") }
 func (t *fakeTx) Jobs() app.JobRepo           { panic("policy tests must not touch Jobs") }

@@ -155,6 +155,7 @@ type tx struct {
 	identities *identityRepo
 	sessions   *sessionRepo
 	models     *modelRepo
+	groups     *groupRepo
 	revisions  *revisionRepo
 	tags       *tagRepo
 	policies   *policyRepo
@@ -187,6 +188,17 @@ func (t *tx) Models() app.ModelRepo {
 		t.models = &modelRepo{q: t.q}
 	}
 	return t.models
+}
+
+// Groups 是模型组仓储（同模型多版本，ADR 0003）。
+//
+// 与 *DB.Groups() 是同一个端口的两个访问点：事务内（ingest 写归属时）走这里，
+// 与目录写入共享同一快照；独立于目录事务的管理操作由组合根注入。
+func (t *tx) Groups() app.GroupRepo {
+	if t.groups == nil {
+		t.groups = &groupRepo{q: t.q}
+	}
+	return t.groups
 }
 
 func (t *tx) Revisions() app.RevisionRepo {

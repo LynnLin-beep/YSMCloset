@@ -10,25 +10,31 @@ import (
 // rootRepo 是管理员配置的可信根目录。
 type rootRepo struct{ q querier }
 
-const rootColumns = `id, path, label, enabled, trusted, filename_tags, created_at`
+const rootColumns = `id, path, label, enabled, trusted, filename_tags, download_enabled, created_at`
 
 func scanRoot(s scanner) (*domain.Root, error) {
 	var (
-		r                              domain.Root
-		enabled, trusted, filenameTags int
-		created                        int64
+		r                                        domain.Root
+		enabled, trusted, filenameTags, download int
+		created                                  int64
 	)
-	if err := s.Scan(&r.ID, &r.Path, &r.Label, &enabled, &trusted, &filenameTags, &created); err != nil {
+	if err := s.Scan(&r.ID, &r.Path, &r.Label, &enabled, &trusted, &filenameTags, &download, &created); err != nil {
 		return nil, err
 	}
 	r.Enabled = enabled != 0
 	r.Trusted = trusted != 0
 	r.FilenameTags = filenameTags != 0
+	r.DownloadEnabled = download != 0
 	r.CreatedAt = fromMicro(created)
 	return &r, nil
 }
 
 // Create 登记根目录；路径唯一。
+//
+// download_enabled 有意**不**进 INSERT（与 MariaDB 版同一裁决）：列默认 1 表示
+// 「不额外限制」，若把 domain.Root 的零值（false）写进去，所有经 API/CLI 新建的根
+// 都会静默关掉下载，与设计稿 §3.2.1 的口径相反，而且没有端点能看出来。
+// 收紧只能显式走 SetDownloadEnabled（管理端），这是唯一写入点。
 func (r *rootRepo) Create(ctx context.Context, root domain.Root) error {
 	enabled, trusted, filenameTags := 0, 0, 0
 	if root.Enabled {
@@ -41,7 +47,8 @@ func (r *rootRepo) Create(ctx context.Context, root domain.Root) error {
 		filenameTags = 1
 	}
 	_, err := r.q.ExecContext(ctx,
-		`INSERT INTO roots (`+rootColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO roots (id, path, label, enabled, trusted, filename_tags, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		root.ID, root.Path, root.Label, enabled, trusted, filenameTags, micro(root.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("sqlite: create root %q: %w", root.Path, err)
@@ -110,6 +117,25 @@ func (r *rootRepo) SetFilenameTags(ctx context.Context, id domain.RootID, enable
 	res, err := r.q.ExecContext(ctx, `UPDATE roots SET filename_tags = ? WHERE id = ?`, v, id)
 	if err != nil {
 		return fmt.Errorf("sqlite: set root filename tags: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+// SetDownloadEnabled 收紧/放开该根的原包下载（设计稿 §6：全局开关之外的第二道开关）。
+//
+// 与 SetTrusted/SetFilenameTags 同形：只持久化，0 行 → domain.ErrNotFound。
+// 审计由管理端点负责（本端口不写审计）。
+func (r *rootRepo) SetDownloadEnabled(ctx context.Context, id domain.RootID, enabled bool) error {
+	v := 0
+	if enabled {
+		v = 1
+	}
+	res, err := r.q.ExecContext(ctx, `UPDATE roots SET download_enabled = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: set root download enabled: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound

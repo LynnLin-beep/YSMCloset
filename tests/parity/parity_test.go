@@ -9,6 +9,7 @@ package parity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/modelversion"
 	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
 	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
 	"github.com/ysm-model-manager/ymm/internal/search"
@@ -68,6 +70,24 @@ type snapshot struct {
 	Search map[string][]string `json:"search"`
 	// Facets 按「查询名 -> 分面类型 -> 标签ID -> 计数」
 	Facets map[string]map[string]map[string]int `json:"facets"`
+	// Rows 按「查询名 -> 每行的组/版本/备注字段」，行格式见 modelRowString。
+	//
+	// 这是版本组（ADR 0003）的逐字段证据：groupKey/groupTitle/versionLabel/
+	// versionSort/versionCount/notes 必须两边完全一致，否则"收敛"只是看起来一样。
+	//
+	// 值用 " > " 串接**而不是切片**：列表顺序（updated_at DESC）本身是语义，
+	// 排序后再比会把"代表版本排第几"这块证据丢掉。
+	Rows map[string]string `json:"rows"`
+	// Versions 按「模型ID@可见性」-> 同组可见版本（见 versionString，顺序 = 版本号降序）。
+	Versions map[string]string `json:"versions"`
+	// Details 按「模型ID@可见性」-> 详情的组/版本字段（见 detailString）。
+	Details map[string]string `json:"details"`
+	// Groups 是组仓储的对外视图（每行见 groupString，顺序 = created_at, id）。
+	Groups []string `json:"groups"`
+	// GroupOps 记录组仓储的操作结果（Ensure 幂等 / 改名置 manual / 成员顺序）。
+	GroupOps map[string]string `json:"groupOps"`
+	// NotesOps 记录备注三态（nil 不改 / "" 清空 / 有值覆盖）的结果。
+	NotesOps map[string]string `json:"notesOps"`
 	// Suggest 结果按「前缀 -> 标签名列表」
 	Suggest map[string][]string `json:"suggest"`
 	// Pending 是按创建时间排序的待审条目 ID
@@ -80,8 +100,37 @@ type snapshot struct {
 	Jobs map[string]string `json:"jobs"`
 	// Audit 记录审计顺序（action:objectId）
 	Audit []string `json:"audit"`
-	// Roots 记录根目录关键开关（跨适配器必须一致：trusted / filenameTags）
+	// Roots 记录根目录关键开关（跨适配器必须一致：trusted / filenameTags / downloadEnabled）
 	Roots []string `json:"roots"`
+}
+
+// modelRowString 把一条列表行压成可比较字符串（顺序无关的集合比对）。
+//
+// 字段顺序固定：id|groupKey|groupTitle|versionLabel|versionSort|versionCount|notes。
+func modelRowString(it domain.ModelSummary) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%s",
+		it.ID, it.GroupKey, it.GroupTitle, it.VersionLabel, it.VersionSort, it.VersionCount, it.Notes)
+}
+
+// versionString 把一条版本压成可比较字符串：modelId|label|sort|isCurrent|notes。
+func versionString(v domain.ModelVersion) string {
+	return fmt.Sprintf("%s|%s|%d|%t|%s", v.ModelID, v.VersionLabel, v.VersionSort, v.IsCurrent, v.Notes)
+}
+
+// detailString 把详情的组/版本字段压成可比较字符串（组本身只比标题与成员数：
+// 组 id 由实现派生，不属于对外语义，虽然两个适配器目前用同一个派生式）。
+func detailString(d *domain.ModelDetail) string {
+	group := "-"
+	if d.Group != nil {
+		group = fmt.Sprintf("%s/%d", d.Group.Title, d.Group.MemberCount)
+	}
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%s|%s",
+		d.GroupKey, d.GroupTitle, d.VersionLabel, d.VersionSort, d.VersionCount, d.Notes, group)
+}
+
+// groupString 把一条组压成可比较字符串：groupKey|title|manual|memberCount。
+func groupString(g domain.ModelGroup) string {
+	return fmt.Sprintf("%s|%s|%t|%d", g.GroupKey, g.Title, g.Manual, g.MemberCount)
 }
 
 // seed 写入一批固定数据，返回可复用的标识。
@@ -114,12 +163,16 @@ func seedAll(t *testing.T, store app.Store) seeded {
 			}
 		}
 		// 标签：author / work / rating(受限 → 组 a) / custom(受限 → 组 a+b)
+		//
+		// tag_rating_strict 只授权给组 a：用来造"只有非代表版本可见"的场景
+		// （Restricted Set 3.0 挂它 → 对只属于组 b 的主体不可见，代表版本因此下移）。
 		tags := []domain.Tag{
 			{ID: "tag_author_miku", Type: domain.TagAuthor, Name: "Miku", Canonical: "miku"},
 			{ID: "tag_author_luka", Type: domain.TagAuthor, Name: "Luka", Canonical: "luka"},
 			{ID: "tag_work_vocaloid", Type: domain.TagWork, Name: "Vocaloid", Canonical: "vocaloid"},
 			{ID: "tag_char_miku", Type: domain.TagCharacter, Name: "初音未来", Canonical: "初音未来"},
 			{ID: "tag_rating_all", Type: domain.TagRating, Name: "all-ages", Canonical: "all-ages"},
+			{ID: "tag_rating_strict", Type: domain.TagRating, Name: "18+", Canonical: "18+"},
 			{ID: "tag_custom_restricted", Type: domain.TagCustom, Name: "restricted", Canonical: "restricted"},
 		}
 		for _, tg := range tags {
@@ -127,8 +180,11 @@ func seedAll(t *testing.T, store app.Store) seeded {
 				return err
 			}
 		}
-		// 两个受限标签策略：rating→a，custom→a+b
+		// 三个受限标签策略：rating-all→a，rating-strict→a，custom→a+b
 		if err := tx.Policies().Set(ctx, "tag_rating_all", []domain.GroupID{s.groups["a"]}, base); err != nil {
+			return err
+		}
+		if err := tx.Policies().Set(ctx, "tag_rating_strict", []domain.GroupID{s.groups["a"]}, base); err != nil {
 			return err
 		}
 		if err := tx.Policies().Set(ctx, "tag_custom_restricted", []domain.GroupID{s.groups["a"], s.groups["b"]}, base); err != nil {
@@ -196,6 +252,85 @@ func seedAll(t *testing.T, store app.Store) seeded {
 				}
 			}
 		}
+		// 版本组样本（ADR 0003）。三组场景，都是"两个后端必须给出同一答案"的地方：
+		//
+		//  1) Nendoroid 1.0 / 1.9 / 1.10：同组三版本。**1.10 的 updated_at 最旧**，
+		//     所以代表版本只能是 1.10（版本号第一级），versionCount = 3；
+		//  2) Solo Model：未分组，groupKey = "model:mdl_solo"、versionCount = 1；
+		//  3) Restricted Set 1.0 / 2.0 / 3.0：3.0（代表版本）挂只允许组 a 的受限标签，
+		//     对只看得到组 b 的主体不可见 → 代表版本下移到 2.0、versionCount = 2，
+		//     且 2.0 上的 Luka 标签**只有**在这个可见性下才进分面（设计稿 §4.4 第 2 条）。
+		//
+		// 版本号与组键一律来自 modelversion.Parse：与 ingest 用同一份判定，避免
+		// "测试自己发明的组键"掩盖适配器的差异。
+		type versionSeed struct {
+			key   string
+			base  string
+			sec   int
+			tags  []domain.TagID
+			notes *string
+			// group=false 表示未分组：不调 AssignGroup，行保持 group_id NULL。
+			group bool
+		}
+		note := "引擎要求：YSM mod ≥ 2.5"
+		versionSeeds := []versionSeed{
+			{"nendo_v10", "Nendoroid 1.0", 20, nil, nil, true},
+			{"nendo_v19", "Nendoroid 1.9", 21, nil, &note, true},
+			{"nendo_v110", "Nendoroid 1.10", 19, nil, nil, true}, // 版本号最高、updated_at 最旧
+			{"restrict_v10", "Restricted Set 1.0", 30, nil, nil, true},
+			{"restrict_v20", "Restricted Set 2.0", 31, []domain.TagID{"tag_author_luka"}, nil, true},
+			{"restrict_v30", "Restricted Set 3.0", 32, []domain.TagID{"tag_rating_strict"}, nil, true},
+			{"solo", "Solo Model", 40, nil, nil, false},
+		}
+		for _, vs := range versionSeeds {
+			parsed := modelversion.Parse(modelversion.DefaultPolicy(), vs.base)
+			srcID := domain.SourceID("src_" + vs.key)
+			modelID := domain.ModelID("mdl_" + vs.key)
+			revID := domain.RevisionID("rev_" + vs.key)
+			s.sources[vs.key] = srcID
+			s.models[vs.key] = modelID
+			if _, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: srcID, RootID: "root_1", RelPath: vs.key, FileKind: domain.FileDir,
+				Status: domain.SourceActive, Generation: 1, ScanGeneration: 1,
+				ContentDigest: "digest-" + vs.key, CreatedAt: at(0), UpdatedAt: at(0),
+			}); err != nil {
+				return err
+			}
+			if _, err := tx.Models().Create(ctx, domain.Model{
+				ID: modelID, SourceID: srcID, DisplayName: parsed.Title,
+				SearchKey: search.SearchKey(parsed.Title), State: domain.ModelPendingReview,
+				RowVersion: 1, CreatedAt: at(vs.sec), UpdatedAt: at(vs.sec),
+			}); err != nil {
+				return err
+			}
+			if len(vs.tags) > 0 || vs.notes != nil {
+				patch := domain.MetadataPatch{AddTags: vs.tags, Notes: vs.notes}
+				if _, err := tx.Models().PatchMetadata(ctx, modelID, 1, patch, at(vs.sec)); err != nil {
+					return err
+				}
+			}
+			if err := tx.Revisions().Create(ctx, domain.ModelRevision{
+				RevisionSummary: domain.RevisionSummary{
+					ID: revID, ModelID: modelID, Generation: 1,
+					Capability: domain.CapabilitySet{Indexed: domain.CapabilityOK, Static: domain.CapabilityUnavailable, Wheel: domain.CapabilityUnavailable},
+					CreatedAt:  at(vs.sec),
+				},
+				InputDigest: "digest-" + vs.key,
+			}); err != nil {
+				return err
+			}
+			s.revisions[vs.key] = revID
+			if err := tx.Models().SetState(ctx, modelID, domain.ModelPublished, &revID, nil, at(vs.sec+10)); err != nil {
+				return err
+			}
+			if vs.group {
+				// 组归属走 ingest 的同一条路径。
+				if err := tx.Models().AssignGroup(ctx, modelID, parsed.GroupKey, parsed.Title,
+					parsed.VersionLabel, parsed.VersionSort, at(vs.sec+10)); err != nil {
+					return err
+				}
+			}
+		}
 		// 审计样本（顺序敏感）
 		for i, action := range []string{"model.patch", "review.approve", "policy.set"} {
 			if err := tx.Audit().Append(ctx, domain.AuditEvent{
@@ -230,10 +365,62 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 	snap := snapshot{
 		Search:              map[string][]string{},
 		Facets:              map[string]map[string]map[string]int{},
+		Rows:                map[string]string{},
+		Versions:            map[string]string{},
+		Details:             map[string]string{},
+		GroupOps:            map[string]string{},
+		NotesOps:            map[string]string{},
 		Suggest:             map[string][]string{},
 		CountVisibleWithTag: map[string]int{},
 		Conflicts:           map[string]bool{},
 		Jobs:                map[string]string{},
+	}
+
+	// runSearch 跑一次 SearchVisible，把 ID 列表 / 逐行字段 / 分面写进快照。
+	//
+	// 三样都取自**同一次**调用：等价性不能靠"分别查三次刚好一样"来证明，
+	// 列表条数与分面计数是否同源本身就是语义（ADR 0003 §3）。
+	runSearch := func(name string, vis domain.VisibilityFilter, spec domain.SearchSpec) {
+		t.Helper()
+		var (
+			ids    []string
+			rows   []string
+			facets map[string]map[string]int
+		)
+		err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			res, err := tx.Models().SearchVisible(ctx, vis, spec)
+			if err != nil {
+				return err
+			}
+			for _, it := range res.Items {
+				ids = append(ids, string(it.ID))
+				rows = append(rows, modelRowString(it))
+			}
+			facets = map[string]map[string]int{}
+			for _, ft := range domain.FacetTypes {
+				m := map[string]int{}
+				for _, fc := range res.Facets.ForType(ft) {
+					m[string(fc.TagID)] = fc.Count
+				}
+				facets[string(ft)] = m
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("search %q: %v", name, err)
+		}
+		snap.Search[name] = ids
+		snap.Rows[name] = strings.Join(rows, " > ")
+		snap.Facets[name] = facets
+	}
+
+	parse := func(query string, filters domain.Filters) domain.SearchSpec {
+		t.Helper()
+		spec, err := search.NewParser().Parse(query, filters, 10)
+		if err != nil {
+			t.Fatalf("parse %q: %v", query, err)
+		}
+		return spec
 	}
 
 	// 搜索用例：关键词（ASCII 前缀 / CJK / 混合）+ 分面组合
@@ -253,65 +440,156 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 		{"no-hit", "zzzz", 10},
 	}
 	for _, sc := range cases {
-		var items []string
-		var facets map[string]map[string]int
+		runSearch(sc.name, visFor(s, "a", "b"), parse(sc.query, domain.Filters{}))
+	}
+
+	// 分面筛选：author=miku（应命中 miku/fox），并验证分面自忽略
+	runSearch("facet-author-miku", visFor(s, "a", "b"),
+		parse("", domain.Filters{Author: []domain.TagID{"tag_author_miku"}}))
+
+	// 逐版本模式（?grouped=false 的等价物）：每行 versionCount 恒为 1，
+	// 分面按版本计数 —— 这是与默认收敛并存的兼容路径（设计稿 §4.4 第 1 条）。
+	runSearch("ungrouped-all", visFor(s, "a", "b"),
+		domain.SearchSpec{Limit: 10, Ungrouped: true})
+
+	// 只有组 b 的主体：Restricted Set 3.0（代表版本）挂只允许组 a 的受限标签 →
+	// 收敛在**可见性之后**，代表版本下移到 2.0、versionCount = 2；
+	// 且 2.0 上的 Luka 标签只有在这条可见性下才进分面（设计稿 §4.4 第 2 条）。
+	runSearch("vis-b-all", visFor(s, "b"), domain.SearchSpec{Limit: 10})
+
+	// 同组可见版本列表：顺序（版本号降序）、IsCurrent、备注都要一致。
+	captureVersions := func(key string, vis domain.VisibilityFilter, id domain.ModelID) {
+		t.Helper()
+		var out []string
 		err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-			spec, err := search.NewParser().Parse(sc.query, domain.Filters{}, sc.limit)
+			versions, err := tx.Models().Versions(ctx, vis, id)
 			if err != nil {
 				return err
 			}
-			res, err := tx.Models().SearchVisible(ctx, visFor(s, "a", "b"), spec)
-			if err != nil {
-				return err
-			}
-			for _, it := range res.Items {
-				items = append(items, string(it.ID))
-			}
-			facets = map[string]map[string]int{}
-			for _, ft := range domain.FacetTypes {
-				m := map[string]int{}
-				for _, fc := range res.Facets.ForType(ft) {
-					m[string(fc.TagID)] = fc.Count
-				}
-				facets[string(ft)] = m
+			for _, v := range versions {
+				out = append(out, versionString(v))
 			}
 			return nil
 		})
 		if err != nil {
-			t.Fatalf("search %q: %v", sc.name, err)
+			t.Fatalf("versions %s: %v", key, err)
 		}
-		snap.Search[sc.name] = items
-		snap.Facets[sc.name] = facets
+		snap.Versions[key] = strings.Join(out, " > ")
+	}
+	captureVersions("nendo_v19", visFor(s, "a", "b"), s.models["nendo_v19"])
+	captureVersions("nendo_v19@vis-b", visFor(s, "b"), s.models["nendo_v19"])
+	captureVersions("restrict_v30@vis-b", visFor(s, "b"), s.models["restrict_v30"])
+
+	// 详情的组字段：groupKey/groupTitle/versionLabel/versionSort/versionCount/notes
+	// 与所属组（标题 + 成员数）必须逐字段一致。
+	captureDetail := func(key string, vis domain.VisibilityFilter, id domain.ModelID) {
+		t.Helper()
+		err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			detail, err := tx.Models().Detail(ctx, vis, id)
+			if err != nil {
+				return err
+			}
+			snap.Details[key] = detailString(detail)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("detail %s: %v", key, err)
+		}
+	}
+	captureDetail("nendo_v19", visFor(s, "a", "b"), s.models["nendo_v19"])
+	captureDetail("solo", visFor(s, "a", "b"), s.models["solo"])
+	captureDetail("restrict_v20@vis-b", visFor(s, "b"), s.models["restrict_v20"])
+
+	// 组仓储（app.GroupRepo）：List 的对外视图、Ensure 幂等、Members 全量口径、Rename 置 manual。
+	//
+	// 放在上面所有读路径之后：Rename 会改组标题，先改名再读列表就测不出"自动分组
+	// 不覆盖人工标题"以外的差异了（这里要的是两条路径各自的原始值）。
+	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		groups, err := tx.Groups().List(ctx)
+		if err != nil {
+			return err
+		}
+		byKey := map[string]domain.ModelGroupID{}
+		lines := make([]string, 0, len(groups))
+		for _, g := range groups {
+			lines = append(lines, groupString(g))
+			byKey[g.GroupKey] = g.ID
+		}
+		snap.Groups = lines
+
+		nendoID, ok := byKey["nendoroid"]
+		if !ok {
+			return fmt.Errorf("group nendoroid missing from List: %v", lines)
+		}
+		// 重复 Ensure：同一组键必须回同一个 id，且**不覆盖**已有标题。
+		again, err := tx.Groups().Ensure(ctx, "nendoroid", "ignored title", time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		snap.GroupOps["ensure-same-id"] = boolStr(again.ID == nendoID)
+		snap.GroupOps["ensure-kept-title"] = boolStr(again.Title == "Nendoroid")
+
+		// Members 是管理端口径：全量成员、按版本号降序、versionCount 为全量成员数。
+		members, err := tx.Groups().Members(ctx, nendoID)
+		if err != nil {
+			return err
+		}
+		mlines := make([]string, 0, len(members))
+		for _, m := range members {
+			mlines = append(mlines, modelRowString(m))
+		}
+		snap.GroupOps["members"] = strings.Join(mlines, " > ")
+
+		// Rename 置 manual=1（人工命名后自动分组不再覆盖）。
+		if err := tx.Groups().Rename(ctx, nendoID, "Nendoroid Renamed", time.Now().UTC()); err != nil {
+			return err
+		}
+		renamed, err := tx.Groups().Get(ctx, nendoID)
+		if err != nil {
+			return err
+		}
+		snap.GroupOps["after-rename"] = groupString(*renamed)
+		return nil
+	}); err != nil {
+		t.Fatalf("group repo parity: %v", err)
 	}
 
-	// 分面筛选：author=miku（应命中 miku/fox），并验证分面自忽略
-	err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-		spec, err := search.NewParser().Parse("", domain.Filters{Author: []domain.TagID{"tag_author_miku"}}, 10)
-		if err != nil {
-			return err
-		}
-		res, err := tx.Models().SearchVisible(ctx, visFor(s, "a", "b"), spec)
-		if err != nil {
-			return err
-		}
-		ids := make([]string, 0, len(res.Items))
-		for _, it := range res.Items {
-			ids = append(ids, string(it.ID))
-		}
-		snap.Search["facet-author-miku"] = ids
-		facets := map[string]map[string]int{}
-		for _, ft := range domain.FacetTypes {
-			m := map[string]int{}
-			for _, fc := range res.Facets.ForType(ft) {
-				m[string(fc.TagID)] = fc.Count
+	// 备注三态（ADR 0003 §5）：有值覆盖 / nil 不改 / "" 清空。
+	// 每一步都用同一个事务读回详情，证明"写入 → 读取"闭环两个后端一致。
+	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		states := make([]string, 0, 4)
+		step := func(label string, notes *string) error {
+			m, err := tx.Models().Get(ctx, s.models["nendo_v19"])
+			if err != nil {
+				return err
 			}
-			facets[string(ft)] = m
+			if _, err := tx.Models().PatchMetadata(ctx, m.ID, m.RowVersion,
+				domain.MetadataPatch{Notes: notes}, time.Now().UTC()); err != nil {
+				return err
+			}
+			detail, err := tx.Models().Detail(ctx, visFor(s, "a", "b"), m.ID)
+			if err != nil {
+				return err
+			}
+			states = append(states, label+"="+detail.Notes)
+			return nil
 		}
-		snap.Facets["facet-author-miku"] = facets
+		if err := step("set", strPtr("ysms >= 2.0")); err != nil {
+			return err
+		}
+		if err := step("nil", nil); err != nil { // 必须保留上一步的值
+			return err
+		}
+		if err := step("clear", strPtr("")); err != nil {
+			return err
+		}
+		if err := step("overwrite", strPtr("ysms >= 3.0")); err != nil {
+			return err
+		}
+		snap.NotesOps["states"] = strings.Join(states, " > ")
 		return nil
-	})
-	if err != nil {
-		t.Fatalf("facet search: %v", err)
+	}); err != nil {
+		t.Fatalf("notes three states parity: %v", err)
 	}
 
 	// 标签联想
@@ -429,18 +707,41 @@ func runScenario(t *testing.T, store app.Store) snapshot {
 		return tx.Jobs().Finish(ctx, "job_1", "owner-1", domain.JobSucceeded, "", now)
 	}) == nil)
 
-	// 根目录开关（trusted / filenameTags 跨适配器必须一致）
+	// 根目录开关（trusted / filenameTags / downloadEnabled 跨适配器必须一致）
 	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 		roots, err := tx.Roots().List(ctx)
 		if err != nil {
 			return err
 		}
 		for _, r := range roots {
-			snap.Roots = append(snap.Roots, fmt.Sprintf("%s|enabled=%t|trusted=%t|filenameTags=%t", r.ID, r.Enabled, r.Trusted, r.FilenameTags))
+			// downloadEnabled 也必须一致：Create 有意不写该列、依赖 DDL 默认 1，
+			// 两个后端的默认值不同就会让"新建根是否允许下载"随后端漂移。
+			snap.Roots = append(snap.Roots, fmt.Sprintf("%s|enabled=%t|trusted=%t|filenameTags=%t|downloadEnabled=%t",
+				r.ID, r.Enabled, r.Trusted, r.FilenameTags, r.DownloadEnabled))
 		}
 		return nil
 	}); err != nil {
 		t.Fatalf("list roots: %v", err)
+	}
+
+	// 逐根下载开关的写入路径（SetDownloadEnabled）也要两端一致。
+	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().SetDownloadEnabled(ctx, "root_1", false); err != nil {
+			return err
+		}
+		root, err := tx.Roots().Get(ctx, "root_1")
+		if err != nil {
+			return err
+		}
+		snap.Roots = append(snap.Roots, fmt.Sprintf("after-set|downloadEnabled=%t", root.DownloadEnabled))
+		if err := tx.Roots().SetDownloadEnabled(ctx, "root_missing", false); !errors.Is(err, domain.ErrNotFound) {
+			return fmt.Errorf("missing root err = %v, want ErrNotFound", err)
+		}
+		snap.Roots = append(snap.Roots, "missing-root|ErrNotFound")
+		// 复原，避免影响后续断言（本快照之后没有读根的步骤，这里只是保持幂等语义）。
+		return tx.Roots().SetDownloadEnabled(ctx, "root_1", true)
+	}); err != nil {
+		t.Fatalf("set download enabled: %v", err)
 	}
 
 	if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
@@ -505,6 +806,20 @@ func equalSnapshots(a, b snapshot) (bool, string) {
 		pending := append([]string{}, s.Pending...)
 		sort.Strings(pending)
 		out["pending"] = pending
+		// 版本组相关快照：Rows/Versions 的值已经按"返回顺序"拼成字符串（顺序本身是语义），
+		// 因此这里不做排序；GroupOps/NotesOps 是 map，比较时由 DeepEqual 逐键处理。
+		for k, v := range s.Rows {
+			out["rows."+k] = v
+		}
+		for k, v := range s.Versions {
+			out["versions."+k] = v
+		}
+		for k, v := range s.Details {
+			out["details."+k] = v
+		}
+		out["groups"] = s.Groups
+		out["groupOps"] = s.GroupOps
+		out["notesOps"] = s.NotesOps
 		out["counts"] = s.CountVisibleWithTag
 		out["conflicts"] = s.Conflicts
 		out["jobs"] = s.Jobs
@@ -533,6 +848,64 @@ func equalSnapshots(a, b snapshot) (bool, string) {
 }
 
 // ---- 小工具 ----
+
+// splitRows 把 "a|b > c|d" 形式的行串拆成 [][]string（快照里的 Rows/Versions 用这个格式）。
+func splitRows(joined string) [][]string {
+	if strings.TrimSpace(joined) == "" {
+		return nil
+	}
+	parts := strings.Split(joined, " > ")
+	out := make([][]string, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, strings.Split(p, "|"))
+	}
+	return out
+}
+
+// rowOf 取出第一列等于 id 的那一行；不存在即失败（调用方断言"必须有"）。
+func rowOf(t *testing.T, joined, id string) []string {
+	t.Helper()
+	for _, row := range splitRows(joined) {
+		if len(row) > 0 && row[0] == id {
+			return row
+		}
+	}
+	t.Fatalf("row %s missing from %q", id, joined)
+	return nil
+}
+
+// rowsWithPrefix 返回第一列以 prefix 开头的所有行。
+func rowsWithPrefix(joined, prefix string) [][]string {
+	var out [][]string
+	for _, row := range splitRows(joined) {
+		if len(row) > 0 && strings.HasPrefix(row[0], prefix) {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// assertFields 逐字段核对一行（map 的键是列号，避免"按位置数错"）。
+func assertFields(t *testing.T, row []string, want map[int]string) {
+	t.Helper()
+	for idx, wantVal := range want {
+		if idx >= len(row) {
+			t.Fatalf("row %v has no column %d (want %q)", row, idx, wantVal)
+		}
+		if row[idx] != wantVal {
+			t.Fatalf("row %v: column %d = %q, want %q", row, idx, row[idx], wantVal)
+		}
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
 
 func strPtr(s string) *string { return &s }
 
@@ -578,9 +951,14 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	store := openSQLite(t)
 	s := runScenario(t, store)
 
-	// 已发布 4 个（miku/luka/fox/初音），pending 的不在可见集内
-	if got := len(s.Search["all"]); got != 4 {
-		t.Fatalf("all: %d models visible, want 4 (pending 不应可见)", got)
+	// 收敛后可见 7 行（每"组"一行，不是每个版本一行）：
+	//   miku / luka / fox / 初音 各 1（各自成组）
+	// + Nendoroid 1.0/1.9/1.10 收敛成 1 行
+	// + Solo Model（未分组）1 行
+	// + Restricted Set 1.0/2.0/3.0 收敛成 1 行
+	// pending 的不在可见集内，也不参与收敛。
+	if got := len(s.Search["all"]); got != 7 {
+		t.Fatalf("all: %d rows visible, want 7 (4 个单版本 + 1 组 + 1 未分组 + 1 组；pending 不可见)", got)
 	}
 	// ASCII 词前缀
 	if got := len(s.Search["prefix-mik"]); got != 1 {
@@ -617,6 +995,176 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	// 可见集计数
 	if got := s.CountVisibleWithTag["tag_author_miku"]; got != 2 {
 		t.Fatalf("count visible with tag(miku)=%d, want 2", got)
+	}
+
+	// ---- 版本组（ADR 0003）：独立于实现的期望值 ----
+	//
+	// 这些断言与适配器的 SQL 写法无关，只描述"对外应该是什么"：
+	// 两个后端一起算错也能被这里挡住（equalSnapshots 只能证明"两边一样"）。
+
+	// 同组三版本 → 一行；代表版本按**版本号**最大（1.10），versionCount = 可见版本数 3。
+	// Nendoroid 1.10 的 updated_at 是三个版本里最旧的，所以若实现按"最新更新"选代表，
+	// 这里会看到 1.0 而不是 1.10。
+	nendo := rowOf(t, s.Rows["all"], "mdl_nendo_v110")
+	assertFields(t, nendo, map[int]string{
+		1: "nendoroid",     // groupKey（归一后）
+		2: "Nendoroid",     // groupTitle（原始写法）
+		3: "1.10",          // versionLabel
+		4: "1000010000000", // versionSort：1e12 + 10*1e6（数值键，1.10 > 1.9）
+		5: "3",             // versionCount
+	})
+
+	// 未分组模型：groupKey = "model:<id>"、groupTitle = display_name、无版本号、count 1。
+	solo := rowOf(t, s.Rows["all"], "mdl_solo")
+	assertFields(t, solo, map[int]string{
+		1: "model:mdl_solo",
+		2: "Solo Model",
+		3: "",
+		4: "0",
+		5: "1",
+	})
+
+	// 受限样本（组 a+b 全可见）：代表版本是 3.0，三个版本都可见。
+	restrictAll := rowOf(t, s.Rows["all"], "mdl_restrict_v30")
+	assertFields(t, restrictAll, map[int]string{
+		1: "restricted_set",
+		2: "Restricted Set",
+		3: "3.0",
+		5: "3",
+	})
+
+	// 只有非代表版本可见的场景（主体只属于组 b）：3.0 挂着只允许组 a 的受限标签 →
+	// 可见性过滤在收敛之前发生，所以代表版本下移到 2.0，versionCount 只数可见的 2 个。
+	if got := len(s.Search["vis-b-all"]); got != 7 {
+		t.Fatalf("vis-b-all: %d rows, want 7（3.0 被 ACL 挡掉，组仍在，只是代表版本换了）", got)
+	}
+	restrictVisB := rowOf(t, s.Rows["vis-b-all"], "mdl_restrict_v20")
+	assertFields(t, restrictVisB, map[int]string{
+		1: "restricted_set",
+		3: "2.0",
+		5: "2", // 只数可见版本：1.0 与 2.0
+	})
+	if rows := rowsWithPrefix(s.Rows["vis-b-all"], "mdl_restrict_v30"); len(rows) != 0 {
+		t.Fatalf("vis-b-all: 受限版本 3.0 不应对组 b 出现，got %v", rows)
+	}
+	// 分面只统计代表版本上的标签（设计稿 §4.4 第 2 条）：
+	//  - 组 a+b：restrict 2.0 被收敛掉 → 它的 Luka 标签不进分面（只剩 Luka 自己 = 1）；
+	//  - 只有组 b：2.0 成了代表版本 → Luka 计数变 2。
+	if got := s.Facets["all"]["author"]["tag_author_luka"]; got != 1 {
+		t.Fatalf("facet(author=luka) in collapsed all = %d, want 1（只数代表版本）", got)
+	}
+	if got := s.Facets["vis-b-all"]["author"]["tag_author_luka"]; got != 2 {
+		t.Fatalf("facet(author=luka) for group-b viewer = %d, want 2（2.0 是代表版本）", got)
+	}
+	// 年龄分级分面：3.0 挂着 18+（代表版本）→ 计数 1；对组 b 主体 3.0 不可见 → 空。
+	if got := s.Facets["all"]["rating"]["tag_rating_strict"]; got != 1 {
+		t.Fatalf("facet(rating=18+) = %d, want 1", got)
+	}
+	if got := s.Facets["vis-b-all"]["rating"]["tag_rating_strict"]; got != 0 {
+		t.Fatalf("facet(rating=18+) for group-b viewer = %d, want 0（不可见版本不计入分面）", got)
+	}
+
+	// 逐版本模式（grouped=false）：同组三版本各出一行，versionCount 恒为 1。
+	nendoRows := rowsWithPrefix(s.Rows["ungrouped-all"], "mdl_nendo_")
+	if len(nendoRows) != 3 {
+		t.Fatalf("ungrouped-all: Nendoroid 出 %d 行, want 3（逐版本模式不收敛）", len(nendoRows))
+	}
+	for _, r := range nendoRows {
+		if r[5] != "1" {
+			t.Fatalf("ungrouped row %v: versionCount = %s, want 1（每行就是它自己）", r, r[5])
+		}
+		if r[1] != "nendoroid" {
+			t.Fatalf("ungrouped row %v: groupKey = %s, want nendoroid（组归属不因模式而变）", r, r[1])
+		}
+	}
+
+	// 版本列表：可见性过滤 + 版本号降序 + IsCurrent 只对传入的版本为真。
+	versions := splitRows(s.Versions["nendo_v19"])
+	if len(versions) != 3 {
+		t.Fatalf("versions(nendo_v19) = %v, want 3", versions)
+	}
+	wantLabels := []string{"1.10", "1.9", "1.0"}
+	for i, v := range versions {
+		if v[1] != wantLabels[i] {
+			t.Fatalf("versions[%d].label = %q, want %q（版本号降序）", i, v[1], wantLabels[i])
+		}
+		if wantCurrent := boolStr(v[0] == "mdl_nendo_v19"); v[3] != wantCurrent {
+			t.Fatalf("versions[%d].isCurrent = %s, want %s", i, v[3], wantCurrent)
+		}
+	}
+	// 目标版本不可见 → 空列表（不把同组其它可见版本列给看不见入口的主体）。
+	if got := s.Versions["restrict_v30@vis-b"]; got != "" {
+		t.Fatalf("versions(restrict_v30) for group-b viewer = %q, want empty", got)
+	}
+
+	// 详情：组字段与所属组同口径（notes 来自 seed 的备注）。
+	detail := strings.Split(s.Details["nendo_v19"], "|")
+	if len(detail) != 7 {
+		t.Fatalf("detail(nendo_v19) = %q, want 7 fields", s.Details["nendo_v19"])
+	}
+	if detail[0] != "nendoroid" || detail[1] != "Nendoroid" || detail[2] != "1.9" {
+		t.Fatalf("detail(nendo_v19) groupKey/groupTitle/label = %v", detail[:3])
+	}
+	if detail[4] != "3" {
+		t.Fatalf("detail(nendo_v19).versionCount = %s, want 3", detail[4])
+	}
+	if detail[5] != "引擎要求：YSM mod ≥ 2.5" {
+		t.Fatalf("detail(nendo_v19).notes = %q, want the seeded note", detail[5])
+	}
+	if detail[6] != "Nendoroid/3" {
+		t.Fatalf("detail(nendo_v19).group = %q, want Nendoroid/3", detail[6])
+	}
+	if soloDetail := strings.Split(s.Details["solo"], "|"); soloDetail[0] != "model:mdl_solo" || soloDetail[6] != "-" {
+		t.Fatalf("detail(solo) = %v, want model:mdl_solo and no group", soloDetail)
+	}
+
+	// 组仓储：List 与 Members 是管理端口径（全量成员、versionCount = 3）。
+	if len(s.Groups) != 2 {
+		t.Fatalf("groups = %v, want 2（nendoroid + restricted set）", s.Groups)
+	}
+	if s.GroupOps["ensure-same-id"] != "true" {
+		t.Fatalf("Ensure 不幂等：%+v", s.GroupOps)
+	}
+	if s.GroupOps["ensure-kept-title"] != "true" {
+		t.Fatalf("重复 Ensure 覆盖了标题：%+v", s.GroupOps)
+	}
+	if want := "nendoroid|Nendoroid Renamed|true|3"; s.GroupOps["after-rename"] != want {
+		t.Fatalf("after-rename = %q, want %q", s.GroupOps["after-rename"], want)
+	}
+	members := splitRows(s.GroupOps["members"])
+	if len(members) != 3 {
+		t.Fatalf("members = %v, want 3", members)
+	}
+	for i, want := range []string{"mdl_nendo_v110", "mdl_nendo_v19", "mdl_nendo_v10"} {
+		if members[i][0] != want {
+			t.Fatalf("members[%d] = %s, want %s（version_sort DESC）", i, members[i][0], want)
+		}
+		if members[i][5] != "3" {
+			t.Fatalf("members[%d].versionCount = %s, want 3（管理端是全量成员数）", i, members[i][5])
+		}
+	}
+
+	// 备注三态：set 写入、nil 不动、"" 清空、再覆盖。
+	wantNotes := "set=ysms >= 2.0 > nil=ysms >= 2.0 > clear= > overwrite=ysms >= 3.0"
+	if s.NotesOps["states"] != wantNotes {
+		t.Fatalf("notes three states = %q, want %q", s.NotesOps["states"], wantNotes)
+	}
+
+	// 根级下载开关：新建根默认允许（DDL 默认 1），显式关闭生效，缺 ID → ErrNotFound。
+	foundDefault := false
+	for _, line := range s.Roots {
+		if strings.HasPrefix(line, "root_1|") && strings.HasSuffix(line, "downloadEnabled=true") {
+			foundDefault = true
+		}
+		if strings.HasPrefix(line, "after-set|") && strings.HasSuffix(line, "downloadEnabled=false") {
+			continue
+		}
+	}
+	if !foundDefault {
+		t.Fatalf("root_1 的 downloadEnabled 默认值不是 true：%v", s.Roots)
+	}
+	if !containsString(s.Roots, "after-set|downloadEnabled=false") || !containsString(s.Roots, "missing-root|ErrNotFound") {
+		t.Fatalf("SetDownloadEnabled 语义不符：%v", s.Roots)
 	}
 	// 并发控制
 	for _, k := range []string{"patch-stale", "publish-stale", "finish-stale-owner"} {

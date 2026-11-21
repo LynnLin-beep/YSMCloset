@@ -71,6 +71,7 @@ func (t *fakeTx) Settings() app.SettingsRepo   { return t.store.settings }
 
 func (t *fakeTx) Models() app.ModelRepo       { panic("identity tests must not touch Models") }
 func (t *fakeTx) Revisions() app.RevisionRepo { panic("identity tests must not touch Revisions") }
+func (t *fakeTx) Groups() app.GroupRepo       { panic("identity tests must not touch Groups") }
 func (t *fakeTx) Tags() app.TagRepo           { panic("identity tests must not touch Tags") }
 func (t *fakeTx) Policies() app.PolicyRepo    { panic("identity tests must not touch Policies") }
 func (t *fakeTx) Roots() app.RootRepo         { panic("identity tests must not touch Roots") }

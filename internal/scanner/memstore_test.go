@@ -158,6 +158,18 @@ func (r *stubRoots) SetEnabled(ctx context.Context, id domain.RootID, enabled bo
 	return nil
 }
 
+// SetDownloadEnabled 只为满足 app.RootRepo 的契约（T2 追加的方法）。
+// scanner 不读下载开关（下载是 HTTP 用例的守卫），因此这里只记值、不参与扫描判定。
+func (r *stubRoots) SetDownloadEnabled(ctx context.Context, id domain.RootID, enabled bool) error {
+	root, ok := r.store.roots[id]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	root.DownloadEnabled = enabled
+	r.store.roots[id] = root
+	return nil
+}
+
 type stubSources struct{ store *stubStore }
 
 func (r *stubSources) Get(ctx context.Context, id domain.SourceID) (*domain.Source, error) {
