@@ -234,3 +234,34 @@ func idsToStrings(ids []domain.TagID) []string {
 	}
 	return out
 }
+
+// 组收敛开关（?grouped=false）必须由解析产出：SearchSpec.Ungrouped 是持久层唯一的
+// 依据，任何"解析完再改 spec"的写法都会让列表条数、分面与游标各写一套口径。
+func TestParseSetsUngroupedOnlyWhenAsked(t *testing.T) {
+	// 默认（不传选项）：零值 = 收敛。漏传选项的调用点必须退回默认，不能静默变成逐版本。
+	spec := mustParse(t, "miku", domain.Filters{}, 20)
+	if spec.Ungrouped {
+		t.Fatalf("默认 Ungrouped = true, want false（默认按组收敛）")
+	}
+
+	ungrouped, err := search.NewParser().Parse("miku", domain.Filters{}, 20, domain.WithUngrouped(true))
+	if err != nil {
+		t.Fatalf("Parse(grouped=false): %v", err)
+	}
+	if !ungrouped.Ungrouped {
+		t.Fatalf("grouped=false 时 Ungrouped = false，收敛开关没有进 spec")
+	}
+	// 选项不影响词法产物：收敛与否不改变匹配单元。
+	if len(ungrouped.PrefixTerms) != len(spec.PrefixTerms) {
+		t.Fatalf("PrefixTerms 变了: %v vs %v", ungrouped.PrefixTerms, spec.PrefixTerms)
+	}
+
+	// 显式 false 与默认等价（httpapi 会把参数翻译成显式值，两条路径必须一致）。
+	explicit, err := search.NewParser().Parse("miku", domain.Filters{}, 20, domain.WithUngrouped(false))
+	if err != nil {
+		t.Fatalf("Parse(grouped=true): %v", err)
+	}
+	if explicit.Ungrouped {
+		t.Fatalf("WithUngrouped(false) 之后 Ungrouped = true")
+	}
+}

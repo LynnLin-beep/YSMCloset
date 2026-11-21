@@ -342,8 +342,8 @@ type planner struct {
 	codec  *search.Codec
 }
 
-func (p planner) Parse(raw string, f domain.Filters, limit int) (domain.SearchSpec, error) {
-	return p.parser.Parse(raw, f, limit)
+func (p planner) Parse(raw string, f domain.Filters, limit int, opts ...domain.SearchOption) (domain.SearchSpec, error) {
+	return p.parser.Parse(raw, f, limit, opts...)
 }
 func (p planner) Encode(pos domain.CursorPosition) string { return p.codec.Encode(pos) }
 func (p planner) Decode(s string) (domain.CursorPosition, error) {

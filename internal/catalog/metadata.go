@@ -76,6 +76,11 @@ func (s *Service) validatePatch(ctx context.Context, tx app.Tx, patch domain.Met
 	clean := domain.MetadataPatch{
 		AddTags:    dedupeTagIDs(patch.AddTags),
 		RemoveTags: dedupeTagIDs(patch.RemoveTags),
+		// Notes 原样透传：长度上限（≤1000 字符）由 app.PatchModel 校验，
+		// 这里不复制那条规则（同一约束只留一个判定点）。但**必须显式赋值**：
+		// clean 是新构造的结构体，漏了这一行会把备注静默丢掉——
+		// 表现是 PATCH 返回 200、详情里备注却没变，且没有任何报错。
+		Notes: patch.Notes,
 	}
 
 	if patch.DisplayName != nil {

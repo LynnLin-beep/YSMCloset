@@ -29,6 +29,17 @@ type Service interface {
 	PatchModel(ctx context.Context, p domain.Principal, id domain.ModelID, expectedRowVersion int64, patch PatchRequest) (*domain.ModelDetail, error)
 	BulkTag(ctx context.Context, p domain.Principal, req BulkTagRequest) (*BulkTagResult, error)
 
+	// ---- 版本列表与模型组（ADR 0003）----
+	// Versions 返回同组内当前主体可见的版本（按版本号降序）；目标版本不可见 → 404。
+	Versions(ctx context.Context, p domain.Principal, modelID domain.ModelID) ([]domain.ModelVersion, error)
+	// ListGroups 返回全部组（仅管理员：该视图不做可见性收敛）。
+	ListGroups(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error)
+	// MergeGroup / SplitGroup / RenameGroup 要求编辑者及以上；
+	// 组不存在或对主体全不可见 → domain.ErrNotFound。
+	MergeGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
+	SplitGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, modelIDs []domain.ModelID) error
+	RenameGroup(ctx context.Context, p domain.Principal, groupID domain.ModelGroupID, title string) error
+
 	// Preview 返回已审 IR 字节与资源索引；资源本身经 PreviewResource 单独取。
 	Preview(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, adminRoute bool) (*PreviewBundle, error)
 	PreviewResource(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, artifactID string, adminRoute bool) (*PreviewResource, error)
@@ -111,6 +122,13 @@ type SearchRequest struct {
 	Filters domain.Filters `json:"filters"`
 	Cursor  string         `json:"cursor"`
 	Limit   int            `json:"limit"`
+	// Ungrouped 对应查询参数 `grouped=false`（默认收敛，逐版本返回）。
+	//
+	// 字段名与 domain.SearchSpec.Ungrouped 同样取反向布尔：零值 = 收敛 = 默认行为，
+	// 漏赋值的构造点不会静默退化成逐版本（那是 fail-open 方向）。
+	// httpapi 只负责把 `grouped` 翻译成这个字段，收敛开关一律由 QueryPlanner.Parse
+	// 写进 SearchSpec（解析产物唯一真相）。
+	Ungrouped bool `json:"ungrouped"`
 }
 
 // SearchResult 在领域结果外补充解析后的查询回显。
@@ -124,6 +142,10 @@ type PatchRequest struct {
 	DisplayName *string        `json:"displayName,omitempty"`
 	AddTags     []domain.TagID `json:"addTags,omitempty"`
 	RemoveTags  []domain.TagID `json:"removeTags,omitempty"`
+	// Notes 是版本备注（≤1000 字符，按 rune 计）。
+	//
+	// 指针三态与 domain.MetadataPatch.Notes 一致：nil = 不改动，空串 = 清空。
+	Notes *string `json:"notes,omitempty"`
 }
 
 // BulkTagItem 是批量打标的单个对象，带各自版本以做原子并发控制。

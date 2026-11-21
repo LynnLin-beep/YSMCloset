@@ -43,7 +43,11 @@ type Authenticator interface {
 
 // QueryPlanner 是检索词法端口（由 internal/search 实现）。
 type QueryPlanner interface {
-	Parse(raw string, f domain.Filters, limit int) (domain.SearchSpec, error)
+	// Parse 把原始检索输入解析成 domain.SearchSpec。
+	//
+	// opts 是解析期的可选调整项（如 domain.WithUngrouped）：收敛开关必须在这里进入
+	// spec，调用方不得解析后再改 spec（ADR 0003 §4：解析产物唯一真相）。
+	Parse(raw string, f domain.Filters, limit int, opts ...domain.SearchOption) (domain.SearchSpec, error)
 	Encode(pos domain.CursorPosition) string
 	Decode(s string) (domain.CursorPosition, error)
 	Validate(pos domain.CursorPosition, hash string, p domain.Principal, policyEpoch, catalogEpoch int64) error

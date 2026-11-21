@@ -26,6 +26,21 @@ type SearchSpec struct {
 	Ungrouped bool
 }
 
+// SearchOption 是解析检索请求时的可选调整项（只由 QueryPlanner.Parse 消费）。
+//
+// 为什么用选项而不是给 Parse 加一个裸 bool 参数：`?grouped` 只是第一个这样的开关，
+// 裸 bool 一旦多起来，调用点会变成一长串无名实参；选项让"哪个开关"在调用点自证，
+// 且既有调用方（tests/perf、tests/parity 等）不必跟着改签名。
+type SearchOption func(*SearchSpec)
+
+// WithUngrouped 让持久层跳过组收敛，逐版本返回（对应查询参数 `grouped=false`）。
+//
+// 参数是"反向"语义（true = 不收敛），与 SearchSpec.Ungrouped 一致：零值必须是收敛，
+// 任何漏传选项的调用点都退回默认收敛，而不是静默变成逐版本（fail-closed）。
+func WithUngrouped(ungrouped bool) SearchOption {
+	return func(s *SearchSpec) { s.Ungrouped = ungrouped }
+}
+
 // Filters 是分面筛选集合，每个类型是标签 ID 的 OR 集合。
 type Filters struct {
 	Author    []TagID `json:"author,omitempty"`

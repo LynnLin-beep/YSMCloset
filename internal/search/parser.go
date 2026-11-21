@@ -39,7 +39,12 @@ func NewParser() *Parser { return &Parser{} }
 // 返回值中 After 恒为 nil：续页位置由游标编解码与调用方负责。
 // 参数超限返回 domain.ErrValidation（*domain.ValidationError），
 // 由 httpapi 统一映射为 422。
-func (p *Parser) Parse(raw string, f domain.Filters, limit int) (domain.SearchSpec, error) {
+//
+// opts 只在解析阶段应用一次，是"解析产物唯一真相"的落点：组收敛开关
+// （domain.WithUngrouped，对应 `?grouped=false`）必须经这里进入 SearchSpec，
+// 调用方不得在解析之后自行改 spec——否则列表条数、分面与游标的语义会各写一遍。
+// 不传 opts 即默认收敛（SearchSpec.Ungrouped 零值），既有调用方无需改动。
+func (p *Parser) Parse(raw string, f domain.Filters, limit int, opts ...domain.SearchOption) (domain.SearchSpec, error) {
 	if utf8.RuneCountInString(raw) > MaxQueryRunes {
 		return domain.SearchSpec{}, domain.NewValidation(domain.FieldError{
 			Field:  "q",
@@ -70,6 +75,13 @@ func (p *Parser) Parse(raw string, f domain.Filters, limit int) (domain.SearchSp
 	// 既不退化成「无条件全量」，也不产生空 FTS 表达式。
 	if len(spec.PrefixTerms) == 0 && len(spec.CJKLiterals) == 0 && normalized != "" {
 		spec.CJKLiterals = []string{normalized}
+	}
+
+	// 选项最后应用：它只调整解析产物里的开关，不参与词法判定。
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&spec)
+		}
 	}
 
 	return spec, nil
