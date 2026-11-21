@@ -315,10 +315,12 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 // AssignGroup 写入自动分组的归属（ingest 与历史回填调用；ADR 0003 §3、§9）。
 //
 // 语义：
-//   - groupKey 为空 ⇒ **解除归属**：group_id = NULL、version_label 清空、version_sort = 0。
-//     为什么不是"什么都不做"：模型改名后版本词元可能消失（`X_1.0` → `X`），此时若保留旧
-//     group_id 与旧版本号，列表会继续显示已经不对的版本徽标。`group_locked` 不在此改动
-//     ——那是人工标记，不是归属数据。
+//   - groupKey 为空 ⇒ **解除归属**（仅未锁定行）：group_id = NULL、version_label 清空、
+//     version_sort = 0；`group_locked = 1` 的行**三列都不动**（人工并入的结果不能被自动重扫
+//     抹掉，见 detachGroup）。为什么不是"什么都不做"：模型改名后版本词元可能消失
+//     （`X_1.0` → `X`），此时若保留旧 group_id 与旧版本号，列表会继续显示已经不对的版本徽标。
+//   - groupKey 非空但版本词元消失（`模型.ysm` → 组键 `模型`）：**保留在组内**，只把版本号
+//     置空——它是"未标版本"的成员，不是独立模型。调用方传空的 versionLabel/versionSort 即可。
 //   - group_locked=1 的行是**人工**调整过的归属：自动分组只更新版本号，不覆盖 group_id。
 //     单条 UPDATE 用 CASE 表达这一点，而不是"先按 locked=0 更新、0 行再改版本号"——
 //     驱动开了 ClientFoundRows 时后者无法区分"被 locked 挡住"与"模型不存在"。
@@ -360,15 +362,31 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 	return nil
 }
 
-// detachGroup 把模型退回"未分组"并清空版本号（group_locked 保持不变）。
+// detachGroup 把模型退回"未分组"并清空版本号；**group_locked=1 的行完全不动**。
+//
+// 为什么要 `AND group_locked = 0`：人工并入（`AssignMembers(..., locked=true)`）的结果
+// 不能被一次自动重扫抹掉。若锁定的行也被解除，就会出现两个坏状态：人工合并被撤销；
+// 以及"锁定但未分组、却带版本徽标"的怪行——下次非空组键时 `CASE WHEN group_locked=1`
+// 会把 group_id 保持为 NULL，却把 version_label 写进去。
+//
+// 0 行命中可能是"这一行被锁定"（本函数语义上的无操作）或"行不存在"：两者必须区分，
+// 前者返回 nil（不是错误，也不是 PreconditionFailed）。
 func (r *modelRepo) detachGroup(ctx context.Context, modelID domain.ModelID) error {
 	res, err := r.q.ExecContext(ctx,
-		`UPDATE models SET group_id = NULL, version_label = '', version_sort = 0 WHERE id = ?`, modelID)
+		`UPDATE models SET group_id = NULL, version_label = '', version_sort = 0
+		  WHERE id = ? AND group_locked = 0`, modelID)
 	if err != nil {
 		return fmt.Errorf("mariadb: detach group from %s: %w", modelID, err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return domain.ErrNotFound
+		var exists int
+		if qerr := r.q.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM models WHERE id = ?`, modelID).Scan(&exists); qerr != nil {
+			return fmt.Errorf("mariadb: detach group from %s: classify: %w", modelID, qerr)
+		}
+		if exists == 0 {
+			return domain.ErrNotFound
+		}
 	}
 	return nil
 }

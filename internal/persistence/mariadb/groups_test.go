@@ -458,15 +458,14 @@ func TestSearchRepresentativePrefersHighestVersionOverNewest(t *testing.T) {
 		newer = 5 // 1.0：版本号更低但更新更晚
 	)
 	type version struct {
-		id     domain.ModelID
-		label  string
-		sort   int64
-		stamp  int
-		expect bool
+		id    domain.ModelID
+		label string
+		sort  int64
+		stamp int
 	}
 	versions := []version{
-		{"ver-two", "2.0", 2_000_000_000_000, older, true},
-		{"ver-one", "1.0", 1_000_000_000_000, newer, false},
+		{"ver-two", "2.0", 2_000_000_000_000, older},
+		{"ver-one", "1.0", 1_000_000_000_000, newer},
 	}
 	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
 		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
@@ -979,5 +978,143 @@ func TestSearchRepresentativeBreaksTiesLikeTheADR(t *testing.T) {
 		if !s.expect && item.ID == s.id {
 			t.Fatalf("representative = %s, want %s", item.ID, "tie-1-new-a")
 		}
+	}
+}
+
+// TestAssignGroupDetachRespectsGroupLocked 钉住 fix round 3：空组键的"解除归属"只对
+// **未锁定**的行生效。锁定的行是人工并入的结果，自动重扫不得抹掉；否则会出现
+// "锁定但未分组、却带版本徽标"的怪行（下次非空组键时 CASE 保持 group_id=NULL，
+// 却把 version_label 写进去）。
+func TestAssignGroupDetachRespectsGroupLocked(t *testing.T) {
+	db := openTestDB(t)
+
+	const (
+		locked   = domain.ModelID("detach-locked")
+		unlocked = domain.ModelID("detach-unlocked")
+		top      = domain.ModelID("detach-top")
+		groupKey = "detach model"
+	)
+
+	// 三行同组：locked/unlocked 是 1.0，top 是 2.0（保证组内还有别的代表版本）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		seed := func(id domain.ModelID, label string, sort int64, stamp int) error {
+			updated := testNow.Add(minutes(stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(id)), RootID: "root", RelPath: string(id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: id, SourceID: src.ID, DisplayName: "Detach Model", SearchKey: normalizeKey("Detach Model"),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", id)
+			}
+			return tx.Models().AssignGroup(ctx, id, groupKey, "Detach Model", label, sort, updated)
+		}
+		if err := seed(locked, "1.0", 1_000_000_000_000, 0); err != nil {
+			return err
+		}
+		if err := seed(unlocked, "1.0", 1_000_000_000_000, 1); err != nil {
+			return err
+		}
+		if err := seed(top, "2.0", 2_000_000_000_000, 2); err != nil {
+			return err
+		}
+		// 人工并入：把 locked 标记为人工归属（与 AssignMembers 同一条路径）。
+		grp, err := tx.Groups().Ensure(ctx, groupKey, "Detach Model", testNow)
+		if err != nil {
+			return err
+		}
+		return tx.Groups().AssignMembers(ctx, grp.ID, []domain.ModelID{locked}, true, testNow)
+	}); err != nil {
+		t.Fatalf("detach fixture: %v", err)
+	}
+
+	before := readGroupRow(t, db, locked)
+	if before.groupID == "" || before.locked != 1 || before.label != "1.0" {
+		t.Fatalf("precondition: %+v should be a locked member with label 1.0", before)
+	}
+
+	// 锁定行 + 空组键：三列全不动（无操作，不是错误）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, locked, "   ", "ignored", "", 0, testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup(empty key) on locked row: %v", err)
+	}
+	afterLocked := readGroupRow(t, db, locked)
+	if afterLocked != before {
+		t.Fatalf("locked row changed on empty group key: before %+v after %+v", before, afterLocked)
+	}
+
+	// 未锁定行 + 空组键：照旧解除归属。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, unlocked, "", "ignored", "", 0, testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup(empty key) on unlocked row: %v", err)
+	}
+	afterUnlocked := readGroupRow(t, db, unlocked)
+	if afterUnlocked.groupID != "" || afterUnlocked.label != "" || afterUnlocked.sort != 0 {
+		t.Fatalf("unlocked row should detach: before 1.0/in-group after %+v", afterUnlocked)
+	}
+	if afterUnlocked.locked != 0 {
+		t.Fatalf("group_locked = %d, want 0 (unlocked row must stay unlocked)", afterUnlocked.locked)
+	}
+
+	// 列表口径：锁定的行仍属于原组、仍显示原版本号；组内因此是 3 个可见版本。
+	vis := domain.VisibilityFilter{UserID: "u", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+	var res *domain.SearchResult
+	var versions []domain.ModelVersion
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		if res, err = tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10}); err != nil {
+			return err
+		}
+		versions, err = tx.Models().Versions(ctx, vis, top)
+		return err
+	}); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	// 未分组的那一行自成一组，所以列表是 2 行：原组（代表 2.0）+ unlocked 自己。
+	if len(res.Items) != 2 {
+		t.Fatalf("items = %v, want 2 (the group + the detached row)", summaryIDs(res.Items))
+	}
+	for _, item := range res.Items {
+		switch item.ID {
+		case top:
+			if item.VersionCount != 2 {
+				t.Fatalf("group versionCount = %d, want 2 (locked + top; the detached row left)", item.VersionCount)
+			}
+		case unlocked:
+			if item.GroupKey != "model:"+string(unlocked) {
+				t.Fatalf("detached groupKey = %q, want model:%s", item.GroupKey, unlocked)
+			}
+		default:
+			t.Fatalf("unexpected item %s at top level (locked row must stay inside the group)", item.ID)
+		}
+	}
+	if len(versions) != 2 {
+		t.Fatalf("versions = %v, want 2 (locked row still a member with label 1.0)", versionIDs(versions))
+	}
+	for _, v := range versions {
+		if v.ModelID == locked && v.VersionLabel != "1.0" {
+			t.Fatalf("locked member label = %q, want 1.0", v.VersionLabel)
+		}
+	}
+
+	// 不存在的模型：ErrNotFound（与"被锁定"区分开）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, "detach-missing", "", "", "", 0, testNow)
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing model err = %v, want ErrNotFound", err)
 	}
 }
