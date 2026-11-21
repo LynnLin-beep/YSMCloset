@@ -1118,3 +1118,127 @@ func TestAssignGroupDetachRespectsGroupLocked(t *testing.T) {
 		t.Fatalf("missing model err = %v, want ErrNotFound", err)
 	}
 }
+
+// TestAssignGroupLockedModelCreatesNoGroup 钉住 fix round 4：锁定行**不产生任何自动组**。
+// 否则 T5 的回填/ingest 会给人工并入的模型留下 0 成员的自动组（组列表里出现没人用的组）。
+func TestAssignGroupLockedModelCreatesNoGroup(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+
+	const (
+		lockedModel = domain.ModelID("no-orphan-locked")
+		freeModel   = domain.ModelID("no-orphan-free")
+		manualGroup = "manual group"
+	)
+	seed := func(id domain.ModelID, stamp int) error {
+		return withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil &&
+				!isDuplicateKey(err) {
+				return err
+			}
+			updated := testNow.Add(minutes(stamp))
+			src, err := tx.Sources().Upsert(ctx, domain.Source{
+				ID: domain.SourceID("src-" + string(id)), RootID: "root", RelPath: string(id),
+				FileKind: domain.FileDir, Status: domain.SourceActive, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			created, err := tx.Models().Create(ctx, domain.Model{
+				ID: id, SourceID: src.ID, DisplayName: "No Orphan", SearchKey: normalizeKey("No Orphan"),
+				State: domain.ModelPublished, CreatedAt: updated, UpdatedAt: updated,
+			})
+			if err != nil {
+				return err
+			}
+			if !created {
+				t.Fatalf("model %s not created", id)
+			}
+			return nil
+		})
+	}
+	if err := seed(lockedModel, 0); err != nil {
+		t.Fatalf("seed locked model: %v", err)
+	}
+	if err := seed(freeModel, 1); err != nil {
+		t.Fatalf("seed free model: %v", err)
+	}
+
+	// 人工并入：lockedModel → manualGroup，locked=true。
+	var manualGroupID domain.ModelGroupID
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		grp, err := tx.Groups().Ensure(ctx, manualGroup, "Manual Group", testNow)
+		if err != nil {
+			return err
+		}
+		manualGroupID = grp.ID
+		return tx.Groups().AssignMembers(ctx, grp.ID, []domain.ModelID{lockedModel}, true, testNow)
+	}); err != nil {
+		t.Fatalf("manual merge: %v", err)
+	}
+
+	countGroups := func() int {
+		t.Helper()
+		var n int
+		if err := db.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_groups`).Scan(&n); err != nil {
+			t.Fatalf("count groups: %v", err)
+		}
+		return n
+	}
+	before := countGroups()
+	if before != 1 {
+		t.Fatalf("model_groups = %d, want 1 (only the manual group)", before)
+	}
+
+	// ① 锁定模型 + 非空组键：不建组、不动 group_id、只更新版本号。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, lockedModel, "auto key that should never exist", "Auto",
+			"3.0", 3_000_000_000_000, testNow.Add(time.Hour))
+	}); err != nil {
+		t.Fatalf("AssignGroup on locked model: %v", err)
+	}
+	if after := countGroups(); after != before {
+		t.Fatalf("model_groups %d → %d, want unchanged (locked rows must not create auto groups)", before, after)
+	}
+	lockedRow := readGroupRow(t, db, lockedModel)
+	if lockedRow.groupID != string(manualGroupID) {
+		t.Fatalf("group_id = %q, want the manual %q", lockedRow.groupID, manualGroupID)
+	}
+	if lockedRow.label != "3.0" || lockedRow.sort != 3_000_000_000_000 {
+		t.Fatalf("version = %q/%d, want 3.0/3e12 (locked rows still track the version)", lockedRow.label, lockedRow.sort)
+	}
+	// 没有任何 0 成员的组（这正是本轮要消除的脏数据）。
+	var orphans int
+	if err := db.sql.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM model_groups g
+		  WHERE NOT EXISTS (SELECT 1 FROM models m WHERE m.group_id = g.id)`).Scan(&orphans); err != nil {
+		t.Fatalf("orphan probe: %v", err)
+	}
+	if orphans != 0 {
+		t.Fatalf("orphan (memberless) groups = %d, want 0", orphans)
+	}
+
+	// ② 未锁定模型 + 新组键：正常建组（回归保护）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if _, err := tx.Groups().Ensure(ctx, manualGroup, "Manual Group", testNow); err != nil {
+			return err
+		}
+		return tx.Models().AssignGroup(ctx, freeModel, "fresh auto key", "Fresh", "1.0", 1_000_000_000_000, testNow)
+	}); err != nil {
+		t.Fatalf("AssignGroup on unlocked model: %v", err)
+	}
+	if after := countGroups(); after != before+1 {
+		t.Fatalf("model_groups = %d, want %d (an unlocked row must still create its group)", after, before+1)
+	}
+	freeRow := readGroupRow(t, db, freeModel)
+	if freeRow.groupID == "" || freeRow.groupID == string(manualGroupID) {
+		t.Fatalf("free model group_id = %q, want a new group", freeRow.groupID)
+	}
+
+	// ③ 缺行：ErrNotFound（与既有行为一致）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().AssignGroup(ctx, "no-orphan-missing", "whatever", "Whatever", "1.0", 1_000_000_000_000, testNow)
+	}); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("missing model err = %v, want ErrNotFound", err)
+	}
+}

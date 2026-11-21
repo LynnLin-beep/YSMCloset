@@ -314,30 +314,57 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 
 // AssignGroup 写入自动分组的归属（ingest 与历史回填调用；ADR 0003 §3、§9）。
 //
-// 语义：
-//   - groupKey 为空 ⇒ **解除归属**（仅未锁定行）：group_id = NULL、version_label 清空、
-//     version_sort = 0；`group_locked = 1` 的行**三列都不动**（人工并入的结果不能被自动重扫
-//     抹掉，见 detachGroup）。为什么不是"什么都不做"：模型改名后版本词元可能消失
+// 语义（顺序即实现顺序）：
+//  0. 先读该行的 `group_locked`；缺行 → ErrNotFound。
+//  1. `group_locked = 1` 且 groupKey 非空 ⇒ **只更新版本号，不建组**：人工调整过归属的行
+//     不该产生任何自动组，否则回填/ingest 会给锁定模型留下 0 成员的自动组（组列表里出现
+//     没人用的组）。`group_id` 不动、也不调 Ensure。
+//  2. `group_locked = 1` 且 groupKey 为空 ⇒ **完全不动**（三列都不写）：空组键意味着调用方
+//     没有依据，不能拿它清掉人工成员的版本号（fix round 3 的裁决）。
+//  3. `group_locked = 0` 且 groupKey 为空 ⇒ **解除归属**：group_id = NULL、version_label
+//     清空、version_sort = 0。为什么不是"什么都不做"：模型改名后版本词元可能消失
 //     （`X_1.0` → `X`），此时若保留旧 group_id 与旧版本号，列表会继续显示已经不对的版本徽标。
-//   - groupKey 非空但版本词元消失（`模型.ysm` → 组键 `模型`）：**保留在组内**，只把版本号
-//     置空——它是"未标版本"的成员，不是独立模型。调用方传空的 versionLabel/versionSort 即可。
-//   - group_locked=1 的行是**人工**调整过的归属：自动分组只更新版本号，不覆盖 group_id。
-//     单条 UPDATE 用 CASE 表达这一点，而不是"先按 locked=0 更新、0 行再改版本号"——
-//     驱动开了 ClientFoundRows 时后者无法区分"被 locked 挡住"与"模型不存在"。
-//   - versionSort 必须 ≥ 0：负值会让收敛 SQL 的打包键（`INT64_MAX - version_sort`）溢出，
-//     MariaDB 报 ERROR 1690 并使**整条检索**失败（不是单行）。这里在写库前拒绝，且**先校验
-//     再 Ensure**，避免留下一个没有任何成员的组。
-//   - 组由 Ensure 幂等建立（标题只在首次出现时生效，人工改名后 manual=1 保留）。
+//  4. `group_locked = 0` 且 groupKey 非空但版本词元消失（`模型.ysm` → 组键 `模型`）：
+//     **保留在组内**，只把版本号置空——它是"未标版本"的成员，不是独立模型。
+//     调用方传空的 versionLabel/versionSort 即可。
+//  5. `group_locked = 0` 且 groupKey 非空 ⇒ Ensure 建组（幂等）+ 写入归属与版本号。
+//
+// versionSort 必须 ≥ 0：负值会让收敛 SQL 的打包键（`INT64_MAX - version_sort`）溢出，
+// MariaDB 报 ERROR 1690 并使**整条检索**失败（不是单行）。校验放在任何写库与 Ensure 之前。
 //
 // 有意不动 row_version 与 updated_at：分组是派生信息，不是编辑。若这里递增 row_version，
 // 正在编辑该模型的客户端会莫名收到 412；若改 updated_at，"代表版本"竞选与游标排序会
 // 因为一次重扫而整体漂移（ADR 0003 §9：代表版本由版本号决定，与发布时间无关）。
 func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title, versionLabel string, versionSort int64, now time.Time) error {
-	if strings.TrimSpace(groupKey) == "" {
-		return r.detachGroup(ctx, modelID)
+	locked, err := r.groupLocked(ctx, modelID)
+	if err != nil {
+		return err
 	}
 	if versionSort < 0 {
 		return domain.NewValidation(domain.FieldError{Field: "versionSort", Reason: "must not be negative"})
+	}
+	if strings.TrimSpace(groupKey) == "" {
+		// 锁定行 + 空组键：**完全不动**（fix round 3 的裁决）。这里比"只更新版本号"更严格，
+		// 是因为空组键意味着"调用方没有依据"，不该用它清掉人工成员的版本号；
+		// 而非空组键至少是"这个文件现在叫这个名字"，版本号有据可依。
+		if locked {
+			return nil
+		}
+		return r.detachGroup(ctx, modelID)
+	}
+	if locked {
+		// 人工归属：只跟版本号，且**不 Ensure**（不给锁定模型造 0 成员的自动组）。
+		res, err := r.q.ExecContext(ctx,
+			`UPDATE models SET version_label = ?, version_sort = ? WHERE id = ?`,
+			versionLabel, versionSort, modelID)
+		if err != nil {
+			return fmt.Errorf("mariadb: assign version to locked model %s: %w", modelID, err)
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			// 只在并发删除时可达（上面刚读到这一行）。
+			return domain.ErrNotFound
+		}
+		return nil
 	}
 	if strings.TrimSpace(title) == "" {
 		// 标题缺省取组键：列表上至少要有可读的组标题，而不是空串。
@@ -347,6 +374,8 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 	if err != nil {
 		return err
 	}
+	// CASE 保留为并发防御：若这一行在「读 group_locked」与「UPDATE」之间被人工锁定
+	// （AssignMembers 与回填并发），归属仍然不被覆盖，与锁定语义一致。
 	res, err := r.q.ExecContext(ctx,
 		`UPDATE models
 		    SET version_label = ?, version_sort = ?,
@@ -360,6 +389,18 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 		return domain.ErrNotFound
 	}
 	return nil
+}
+
+// groupLocked 读取该行的 `group_locked` 标记；缺行返回 domain.ErrNotFound。
+func (r *modelRepo) groupLocked(ctx context.Context, modelID domain.ModelID) (bool, error) {
+	var locked int
+	if err := r.q.QueryRowContext(ctx, `SELECT group_locked FROM models WHERE id = ?`, modelID).Scan(&locked); err != nil {
+		if errNotFound(err) {
+			return false, domain.ErrNotFound
+		}
+		return false, fmt.Errorf("mariadb: read group lock of %s: %w", modelID, err)
+	}
+	return locked != 0, nil
 }
 
 // detachGroup 把模型退回"未分组"并清空版本号；**group_locked=1 的行完全不动**。
