@@ -62,7 +62,7 @@ func TestParseRecognizesExplicitVersions(t *testing.T) {
 		{"模型 2.10", "模型", "2.10", 2_000_010_000_000, true},
 		{"初音_未来 002", "初音_未来 002", "", 0, false},
 		{"初音未来", "初音未来", "", 0, false},
-		{"1.0.ysm", "", "1.0", 1_000_000_000_000, true},
+		{"1.0.ysm", "1.0", "", 0, false}, // 整名即版本 → 不分组（ledger 冲突①）
 	}
 	for _, c := range cases {
 		got := Parse(p, c.base)
@@ -166,21 +166,13 @@ func Parse(p Policy, base string) Parsed {
 }
 
 // SortKey 把版本段映射成可比较的数值键（1.10 > 1.9）。
-func SortKey(parts []int) int64 {
+	// 段宽 1e6：解析允许每段 6 位十进制，1.1000 与 2.0 若用 1e3 段宽会撞键。
+	// 最大键 999999*1e12 + 999999*1e6 + 999999 ≈ 1e18，int64（9.22e18）约 9 倍余量；
+	// 同时这也是 version_sort BIGINT 的余量，放宽段位数或加第 4 段会同时顶爆两处。
+	weights := [...]int64{1_000_000_000_000, 1_000_000, 1}
 	var key int64
-	for i := 0; i < 3; i++ {
-		v := 0
-		if i < len(parts) {
-			v = parts[i]
-		}
-		switch i {
-		case 0:
-			key += int64(v) * 1_000_000
-		case 1:
-			key += int64(v) * 1_000
-		default:
-			key += int64(v)
-		}
+	for i := 0; i < len(weights) && i < len(parts); i++ {
+		key += int64(parts[i]) * weights[i]
 	}
 	return key
 }
@@ -209,12 +201,14 @@ func collapseSeparators(s string) string {
 	return strings.Trim(b.String(), "_")
 }
 
+// knownExts 是允许剥离的扩展名；不用"最后一个点"的启发式（版本号本身含点）。
+var knownExts = []string{".bbmodel", ".gltf", ".jpeg", ".webp", ".json", ".ysm",
+	".zip", ".7z", ".png", ".jpg", ".gif", ".txt", ".md", ".glb"}
+
 func stripExt(base string) string {
-	if i := strings.LastIndexByte(base, '.'); i > 0 {
-		// 只在扩展名短且没有分隔符时当扩展名（.ysm / .zip / .png）。
-		ext := base[i+1:]
-		if ext != "" && len(ext) <= 5 && !strings.ContainsAny(ext, "_-/ ") {
-			return base[:i]
+	for _, ext := range knownExts {
+		if len(base) > len(ext) && strings.EqualFold(base[len(base)-len(ext):], ext) {
+			return base[:len(base)-len(ext)]
 		}
 	}
 	return base

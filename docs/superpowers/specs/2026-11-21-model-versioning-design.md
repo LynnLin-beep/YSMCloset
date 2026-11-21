@@ -32,7 +32,7 @@
 | 组（group） | 一个"模型条目"，媒体库里的剧集/电影 | `model_groups` |
 | 版本（version） | 组内的一个可独立预览/下载的来源 | `models` 行（现状不变） |
 | 版本号（label） | `1.0`、`v2`、`1.2.3` 的原文 | `models.version_label` |
-| 版本排序键 | 数值键 `major*1e6+minor*1e3+patch` | `models.version_sort` |
+| 版本排序键 | 数值键 `major*1e12+minor*1e6+patch`（每段 <1e6） | `models.version_sort` |
 
 **权限不上升到组**：标签、可见性、审核、发布状态仍按 `models` 判定。
 组只做展示收敛与选择入口，永不扩大可见范围。
