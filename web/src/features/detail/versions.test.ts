@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vitest';
 import { ApiError } from '../../api/client';
 import {
   canEditNotes,
+  downloadErrorMessage,
   downloadState,
   notesFieldError,
   orderVersions,
   pickDefaultVersion,
+  resolveNotesDraft,
+  shouldWriteBackSavedDetail,
   versionCountLabel,
   type ModelVersion,
   type VersionLike,
@@ -146,10 +149,109 @@ describe('notesFieldError', () => {
     expect(message).toContain('1000');
   });
 
+  it('不是 422 就绝不提示——即使 details 里恰好有 notes 字段（412 的字段错误别挂到备注框下）', () => {
+    const conflict = new ApiError(412, 'PRECONDITION_FAILED', 'resource version conflict', 'req-2', [
+      { field: 'notes', reason: 'stale' },
+    ]);
+
+    expect(notesFieldError(conflict)).toBeNull();
+  });
+
   it('422 但不是 notes 字段、或不是 422、或不是 API 错误时都不提示', () => {
     expect(notesFieldError(validationError([{ field: 'displayName', reason: 'too long' }]))).toBeNull();
     expect(notesFieldError(new ApiError(412, 'PRECONDITION_FAILED', '版本冲突'))).toBeNull();
     expect(notesFieldError(new Error('boom'))).toBeNull();
     expect(notesFieldError(null)).toBeNull();
+  });
+});
+
+describe('shouldWriteBackSavedDetail（保存备注的响应只能写回发起保存的那个版本）', () => {
+  it('同版本、仍是当前版本 → 写回', () => {
+    expect(
+      shouldWriteBackSavedDetail({ savedForModelId: 'm-110', currentModelId: 'm-110', responseModelId: 'm-110' }),
+    ).toBe(true);
+  });
+
+  it('保存中切走了版本 → 即使响应属于发起保存的版本也不写回', () => {
+    expect(
+      shouldWriteBackSavedDetail({ savedForModelId: 'm-110', currentModelId: 'm-19', responseModelId: 'm-110' }),
+    ).toBe(false);
+  });
+
+  it('响应 id 与发起保存时不一致 → 不写回', () => {
+    expect(
+      shouldWriteBackSavedDetail({ savedForModelId: 'm-110', currentModelId: 'm-110', responseModelId: 'm-19' }),
+    ).toBe(false);
+  });
+
+  it('保存中切版本：旧版本的 PATCH 响应晚于新版本详情落地，不得把标题/高亮/下载目标拽回旧版本', async () => {
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+
+    // 页面状态的最小模型：currentModelId 是路由，detailModelId 是写回后的 detail。
+    let currentModelId = 'm-110';
+    let detailModelId = 'm-110';
+    const savedForModelId = currentModelId; // 发起保存时记下的版本
+
+    const patchResponse = deferred<string>();
+    const versionDetail = deferred<string>();
+
+    const applyPatch = patchResponse.promise.then((nextId) => {
+      if (!shouldWriteBackSavedDetail({ savedForModelId, currentModelId, responseModelId: nextId })) {
+        return;
+      }
+      detailModelId = nextId;
+    });
+    const applyLoad = versionDetail.promise.then((nextId) => {
+      detailModelId = nextId;
+    });
+
+    // 用户点保存后立刻切到 1.9：路由先变，新版本详情先落地，旧版本的 PATCH 响应最后才到。
+    currentModelId = 'm-19';
+    versionDetail.resolve('m-19');
+    await applyLoad;
+    patchResponse.resolve('m-110');
+    await applyPatch;
+
+    expect(currentModelId).toBe('m-19');
+    expect(detailModelId).toBe('m-19');
+  });
+});
+
+describe('resolveNotesDraft（备注草稿按 modelId 保留）', () => {
+  it('有草稿时用草稿（切走再切回不丢）', () => {
+    const drafts = new Map([['m-19', '写了一半的备注']]);
+
+    expect(resolveNotesDraft(drafts, 'm-19', '服务端的备注')).toBe('写了一半的备注');
+  });
+
+  it('没有草稿时用服务端值；服务端也没有就是空串', () => {
+    expect(resolveNotesDraft(new Map(), 'm-110', '服务端的备注')).toBe('服务端的备注');
+    expect(resolveNotesDraft(new Map(), 'm-110', undefined)).toBe('');
+  });
+});
+
+describe('downloadErrorMessage（下载分支的专属文案）', () => {
+  it('409 → 来源不可用或已停用', () => {
+    const message = downloadErrorMessage(new ApiError(409, 'SOURCE_UNAVAILABLE', 'conflict'));
+
+    expect(message).toContain('来源不可用');
+  });
+
+  it('413 → 包超过大小上限', () => {
+    const message = downloadErrorMessage(new ApiError(413, 'PAYLOAD_TOO_LARGE', 'too large'));
+
+    expect(message).toContain('大小上限');
+  });
+
+  it('其它错误返回 null，交给通用错误描述（不复制共享文案）', () => {
+    expect(downloadErrorMessage(new ApiError(404, 'NOT_FOUND', 'missing'))).toBeNull();
+    expect(downloadErrorMessage(new Error('boom'))).toBeNull();
+    expect(downloadErrorMessage(null)).toBeNull();
   });
 });

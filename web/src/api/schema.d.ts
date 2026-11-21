@@ -352,7 +352,7 @@ export interface paths {
          * 下载该版本的源包（受控，默认关闭；流式返回）
          * @description 前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、 全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、 目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、 包大小 ≤ YMM_PACKAGE_MAX_BYTES（默认 512 MiB）。 目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径）， 不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。 任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。 错误语义（对外契约）： - 不可见 / 未发布 / 来源不活跃一律 **404**（不可见即不存在，不泄露评审阶段）； - 下载未开启（全局开关或根级开关关闭、根已停用）一律 **403 DOWNLOAD_DISABLED**，
          *       语义是"这里不提供下载"，不是状态冲突；
-         *     - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**； - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。 HEAD 请求会与 GET 一样触发完整打包（Go 1.22+ 的 GET 路由同时匹配 HEAD）， 这是已知代价，暂不做额外优化。
+         *     - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**； - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。 HEAD 请求会与 GET 一样触发完整打包（Go 1.22+ 的 GET 路由同时匹配 HEAD）， 这是已知代价，暂不做额外优化；但 HEAD 只探活——它**不写** model.package_download 审计。 大小上限按**交付物**判定：估算计入每条目的 zip 结构开销（本地头 + 中央目录 + 两次名字）， 条目数上限 10000，且在写入过程中与收尾时各复查一次落盘字节，绝不交付超限包。
          */
         get: {
             parameters: {
@@ -368,7 +368,7 @@ export interface paths {
                 /** @description 源包字节流（单文件直传，或目录现场打包的 zip） */
                 200: {
                     headers: {
-                        /** @description attachment; filename="<safe name>" */
+                        /** @description 附件头，RFC 6266 双写法： `attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`。 中文模型名走 filename*（curl -OJ / 浏览器据此落成原名），旧客户端读 ASCII 兜底。 */
                         "Content-Disposition"?: string;
                         "X-Content-Type-Options"?: "nosniff";
                         "Cache-Control"?: "private, no-store";
@@ -408,7 +408,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description 源包超过 YMM_PACKAGE_MAX_BYTES，code = PAYLOAD_TOO_LARGE */
+                /** @description 源包（交付物）超过 YMM_PACKAGE_MAX_BYTES，或条目数超过上限（10000）， code = PAYLOAD_TOO_LARGE。两种原因的文案不同： - 体积超限："package exceeds the configured size limit"（调字节上限可解决）； - 条目数超限："package has too many entries"（调字节上限解决不了，需拆分来源）。 两者都与"请求体过大"区分（处置方向完全不同）。 */
                 413: {
                     headers: {
                         [name: string]: unknown;

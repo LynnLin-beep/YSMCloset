@@ -106,3 +106,61 @@ export function notesFieldError(error: unknown): string | null {
   // 契约里 notes 唯一的 422 原因是超长（maxLength 1000）；未知 reason 原样带上，便于排查。
   return reason === 'too long' || reason === undefined ? '备注最多 1000 个字符' : `备注不符合要求（${reason}）`;
 }
+
+/**
+ * 保存备注的响应是否还能写回详情状态。
+ *
+ * 三个条件缺一不可：
+ * - 响应确实属于发起保存的那个版本（`responseModelId`）；
+ * - 发起保存时所在版本仍是当前路由版本（用户没在保存途中切走）；
+ * - 发起保存的版本就是当前版本（同上，用入参显式表达，读代码的人不必回溯调用点）。
+ *
+ * 为什么必须判：PATCH 从发出到返回要跨一次网络往返，用户完全可能在这期间点开另一个版本。
+ * 若照写 `setDetail(next)`，旧版本的标题、版本高亮和下载目标会被拽回切走之前——
+ * 界面上看着"版本切回去了"，实际路由还停在新版本，点下载就下错包。
+ */
+export function shouldWriteBackSavedDetail(args: {
+  readonly savedForModelId: string;
+  readonly currentModelId: string | null;
+  readonly responseModelId: string;
+}): boolean {
+  return args.responseModelId === args.savedForModelId && args.currentModelId === args.savedForModelId;
+}
+
+/**
+ * 备注草稿的来源：有本地草稿用草稿，否则用服务端值。
+ *
+ * 草稿按 modelId 存，切走再切回不丢——用户常常是"去另一个版本对一下再回来接着写"，
+ * 每次都清空等同于让他重打一遍。
+ */
+export function resolveNotesDraft(
+  drafts: ReadonlyMap<string, string>,
+  modelId: string,
+  serverNotes: string | undefined,
+): string {
+  const draft = drafts.get(modelId);
+  if (draft !== undefined) {
+    return draft;
+  }
+  return serverNotes ?? '';
+}
+
+/**
+ * 下载失败时的专属文案；null 表示"没有专属说法，用通用错误描述"。
+ *
+ * 下载的 409/413 语义与其它端点不同（前者是"来源不可用"，后者是"包太大"），
+ * 通用文案会把它说成"数据已变化，请刷新"这类误导性提示。只在这里映射，
+ * 不去改共享的 describeError——那会影响审计、审核等所有页面。
+ */
+export function downloadErrorMessage(error: unknown): string | null {
+  if (!(error instanceof ApiError)) {
+    return null;
+  }
+  if (error.status === 409) {
+    return '来源不可用或已停用（SOURCE_UNAVAILABLE），暂时无法下载。';
+  }
+  if (error.status === 413) {
+    return '包超过大小上限（PAYLOAD_TOO_LARGE），请联系管理员调整上限。';
+  }
+  return null;
+}

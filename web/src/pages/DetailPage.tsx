@@ -13,10 +13,13 @@ import {
 } from '../components/ui';
 import {
   canEditNotes,
+  downloadErrorMessage,
   downloadState,
   notesFieldError,
   orderVersions,
   pickDefaultVersion,
+  resolveNotesDraft,
+  shouldWriteBackSavedDetail,
 } from '../features/detail/versions';
 import { ModelViewer } from '../viewer/ModelViewer';
 
@@ -47,8 +50,16 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
   // 下载开关只有发起请求才会知道（服务端不给能力字段）；先把按钮当可用渲染，
   // 收到 403 DOWNLOAD_DISABLED 后翻成 false，按钮随之隐藏。
   const [downloadEnabled, setDownloadEnabled] = useState(true);
-  const [downloadError, setDownloadError] = useState<unknown>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+
+  // 备注草稿按 modelId 存：切到别的版本再切回来，写了一半的备注还在（不做确认弹窗）。
+  const drafts = useRef(new Map<string, string>());
+  // 当前路由版本，用于判断"保存的响应回来时用户是否已经切走"（见 shouldWriteBackSavedDetail）。
+  const currentModelId = useRef(modelId);
+  useEffect(() => {
+    currentModelId.current = modelId;
+  }, [modelId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -70,10 +81,13 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
     return () => controller.abort();
   }, [modelId, reload, onSessionExpired]);
 
-  // 草稿跟随服务端值：(版本 ID, 备注) 一变就重置。换版本时避免把上一版本的备注写到新版本上；
-  // 412 刷新后这里会显示别人刚写的内容——"已刷新"提示的意义就是让用户看到事实，而不是保留旧草稿。
+  // 草稿按 modelId 取：有本地草稿就用它（切走再切回不丢），否则显示服务端值。换版本时不会把
+  // 上一版本的备注写到新版本上；412 刷新时那条草稿已被清掉，因此显示的是别人刚写的内容。
   useEffect(() => {
-    setNotesDraft(detail?.notes ?? '');
+    if (!detail) {
+      return;
+    }
+    setNotesDraft(resolveNotesDraft(drafts.current, detail.id, detail.notes));
   }, [detail?.id, detail?.notes]);
 
   // 只有"真的换了版本"才清提示。不能用 `[detail?.id]` 直接清：412 的处理先 setNotesError 再
@@ -89,6 +103,23 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
     setNotesError(null);
     setNotesNotice(null);
   }, [detail?.id]);
+
+  // 换版本 / 换来源根后重新给下载按钮一次机会：上一版的 403 DOWNLOAD_DISABLED 不能粘过来。
+  // 用 (版本 ID, 来源 ID) 当作用域而不是 [modelId]：换根不改 modelId 但会改 sourceId，
+  // 而 412 之后的重取只是同一作用域刷新，不该让刚收起的按钮又冒出来。
+  const downloadScope = useRef<string | null>(null);
+  useEffect(() => {
+    if (!detail) {
+      return;
+    }
+    const scope = `${detail.id}|${detail.sourceId}`;
+    if (downloadScope.current === scope) {
+      return;
+    }
+    downloadScope.current = scope;
+    setDownloadEnabled(true);
+    setDownloadError(null);
+  }, [detail?.id, detail?.sourceId]);
 
   const published = detail?.publishedRevision;
   const previewReason =
@@ -114,12 +145,24 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
     if (!detail || notesSaving) {
       return;
     }
+    const savedForModelId = detail.id;
     setNotesSaving(true);
     setNotesError(null);
     setNotesNotice(null);
     api
-      .patchModel(detail.id, { notes: notesDraft }, modelETag(detail.id, detail.rowVersion))
+      .patchModel(savedForModelId, { notes: notesDraft }, modelETag(savedForModelId, detail.rowVersion))
       .then((next) => {
+        // 响应回来时用户可能已经切到别的版本：写回会把标题/高亮/下载目标拽回旧版本。
+        if (
+          !shouldWriteBackSavedDetail({
+            savedForModelId,
+            currentModelId: currentModelId.current,
+            responseModelId: next.id,
+          })
+        ) {
+          return;
+        }
+        drafts.current.set(next.id, next.notes ?? '');
         setDetail(next);
         setNotesNotice('已保存');
       })
@@ -130,7 +173,8 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
             return;
           }
           if (cause.status === 412) {
-            // 乐观并发：别人先写成功了。刷新拿到新的 rowVersion，用户再决定是否重写。
+            // 乐观并发：别人先写成功了。清掉草稿再刷新，用户看到的是事实（别人写的内容）而不是自己那份。
+            drafts.current.delete(savedForModelId);
             setNotesError('已被其他人修改，已刷新');
             setReload((value) => value + 1);
             return;
@@ -165,7 +209,9 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
           setDownloadEnabled(false);
           return;
         }
-        setDownloadError(cause);
+        // 409 在这里的含义是"来源不可用"，413 是"包太大"；通用文案会说成"数据已变化，请刷新"，
+        // 对着下载按钮讲不通，所以在下载分支单独映射。
+        setDownloadError(downloadErrorMessage(cause) ?? describeError(cause));
       })
       .finally(() => setDownloading(false));
   };
@@ -204,7 +250,11 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
             {downloads === 'disabled' ? (
               <span className="muted small">只有已发布的版本可以下载源包；当前状态：{detail.state}。</span>
             ) : null}
-            {downloadError ? <ErrorBanner error={downloadError} /> : null}
+            {downloadError ? (
+              <p className="banner banner-error" role="alert">
+                {downloadError}
+              </p>
+            ) : null}
           </div>
 
           {versions.length > 1 ? (
@@ -246,7 +296,11 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
                   版本备注（典型内容：所需 YSM mod 版本）
                   <textarea
                     value={notesDraft}
-                    onChange={(event) => setNotesDraft(event.target.value)}
+                    onChange={(event) => {
+                      setNotesDraft(event.target.value);
+                      // 边打边记：切到别的版本再切回来时，草稿还在。
+                      drafts.current.set(detail.id, event.target.value);
+                    }}
                     maxLength={NOTES_MAX_LENGTH}
                     rows={3}
                     placeholder="例如：需要 YSM 2.5 及以上"
