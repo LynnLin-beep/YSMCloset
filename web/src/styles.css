@@ -902,3 +902,102 @@ legend {
 .audit-table tr:last-child td {
   border-bottom: none;
 }
+
+/* --- 版本选择与备注（Task 9） ---------------------------------------------
+   卡片上"共 N 个版本"、备注摘要，详情页的版本列表、备注编辑框与下载动作。
+   备注摘要一律单行截断：它是作者手写的短文本，展开会挤掉标签与能力徽标。 */
+
+.model-card-tags-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.badge-version {
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.model-card-notes {
+  margin: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.version-list {
+  list-style: none;
+  margin: 0.4rem 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.version-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: left;
+  background: var(--panel-2);
+}
+
+.version-item-current {
+  border-color: var(--accent);
+  /* 当前版本既可读又不可点：禁用态不要降透明度，否则"高亮"会变成"灰掉"。 */
+  opacity: 1;
+  cursor: default;
+}
+
+.version-label {
+  font-family: var(--mono);
+  font-size: 0.9rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.version-notes {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  align-items: stretch;
+}
+
+.notes-form textarea {
+  resize: vertical;
+}
+
+.notes-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.field-error {
+  margin: 0;
+  color: var(--bad);
+  font-size: 0.85rem;
+}
+
+.notes-readonly {
+  white-space: pre-wrap;
+  word-break: break-word;
+}

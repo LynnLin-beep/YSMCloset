@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent, t
 
 import { ApiError, api, isApiError } from '../api/client';
 import { CapabilityBadges, Empty, ErrorBanner, Loading, TagChips, formatTime } from '../components/ui';
+import { versionCountLabel } from '../features/detail/versions';
 import {
   TAG_TYPES,
   initialSearchState,
@@ -248,24 +249,38 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
           ) : null}
 
           <ul className="model-list">
-            {state.items.map((model) => (
-              <li key={model.id}>
-                <button type="button" className="model-card" onClick={() => onOpenModel(model.id)}>
-                  <div className="model-card-head">
-                    <h3>{model.displayName || '（未命名模型）'}</h3>
-                    <span className={`state state-${model.state}`}>{model.state}</span>
-                  </div>
-                  <CapabilityBadges capability={model.capability} />
-                  <TagChips tags={model.tags} />
-                  <div className="model-card-foot">
-                    <span className="muted small">更新于 {formatTime(model.updatedAt)}</span>
-                    {model.previewUnavailableReason ? (
-                      <span className="muted small">预览：{model.previewUnavailableReason}</span>
+            {state.items.map((model) => {
+              // 一行代表一个模型（按组收敛），版本数 > 1 才提"共 N 个版本"。
+              const versionBadge = versionCountLabel(model.versionCount);
+              const notes = model.notes?.trim() ?? '';
+              return (
+                <li key={model.id}>
+                  <button type="button" className="model-card" onClick={() => onOpenModel(model.id)}>
+                    <div className="model-card-head">
+                      <h3>{model.displayName || '（未命名模型）'}</h3>
+                      <span className="model-card-tags-inline">
+                        {versionBadge ? <span className="badge badge-version">{versionBadge}</span> : null}
+                        <span className={`state state-${model.state}`}>{model.state}</span>
+                      </span>
+                    </div>
+                    <CapabilityBadges capability={model.capability} />
+                    {notes ? (
+                      // 视觉上一行截断，全文放 title：备注是作者手写的短文本，展开按钮不值当。
+                      <p className="model-card-notes muted small" title={model.notes}>
+                        {notes}
+                      </p>
                     ) : null}
-                  </div>
-                </button>
-              </li>
-            ))}
+                    <TagChips tags={model.tags} />
+                    <div className="model-card-foot">
+                      <span className="muted small">更新于 {formatTime(model.updatedAt)}</span>
+                      {model.previewUnavailableReason ? (
+                        <span className="muted small">预览：{model.previewUnavailableReason}</span>
+                      ) : null}
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
 
           <div className="pager">

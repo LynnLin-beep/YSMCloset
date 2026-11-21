@@ -17,6 +17,8 @@ import {
 type SearchPage = components['schemas']['SearchPage'];
 type ModelSummary = components['schemas']['ModelSummary'];
 
+// 版本分组字段（groupKey/groupTitle/versionLabel/versionSort/versionCount）在 OpenAPI 里是
+// ModelSummary 的必填项：重新生成 schema.d.ts 后这里必须补齐，否则 build 的 tsc 阶段会失败。
 const model = (id: string): ModelSummary => ({
   id,
   displayName: `模型 ${id}`,
@@ -25,6 +27,11 @@ const model = (id: string): ModelSummary => ({
   updatedAt: '2026-11-18T00:00:00Z',
   tags: [],
   capability: { indexed: 'ok', static: 'ok', wheel: 'ok' },
+  groupKey: `模型 ${id}`,
+  groupTitle: `模型 ${id}`,
+  versionLabel: '',
+  versionSort: 0,
+  versionCount: 1,
 });
 
 const page = (ids: string[], nextCursor?: string): SearchPage => ({

@@ -9,6 +9,7 @@
  */
 
 import type { components } from './schema';
+import { parseAttachmentFilename } from './package';
 import { parsePreviewIR, type PreviewIR } from '../viewer/ir';
 import type { FacetSelection } from '../features/search/facets';
 import { buildSearchParams } from '../features/search/facets';
@@ -16,6 +17,8 @@ import { buildSearchParams } from '../features/search/facets';
 export type Account = components['schemas']['Account'];
 export type ModelSummary = components['schemas']['ModelSummary'];
 export type ModelDetail = components['schemas']['ModelDetail'];
+export type ModelVersion = components['schemas']['ModelVersion'];
+export type ModelVersionList = components['schemas']['ModelVersionList'];
 export type SearchPage = components['schemas']['SearchPage'];
 export type TagSuggestion = components['schemas']['TagSuggestion'];
 export type Tag = components['schemas']['Tag'];
@@ -93,6 +96,13 @@ export interface RequestOptions {
   readonly accept?: string;
 }
 
+/** 源包下载结果：字节、浏览器应使用的文件名（已解转义）、字节数。 */
+export interface PackageDownload {
+  readonly blob: Blob;
+  readonly filename: string;
+  readonly size: number;
+}
+
 async function request<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
   const headers = new Headers();
   headers.set('Accept', options.accept ?? 'application/json');
@@ -123,29 +133,40 @@ async function request<T>(method: string, path: string, options: RequestOptions 
   if (response.status === 204) {
     return undefined as T;
   }
-  const text = await response.text();
   if (!response.ok) {
-    let code = `HTTP_${response.status}`;
-    let message = response.statusText || '请求失败';
-    let requestId = response.headers.get('X-Request-Id') ?? '';
-    let details: components['schemas']['Error']['details'];
-    if (text.length > 0) {
-      try {
-        const parsed = JSON.parse(text) as Partial<components['schemas']['Error']>;
-        if (typeof parsed.code === 'string') code = parsed.code;
-        if (typeof parsed.message === 'string') message = parsed.message;
-        if (typeof parsed.requestId === 'string') requestId = parsed.requestId;
-        details = parsed.details;
-      } catch {
-        // 非 JSON 错误体：保留状态码信息，不回显原始文本（可能含服务端内部信息）。
-      }
-    }
-    throw new ApiError(response.status, code, message, requestId, details);
+    throw await toApiError(response);
   }
+  const text = await response.text();
   if (text.length === 0) {
     return undefined as T;
   }
   return JSON.parse(text) as T;
+}
+
+/**
+ * 把失败响应规约成 ApiError（含服务端的 code 与字段级 details）。
+ *
+ * 抽出来是因为下载端点走的是流式响应，不能用上面的 `request<T>`（它会把整包读成文本）。
+ * 两端必须给出同形的错误对象，否则 UI 里"403 DOWNLOAD_DISABLED"的判定会各写一套。
+ */
+async function toApiError(response: Response): Promise<ApiError> {
+  let code = `HTTP_${response.status}`;
+  let message = response.statusText || '请求失败';
+  let requestId = response.headers.get('X-Request-Id') ?? '';
+  let details: components['schemas']['Error']['details'];
+  const text = await response.text().catch(() => '');
+  if (text.length > 0) {
+    try {
+      const parsed = JSON.parse(text) as Partial<components['schemas']['Error']>;
+      if (typeof parsed.code === 'string') code = parsed.code;
+      if (typeof parsed.message === 'string') message = parsed.message;
+      if (typeof parsed.requestId === 'string') requestId = parsed.requestId;
+      details = parsed.details;
+    } catch {
+      // 非 JSON 错误体：保留状态码信息，不回显原始文本（可能含服务端内部信息）。
+    }
+  }
+  return new ApiError(response.status, code, message, requestId, details);
 }
 
 /** 登录前置：允许服务端在任何 GET 响应上种下 CSRF 双提交 Cookie。 */
@@ -213,6 +234,32 @@ export const api = {
 
   async patchModel(id: string, patch: PatchRequest, ifMatch: string): Promise<ModelDetail> {
     return request<ModelDetail>('PATCH', `/models/${encodeURIComponent(id)}`, { body: patch, ifMatch });
+  },
+
+  /**
+   * 下载该版本的源包（受控端点）。
+   *
+   * 走 fetch 而不是 `window.location`/裸 `<a href>`：只有拿到响应状态才能把
+   * 403 `DOWNLOAD_DISABLED`（本机不提供下载）与真下载区分开——否则浏览器会把
+   * 错误 JSON 当文件存下来，用户得到一个打不开的"压缩包"。
+   * 代价是整包进内存后转 blob：服务端已用 PackageMaxBytes（默认 512 MiB）封顶，
+   * 这里不再重复拦，但也不再像流式那样立刻落盘。
+   */
+  async downloadPackage(id: string): Promise<PackageDownload> {
+    const response = await fetch(`${API_BASE}/models/${encodeURIComponent(id)}/package`, {
+      method: 'GET',
+      headers: { Accept: 'application/octet-stream' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+    });
+    if (!response.ok) {
+      throw await toApiError(response);
+    }
+    const blob = await response.blob();
+    // 服务端名字经过 url.PathEscape；解析失败时用模型 ID 兜底（不臆造扩展名）。
+    const filename = parseAttachmentFilename(response.headers.get('Content-Disposition')) ?? id;
+    return { blob, filename, size: blob.size };
   },
 
   async bulkTag(body: BulkTagRequest): Promise<BulkTagResult> {

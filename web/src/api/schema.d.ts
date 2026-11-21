@@ -140,6 +140,8 @@ export interface paths {
                     tag?: string[];
                     cursor?: string;
                     limit?: number;
+                    /** @description 是否按模型组收敛。默认 true：同一模型（由归一名称决定）的多个版本只返回一条， 代表版本按 version_sort DESC, updated_at DESC, id ASC 选出；条数语义与旧版本不同。 传 false 时逐版本返回（旧行为，供脚本与旧前端使用）：此时 versionCount 恒为 1， 且分面只统计每个版本自己身上的标签。非法值返回 422。 */
+                    grouped?: boolean;
                 };
                 header?: never;
                 path?: never;
@@ -290,6 +292,139 @@ export interface paths {
                 422: components["responses"]["ValidationFailed"];
             };
         };
+        trace?: never;
+    };
+    "/models/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * 同组可见版本列表（版本号降序，含 isCurrent）
+         * @description 返回与 {id} 同组的**当前主体可见**版本，按 version_sort DESC, updated_at DESC, id ASC 排序（1.10 排在 1.9 之前）。不可见版本不出现——与详情一致：不可见即不存在。 {id} 自身不可见时返回 404（不泄露存在性）。isCurrent 标的是请求里的这个版本， 不是最新版本。
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 版本列表（空集合为 []） */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ModelVersionList"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/{id}/package": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * 下载该版本的源包（受控，默认关闭；流式返回）
+         * @description 前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、 全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、 目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、 包大小 ≤ YMM_PACKAGE_MAX_BYTES（默认 512 MiB）。 目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径）， 不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。 任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。 错误语义（对外契约）： - 不可见 / 未发布 / 来源不活跃一律 **404**（不可见即不存在，不泄露评审阶段）； - 下载未开启（全局开关或根级开关关闭、根已停用）一律 **403 DOWNLOAD_DISABLED**，
+         *       语义是"这里不提供下载"，不是状态冲突；
+         *     - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**； - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。 HEAD 请求会与 GET 一样触发完整打包（Go 1.22+ 的 GET 路由同时匹配 HEAD）， 这是已知代价，暂不做额外优化。
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 源包字节流（单文件直传，或目录现场打包的 zip） */
+                200: {
+                    headers: {
+                        /** @description attachment; filename="<safe name>" */
+                        "Content-Disposition"?: string;
+                        "X-Content-Type-Options"?: "nosniff";
+                        "Cache-Control"?: "private, no-store";
+                        /** @description 精确字节数（目录包为打包后的 zip 大小） */
+                        "Content-Length"?: number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/octet-stream": string;
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                /** @description 下载未开启（全局开关关闭、根级开关 roots.download_enabled 关闭、或根已停用）， code = DOWNLOAD_DISABLED。语义是"这里不提供下载"，不是状态冲突。 */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description 不可见、不存在、未发布或来源不活跃（与"不存在"同形）， 或目标路径未通过路径守卫（根外、符号链接、非普通文件或目录、目标消失） */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description 源状态不可用（版本未发布 / 来源非 active），code = SOURCE_UNAVAILABLE。 当前可见性谓词（published + 来源 active + ACL）已把这两项折进可见性， 因此对现有适配器实际表现为 404；保留此码给只做 ACL 判定的适配器， 用例层（app.OpenPackage）仍按此语义返回。 */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description 源包超过 YMM_PACKAGE_MAX_BYTES，code = PAYLOAD_TOO_LARGE */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/models/bulk-tag": {
@@ -682,7 +817,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** 变更根目录可信标记（安全相关，写审计） */
+        /**
+         * 变更根目录设置（可信标记 / 文件名同步 / 下载开关；均写审计）
+         * @description 三个字段都可选但至少要给一个；同时给多个就都改，各自写一条审计 （root.trust / root.filename_tags / root.download_enabled）。
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -695,7 +833,10 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        trusted: boolean;
+                        trusted?: boolean;
+                        filenameTags?: boolean;
+                        /** @description 该根的原包下载开关（默认 true = 不额外限制） */
+                        downloadEnabled?: boolean;
                     };
                 };
             };
@@ -707,8 +848,10 @@ export interface paths {
                     };
                     content?: never;
                 };
+                401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
+                413: components["responses"]["PayloadTooLarge"];
                 422: components["responses"]["ValidationFailed"];
             };
         };
@@ -1057,6 +1200,215 @@ export interface paths {
             };
         };
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/model-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * 模型组列表（同一模型的多个版本，仅管理员）
+         * @description 与 /admin/groups（ACL 用户组）是两种资源。该视图不做可见性收敛： memberCount 是组内全部成员数，因此仅管理员可用；编辑者需要的版本信息走 GET /models/{id}/versions（那条按可见性裁剪）。
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 组列表（空集合为 []） */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ModelGroup"][];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/model-groups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** 改组标题（成功后 manual=1，自动分组不再覆盖） */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @description 空白视为非法；首尾空白会被裁掉 */
+                        title: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description 已更新 */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                413: components["responses"]["PayloadTooLarge"];
+                422: components["responses"]["ValidationFailed"];
+            };
+        };
+        trace?: never;
+    };
+    "/admin/model-groups/{id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工并入（置 group_locked，此后自动分组不再改归属）
+         * @description 目标模型必须逐个对调用方可见，否则 404（不泄露存在性）。并入后同组出现相同 versionLabel 时返回 409 DUPLICATE_VERSION 且不写入；空数组是合法的空操作。
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ModelGroupMembersRequest"];
+                };
+            };
+            responses: {
+                /** @description 已并入 */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description 并入后同组出现相同版本号（DUPLICATE_VERSION） */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                413: components["responses"]["PayloadTooLarge"];
+                422: components["responses"]["ValidationFailed"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/admin/model-groups/{id}/split": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 人工拆出到新组（新组标题 = 原标题 + "（拆分）"）
+         * @description 要拆出的模型必须**是该组当前成员**；不在组内时返回 409 CONFLICT （模型存在且可见，只是成员关系不成立）。拆出后成员同样置 group_locked。
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ModelGroupMembersRequest"];
+                };
+            };
+            responses: {
+                /** @description 已拆出 */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description 请求的成员关系不成立（CONFLICT） */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                413: components["responses"]["PayloadTooLarge"];
+                422: components["responses"]["ValidationFailed"];
+            };
+        };
         delete?: never;
         options?: never;
         head?: never;
@@ -1484,6 +1836,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/admin/roots/{id}/filename-sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 执行一次文件名 ↔ 自定义标签同步（默认预演；apply=true 才改文件） */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /**
+                         * @description true 时才会重命名源文件；默认只报告
+                         * @default false
+                         */
+                        apply?: boolean;
+                    };
+                };
+            };
+            responses: {
+                /** @description 同步报告（逐条，含跳过原因） */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["FilenameSyncReport"];
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                422: components["responses"]["ValidationFailed"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1531,6 +1936,18 @@ export interface components {
             tags: components["schemas"]["Tag"][];
             capability: components["schemas"]["CapabilitySet"];
             previewUnavailableReason?: string;
+            /** @description 组键（归一后的名称）；未分组时为 model:<id>，读路径上自成一组的语义与 SQL 一致 */
+            groupKey: string;
+            /** @description 组标题（组内最早出现的原文写法，保留大小写）；未分组时等于 displayName */
+            groupTitle: string;
+            /** @description 版本号原文（如 1.0、v2）；空串表示该模型没有版本词元 */
+            versionLabel: string;
+            /** @description 版本号数值排序键（major*1e12+minor*1e6+patch；无版本号 = 0）。必须用数值键：1.10 > 1.9 */
+            versionSort: number;
+            /** @description 本行代表的版本数。默认（按组收敛）是组内**当前主体可见**版本数； grouped=false 时恒为 1（该字段的语义是"这一行代表几个版本"） */
+            versionCount: number;
+            /** @description 版本备注（如所需 YSM mod 版本）；不参与检索权重与权限 */
+            notes?: string;
         };
         RevisionSummary: {
             id: string;
@@ -1558,6 +1975,46 @@ export interface components {
             formatFamily?: string;
             formatVersion?: string;
             diagnostics?: components["schemas"]["Diagnostic"][];
+            /** @description 所属组的展示信息；未分组时缺省 */
+            group?: components["schemas"]["ModelGroup"];
+            /** @description 同组当前主体可见版本（与 GET /models/{id}/versions 同构，含正文这一条） */
+            versions?: components["schemas"]["ModelVersion"][];
+        };
+        ModelVersion: {
+            /** @description 版本行的模型 ID；选版本后用它取预览/下载 */
+            modelId: string;
+            /** @description 版本号原文；空串表示未标版本 */
+            versionLabel: string;
+            /** @description 数值排序键（降序 = 从新到旧） */
+            versionSort: number;
+            state: components["schemas"]["ModelState"];
+            capability: components["schemas"]["CapabilitySet"];
+            previewUnavailableReason?: string;
+            /** @description 该版本的备注 */
+            notes?: string;
+            /** @description 是否为请求里的入口版本（不是"最新版本"）：UI 用它高亮当前行 */
+            isCurrent: boolean;
+        };
+        ModelVersionList: {
+            items: components["schemas"]["ModelVersion"][];
+        };
+        ModelGroup: {
+            /** @description 模型组 ID（不是 ACL 用户组的 groupId） */
+            id: string;
+            /** @description 组键（归一后），组内唯一 */
+            groupKey: string;
+            /** @description 组标题（默认取组内最早的原文写法） */
+            title: string;
+            /** @description 人工改名过；true 时自动分组不再覆盖 title */
+            manual: boolean;
+            /** @description 组内全部成员数（不按可见性收敛；仅管理端视图） */
+            memberCount: number;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        ModelGroupMembersRequest: {
+            /** @description 要并入/拆出的模型（版本）ID。空数组是合法的空操作；null 与缺失同样返回 422（不接受 null 数组——那通常是客户端把 nil slice 序列化出来的，放行会 静默变成"什么都没做"）。 */
+            modelIds: string[];
         };
         FacetCount: {
             tagId: string;
@@ -1583,6 +2040,8 @@ export interface components {
             displayName?: string;
             addTags?: string[];
             removeTags?: string[];
+            /** @description 版本备注（按版本记录，典型内容如所需 YSM mod 版本）。空串 = 清空，缺省 = 不改动； 超过 1000 字符返回 422。写入成功的审计动作是 model.notes_update。 */
+            notes?: string;
         };
         BulkTagRequest: {
             items: {
@@ -1624,6 +2083,10 @@ export interface components {
             enabled: boolean;
             /** @description 管理员声明的可信根；true 时允许无沙箱解码 */
             trusted: boolean;
+            /** @description 是否参与「文件名 ↔ 自定义标签」双向同步（会重命名用户文件，默认 false） */
+            filenameTags: boolean;
+            /** @description 该根是否允许下载原包（全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 之外的第二道收紧， 默认 true = 不额外限制）。两处都允许才放行；关闭任一处即收紧。 */
+            downloadEnabled: boolean;
             /** Format: date-time */
             createdAt: string;
         };
@@ -1685,6 +2148,29 @@ export interface components {
             tagId: string;
             affectedCount: number;
             visibleToCaller: number;
+        };
+        FilenameSyncReport: {
+            rootId: string;
+            apply: boolean;
+            scanned: number;
+            tagged: number;
+            renamed: number;
+            skipped: number;
+            entries: components["schemas"]["FilenameSyncEntry"][];
+            diagnostics?: components["schemas"]["Diagnostic"][];
+        };
+        FilenameSyncEntry: {
+            sourceId: string;
+            modelId?: string;
+            oldRelPath: string;
+            newRelPath?: string;
+            createdTags?: string[];
+            attachedTags?: string[];
+            detachedTags?: string[];
+            renamed: boolean;
+            /** @enum {string} */
+            reason: "UNCHANGED" | "TAGGED" | "RENAMED" | "DISABLED" | "NO_MODEL" | "INVALID_NAME" | "TOO_MANY_TOKENS" | "TARGET_EXISTS" | "WRITE_DENIED" | "RENAME_FAILED" | "PERSIST_FAILED";
+            detail?: string;
         };
         PreviewBinding: {
             id: string;
@@ -1771,6 +2257,15 @@ export interface components {
         };
         /** @description 超出速率 */
         RateLimited: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description 请求体超过上限（当前实现是 1 MiB，由 MaxBodyBytes 决定），或要产出的数据 超过配置上限（下载包）。两者对外同形：413 + PAYLOAD_TOO_LARGE。 */
+        PayloadTooLarge: {
             headers: {
                 [name: string]: unknown;
             };

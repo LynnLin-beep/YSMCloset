@@ -143,6 +143,8 @@ export function App(): ReactNode {
         {route.name === 'detail' ? (
           <DetailPage
             modelId={route.modelId}
+            role={account.user.role}
+            onSelectVersion={(modelId) => setRoute({ name: 'detail', modelId })}
             onBack={() => setRoute({ name: 'search' })}
             onSessionExpired={handleSessionExpired}
           />
