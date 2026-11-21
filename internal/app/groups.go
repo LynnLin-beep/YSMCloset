@@ -5,7 +5,9 @@ package app
 // 权限与错误口径（裁决 2/3/4）：
 //   - 组操作要求编辑者及以上，否则 domain.ErrForbidden（403）；
 //   - 组不存在、或组内成员对主体**全不可见** → domain.ErrNotFound（404，不泄露存在性）；
-//   - 并入后组内出现相同 version_label → domain.ErrConflict（对外 409 DUPLICATE_VERSION）；
+//   - 并入后组内出现相同 version_label → 与**可见**成员重复时 domain.ErrDuplicateVersion
+//     （对外 409 DUPLICATE_VERSION）；只与**不可见**成员重复时通用 domain.ErrConflict
+//     （对外 409 CONFLICT，不透露冲突标签，见 rejectDuplicateVersionLabels）；
 //   - 人工并入/拆出一律写 models.group_locked=1，此后 ingest 的自动分组不再改归属。
 //
 // 组只做展示收敛与选择入口，永不下放权限：这里所有"能不能做"的判定都基于
@@ -278,7 +280,20 @@ func (a *App) requireVisibleModels(ctx context.Context, tx Tx, p domain.Principa
 	return nil
 }
 
-// rejectDuplicateVersionLabels 在写入前拦下"并入后同组版本号重复"（→ 409 DUPLICATE_VERSION）。
+// rejectDuplicateVersionLabels 在写入前拦下"并入后同组版本号重复"（两条出口，见下）。
+//
+// 为什么分两级：members 是**全量**组员（GroupRepo.Members 是管理端视图，不做可见性
+// 收敛）。如果一律回 DUPLICATE_VERSION，编辑者只要拿一个版本号去并入并收到这个码，
+// 就能确认"某个我看不见的成员占了这个版本号"——重复版本号校验会变成隐藏成员的预言机。
+// 因此：
+//   - 与**可见**成员重复 → domain.ErrDuplicateVersion（对外 409 DUPLICATE_VERSION，
+//     前端处置不变：先改版本号再并）；
+//   - 只与**不可见**成员重复 → domain.ErrConflict（对外通用 409 CONFLICT，
+//     既不透露是哪个标签，也不透露隐藏成员存在）。
+//
+// 可见集用 ModelRepo.Versions 取（与详情/版本列表同一套 visibleClause），而不是逐个
+// 调 Authorizer.Visible：后者只判 ACL，不看发布状态与来源状态，两套口径混用会在
+// "用户看不到、校验却当成可见"的边界上分叉。
 //
 // 只比较**非空** version_label：空串表示"未标版本"，同一组出现多个未标版本是正常形态
 // （ADR 0003 §2.2：纯编号/无版本词元的素材不退化成版本号）。
@@ -288,13 +303,45 @@ func (a *App) rejectDuplicateVersionLabels(ctx context.Context, tx Tx, vis domai
 	for _, id := range incoming {
 		incomingSet[id] = true
 	}
-	seen := make(map[string]domain.ModelID, len(members)+len(incoming))
+
+	// full 是**全量**组员的版本号（用于识别"只与隐藏成员重复"）；
+	// visible 是其中当前主体真正能看见的那些（用于保留 DUPLICATE_VERSION 的 UX）。
+	full := make(map[string]bool, len(members))
 	for _, m := range members {
 		if incomingSet[m.ID] || m.VersionLabel == "" {
 			continue
 		}
-		seen[m.VersionLabel] = m.ID
+		full[m.VersionLabel] = true
 	}
+	visible := make(map[string]bool, len(full))
+	if len(full) > 0 {
+		// loadVisibleGroup 已保证组里至少有一个可见成员（或组为空）；逐个试是因为
+		// 成员列表可能先给出被 ACL 挡掉的版本，对它们 Versions 返回空集。
+		// 组的大小是"一个模型的版本数"量级，这里不做额外的批量端口。
+		for _, m := range members {
+			if incomingSet[m.ID] {
+				continue
+			}
+			versions, err := tx.Models().Versions(ctx, vis, m.ID)
+			if err != nil {
+				return err
+			}
+			if len(versions) == 0 {
+				continue
+			}
+			for _, v := range versions {
+				if incomingSet[v.ModelID] || v.VersionLabel == "" {
+					continue
+				}
+				visible[v.VersionLabel] = true
+			}
+			break
+		}
+	}
+
+	// 待并入成员之间也要判重：它们对主体都可见（requireVisibleModels 已保证），
+	// 所以互相重复仍是 DUPLICATE_VERSION。
+	seenIncoming := make(map[string]domain.ModelID, len(incoming))
 	for _, id := range incoming {
 		label, err := versionLabelOf(ctx, tx, vis, id)
 		if err != nil {
@@ -303,14 +350,18 @@ func (a *App) rejectDuplicateVersionLabels(ctx context.Context, tx Tx, vis domai
 		if label == "" {
 			continue
 		}
-		if _, ok := seen[label]; ok {
-			// 不把冲突双方写进错误串：细节留给管理端自己看列表（避免错误体里带出
-			// 不可见模型的 ID）。返回专用哨兵而不是通用 ErrConflict：
-			// 对外码要能区分"改版本号重试"与"刷新再看"（domain.ErrDuplicateVersion
-			// 内部包了一层 ErrConflict，不关心细分码的调用方仍按 409 处理）。
+		if visible[label] {
 			return domain.ErrDuplicateVersion
 		}
-		seen[label] = id
+		if _, ok := seenIncoming[label]; ok {
+			return domain.ErrDuplicateVersion
+		}
+		if full[label] {
+			// 只与不可见成员重复：必须拒绝，但不能给出"版本号重复"的具体码，
+			// 否则响应本身就成了隐藏版本号的预言机。
+			return domain.ErrConflict
+		}
+		seenIncoming[label] = id
 	}
 	return nil
 }

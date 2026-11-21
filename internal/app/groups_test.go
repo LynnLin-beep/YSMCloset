@@ -5,8 +5,9 @@ package app
 // 口径（裁决照抄）：
 //   - 组操作要求编辑者及以上 → domain.ErrForbidden；
 //   - 组不存在、或组内成员对主体全不可见 → domain.ErrNotFound（不泄露存在性）；
-//   - 并入后同组出现相同 version_label → domain.ErrConflict（对外 409 DUPLICATE_VERSION），
-//     且**不写库**；
+//   - 并入后同组出现相同 version_label：与可见成员重复 → domain.ErrDuplicateVersion
+//     （对外 409 DUPLICATE_VERSION），只与不可见成员重复 → 通用 domain.ErrConflict
+//     （对外 409 CONFLICT，不透露冲突标签），两者都**不写库**；
 //   - 人工并入/拆出都置 models.group_locked=1；
 //   - 拆出的新组标题 = 原组标题 + "（拆分）"；
 //   - 审计 group.merge / group.split / group.rename，detail 含组 id 与成员数。
@@ -150,8 +151,44 @@ func TestMergeGroupDuplicateVersionConflict(t *testing.T) {
 	ta.models.byID["mdl-rin-20"].versionLabel = "1.0"
 
 	err := ta.MergeGroup(t.Context(), userEditor, miku, []domain.ModelID{"mdl-rin-20"})
+	// 与**可见**成员重复：保留专用哨兵，前端处置仍是"先改版本号再并"。
+	if !errors.Is(err, domain.ErrDuplicateVersion) {
+		t.Fatalf("err = %v, want domain.ErrDuplicateVersion（与可见成员重复）", err)
+	}
+	if len(ta.groups.assigns) != 0 {
+		t.Fatalf("冲突时不得写库: %v", ta.groups.assigns)
+	}
+	if _, ok := ta.audit.find("group.merge"); ok {
+		t.Fatalf("冲突时不得写审计: %v", ta.audit.actions())
+	}
+}
+
+// TestMergeGroupHiddenDuplicateVersionIsGenericConflict 锁定"重复版本号"校验不能当预言机用。
+//
+// 为什么：全量组员里可能有不被当前主体看见的版本。如果它也用专用哨兵，编辑者只要
+// 尝试并入一个版本号并收到 409 DUPLICATE_VERSION，就能确认"某个我看不见的成员占了
+// 这个版本号"——这是一条 ACL 侧信道。裁决：只与不可见成员重复 → 通用 ErrConflict
+// （对外 409 CONFLICT），既拒绝写入，也不透露是哪个标签冲突。
+func TestMergeGroupHiddenDuplicateVersionIsGenericConflict(t *testing.T) {
+	ta, miku, _ := seedTwoGroups(t)
+	// miku 组里加一个**不可见**成员，版本号 2.0；把要并入的 rin 2.0 改成同一个号。
+	ta.models.add(&fakeModel{
+		id: "mdl-miku-hidden", displayName: "Miku 2.0 (hidden)", state: domain.ModelPublished,
+		versionLabel: "2.0", versionSort: versionSort(2, 0, 0),
+		updatedAt: fixedNow, rowVersion: 1, groupID: miku,
+		restricted: true, allowedGroups: []domain.GroupID{"grp-other"},
+	})
+	ta.models.byID["mdl-rin-20"].versionLabel = "2.0"
+
+	err := ta.MergeGroup(t.Context(), userEditor, miku, []domain.ModelID{"mdl-rin-20"})
 	if !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("err = %v, want domain.ErrConflict（同组重复版本号）", err)
+		t.Fatalf("err = %v, want domain.ErrConflict", err)
+	}
+	if errors.Is(err, domain.ErrDuplicateVersion) {
+		t.Fatalf("err = %v；只与不可见成员重复时不得返回 DUPLICATE_VERSION（会泄露隐藏成员用了哪个版本号）", err)
+	}
+	if strings.Contains(err.Error(), "2.0") {
+		t.Fatalf("错误串泄露了版本号: %q", err.Error())
 	}
 	if len(ta.groups.assigns) != 0 {
 		t.Fatalf("冲突时不得写库: %v", ta.groups.assigns)

@@ -124,7 +124,8 @@ func (a *App) Suggest(ctx context.Context, p domain.Principal, prefix string, ty
 // 详情同时填充同组可见版本（设计稿 §5.2）：版本下拉要能直接渲染，不能要求
 // 客户端再发一次 GET /models/{id}/versions；两边都用适配器的同一个 Versions
 // （同一次"可见性先于收敛"），因此 versions[] 与 /versions 端点必然同构。
-// 这里在 Detail 之后直接取版本，避免为了复用再查一次 Detail。
+// 这里用 fillDetailVersions 填充（PATCH 的响应复用同一段，保证两边同构），
+// 避免为了复用再查一次 Detail。
 func (a *App) ModelDetail(ctx context.Context, p domain.Principal, id domain.ModelID) (*domain.ModelDetail, error) {
 	var out *domain.ModelDetail
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
@@ -136,12 +137,9 @@ func (a *App) ModelDetail(ctx context.Context, p domain.Principal, id domain.Mod
 		if err != nil {
 			return err
 		}
-		// Detail 已确认目标对主体可见，这里直接取同组版本（不可见版本不会出现）。
-		versions, err := tx.Models().Versions(ctx, vis, id)
-		if err != nil {
+		if err := a.fillDetailVersions(ctx, tx, vis, d); err != nil {
 			return err
 		}
-		d.Versions = versions
 		out = d
 		return nil
 	})
@@ -149,6 +147,32 @@ func (a *App) ModelDetail(ctx context.Context, p domain.Principal, id domain.Mod
 		return nil, err
 	}
 	return out, nil
+}
+
+// fillDetailVersions 用**同一段逻辑**填充详情的同组可见版本，并把组计数收敛到可见口径。
+//
+// 为什么必须抽成一段而不是 GET/PATCH 各写一遍：
+//   - 两个端点返回的是同一个 domain.ModelDetail，前端保存备注成功后直接
+//     setDetail(next)。适配器的 Detail **不填** Versions（字段 omitempty），
+//     只要有一条路径漏填，版本下拉就会在"保存成功"的那一刻消失；
+//   - 两处复用同一函数，才能保证响应逐字段同构（而不是"数量碰巧一样"）。
+//
+// 为什么组计数要用 VersionCount 覆盖：detail.Group 来自 GroupRepo.Get，它的
+// MemberCount 是组内**全量**成员数（管理视图口径）。详情是给普通读者看的：
+// 组里实际有 3 个版本、其中 1 个被 ACL 挡掉时，若 memberCount 仍是 3，读者就能
+// 据此确认"还有一个我看不见的版本"——这是一条 ACL 侧信道。这里直接复用适配器
+// 已算好的 VersionCount（与版本列表同一次可见性判定），不再单独计数，避免两个
+// 数字互相矛盾。
+func (a *App) fillDetailVersions(ctx context.Context, tx Tx, vis domain.VisibilityFilter, d *domain.ModelDetail) error {
+	versions, err := tx.Models().Versions(ctx, vis, d.ID)
+	if err != nil {
+		return err
+	}
+	d.Versions = versions
+	if d.Group != nil {
+		d.Group.MemberCount = d.VersionCount
+	}
+	return nil
 }
 
 // PatchModel 编辑普通字段。校验顺序：404 → 403 → 412 → 422。
@@ -196,8 +220,17 @@ func (a *App) PatchModel(ctx context.Context, p domain.Principal, id domain.Mode
 		if err != nil {
 			return err
 		}
-		out, err = tx.Models().Detail(ctx, vis, updated.ID)
-		return err
+		d, err := tx.Models().Detail(ctx, vis, updated.ID)
+		if err != nil {
+			return err
+		}
+		// 与 GET 详情走同一段填充：否则 PATCH 的响应缺 versions（omitempty），
+		// 前端保存成功后 setDetail(next) 会把版本面板清空。
+		if err := a.fillDetailVersions(ctx, tx, vis, d); err != nil {
+			return err
+		}
+		out = d
+		return nil
 	})
 	if err != nil {
 		return nil, err

@@ -442,6 +442,24 @@ func TestVersioning(t *testing.T) {
 			}
 		}
 
+		// 详情里的组计数必须是**可见**版本数：组里实际有 3 个版本、其中 1 个被 ACL 挡掉，
+		// 若 group.memberCount 仍是全量的 3，读者就能据此确认"还有一个我看不见的版本"
+		// （versionCount=2 但 memberCount=3 是自相矛盾且会泄露的）。两个数必须同源。
+		detail := modelDetailOf(t, admin, set.byLabel["1.10"])
+		if detail.VersionCount != 2 {
+			t.Fatalf("详情 versionCount=%d want 2（不可见版本不计数）", detail.VersionCount)
+		}
+		if detail.Group == nil {
+			t.Fatalf("详情缺少 group（want 标题 %q 的组）", "模型")
+		}
+		if detail.Group.MemberCount != 2 {
+			t.Fatalf("详情 group.memberCount=%d want 2（与 versionCount 同源；组内全量成员是 3）",
+				detail.Group.MemberCount)
+		}
+		if len(detail.Versions) != 2 {
+			t.Fatalf("详情 versions=%d 条 want 2（实际 %v）", len(detail.Versions), versionLabels(detail.Versions))
+		}
+
 		// 直接用 1.0 的 ID 也读不到（少一条侧信道）。两条读路径都封：
 		// 详情与版本列表（后者以 Detail 为门，所以"版本列表"这条路会先 404，
 		// 而不是返回一条别的组的可见版本）。
@@ -461,10 +479,26 @@ func TestVersioning(t *testing.T) {
 		target := set.byLabel["1.10"]
 		const notes = "引擎要求：≥ 1.20.10（人工补注）"
 		detail := modelDetailOf(t, admin, target)
-		admin.DoH(http.MethodPatch, "/api/v1/models/"+string(target), map[string]any{
+		patchResp := admin.DoH(http.MethodPatch, "/api/v1/models/"+string(target), map[string]any{
 			"notes": notes,
 		}, map[string]string{"If-Match": modelETag(target, detail.RowVersion)}).
 			mustStatus(t, http.StatusOK, "写备注")
+
+		// PATCH 的响应与 GET 详情必须同构：前端保存成功后直接 setDetail(next)，
+		// versions 若因 omitempty 为空，版本面板会在"保存成功"的那一刻消失。
+		var patched domain.ModelDetail
+		patchResp.Decode(t, &patched)
+		if len(patched.Versions) == 0 {
+			t.Fatalf("PATCH 响应 versions 为空（GET 有 %d 条）——前端保存备注后会丢掉版本面板",
+				len(detail.Versions))
+		}
+		if len(patched.Versions) != len(detail.Versions) {
+			t.Fatalf("PATCH 响应 versions=%d 条, GET=%d 条；两处必须同源",
+				len(patched.Versions), len(detail.Versions))
+		}
+		if got, want := versionLabels(patched.Versions), versionLabels(detail.Versions); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("PATCH 响应 versions=%v, GET=%v；内容必须一致", got, want)
+		}
 
 		if got := modelDetailOf(t, admin, target).Notes; got != notes {
 			t.Fatalf("详情 notes=%q want %q", got, notes)
@@ -786,6 +820,83 @@ func TestVersioning(t *testing.T) {
 			t.Fatalf("重扫后备注=%q want %q（备注预填只该写新模型，不能覆盖用户编辑）", got, userNotes)
 		}
 	})
+}
+
+// TestVersioningMergeDuplicateVersionLabels 锁定"重复版本号"校验不能当隐藏成员的预言机。
+//
+// 现场：目标组有 1.0/1.9/1.10 三个版本，其中 1.0 被受限标签挡住（对当前主体不可见）。
+// 另一个组的模型（别模型 1.0/1.9）要并进来：
+//   - 1.9 与**可见**成员重复 → 409 DUPLICATE_VERSION（UX 不变：先改版本号再并）；
+//   - 1.0 只与**不可见**成员重复 → 409 CONFLICT，响应体不得出现该版本号，
+//     否则编辑者可以靠"并入试探"确认隐藏成员占了哪个版本号。
+//
+// 两种冲突都必须不写库：成员数与 group.merge 审计都不变。
+func TestVersioningMergeDuplicateVersionLabels(t *testing.T) {
+	e := newEnv(t)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+	rating := e.seedTag("all-ages", domain.TagRating)
+	set := newVersionSet(t, e, admin, rating, false)
+
+	// 目标组：把 1.0 挂上只允许别的组的受限标签 → 对管理员不可见（管理员没有组）。
+	allowed := e.seedGroup("merge-dup-allowed")
+	restricted := e.seedTag("merge-dup-restricted", domain.TagCustom)
+	e.setPolicy(restricted, allowed)
+	e.tagModelDirect(t, set.byLabel["1.0"], restricted)
+
+	// 另一个根：同名的另一个模型（组键/标题都不同），两个版本 1.0 / 1.9。
+	root := t.TempDir()
+	for _, label := range []string{"1.0", "1.9"} {
+		writePlainModelDir(t, filepath.Join(root, "别模型_"+label))
+	}
+	createRootAndScan(t, e, admin, root)
+	waitReviews(t, admin, 2)
+	e.approvePending(t, admin, rating)
+
+	incoming := map[string]domain.ModelID{}
+	for _, it := range listModels(t, admin, "?grouped=false&limit=50") {
+		if it.GroupTitle == "别模型" {
+			incoming[it.VersionLabel] = it.ID
+		}
+	}
+	if incoming["1.0"] == "" || incoming["1.9"] == "" {
+		t.Fatalf("装置不成立：别模型 缺少版本（现有 %v / 组标题见 %v）",
+			labelsOfModels(t, admin), fingerprints(listModels(t, admin, "?grouped=false&limit=50")))
+	}
+
+	group := groupByTitle(t, admin, "模型")
+	before := group.MemberCount
+	auditBefore := len(e.auditDetails(t, "group.merge"))
+
+	mergeOne := func(modelID domain.ModelID) resp {
+		return admin.Do(http.MethodPost, "/api/v1/admin/model-groups/"+string(group.ID)+"/members",
+			map[string]any{"modelIds": []domain.ModelID{modelID}})
+	}
+
+	// 隐藏重复：只与不可见成员重复 → 通用 CONFLICT，不透露是哪个标签。
+	r := mergeOne(incoming["1.0"])
+	r.mustStatus(t, http.StatusConflict, "并入与隐藏成员重复的版本号")
+	if code := apiErrorCode(t, r); code != "CONFLICT" {
+		t.Fatalf("隐藏重复 code=%q want CONFLICT（body=%s）", code, truncate(r.Body))
+	}
+	if bytes.Contains(r.Body, []byte("1.0")) {
+		t.Fatalf("409 响应体泄露了隐藏成员的版本号：%s", truncate(r.Body))
+	}
+
+	// 可见重复：保留专用码，前端处置仍是"先改版本号再并"。
+	r = mergeOne(incoming["1.9"])
+	r.mustStatus(t, http.StatusConflict, "并入与可见成员重复的版本号")
+	if code := apiErrorCode(t, r); code != "DUPLICATE_VERSION" {
+		t.Fatalf("可见重复 code=%q want DUPLICATE_VERSION（body=%s）", code, truncate(r.Body))
+	}
+
+	// 两种冲突都没有写库：成员数不变，也没有 group.merge 审计。
+	if got := groupByTitle(t, admin, "模型").MemberCount; got != before {
+		t.Fatalf("冲突后 memberCount=%d want %d（冲突不得写入）", got, before)
+	}
+	if got := len(e.auditDetails(t, "group.merge")); got != auditBefore {
+		t.Fatalf("冲突写了 %d 条 group.merge 审计（冲突前 %d 条）", got, auditBefore)
+	}
 }
 
 // splitSuffixForTest 是拆出新组的标题后缀（与 app.splitTitleSuffix 同文案）。

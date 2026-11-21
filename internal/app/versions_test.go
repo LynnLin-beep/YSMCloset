@@ -82,6 +82,45 @@ func TestVersionsHidesInvisibleVersions(t *testing.T) {
 	}
 }
 
+// TestPatchModelFillsVersions 锁定 PATCH 的响应与 GET 详情同构（版本面板不因保存而消失）。
+//
+// 为什么这条必须存在：PATCH 返回的是编辑后的 Detail，而适配器的 Detail **不填**
+// Versions（JSON 字段 omitempty）。前端保存备注成功后直接 setDetail(next)，一旦
+// versions 为空，版本下拉就在"保存成功"的那一刻消失——这是"写成功但界面坏了"的
+// 典型回归，单元层只有这里能观察到。
+func TestPatchModelFillsVersions(t *testing.T) {
+	ta, _, _, _, v110 := seedVersionGroup(t)
+	p := userEditor
+	p.Groups = []domain.GroupID{"grp-a"}
+	ctx := t.Context()
+
+	before, err := ta.ModelDetail(ctx, p, v110)
+	if err != nil {
+		t.Fatalf("ModelDetail: %v", err)
+	}
+	notes := "引擎要求：≥ 1.20.10"
+	patched, err := ta.PatchModel(ctx, p, v110, 1, PatchRequest{Notes: &notes})
+	if err != nil {
+		t.Fatalf("PatchModel: %v", err)
+	}
+	if len(patched.Versions) == 0 {
+		t.Fatalf("PATCH 响应的 versions 为空（GET 有 %d 条）——前端保存备注后会丢掉版本面板", len(before.Versions))
+	}
+	if len(patched.Versions) != len(before.Versions) {
+		t.Fatalf("PATCH versions=%d 条, GET=%d 条；两处必须同源同构",
+			len(patched.Versions), len(before.Versions))
+	}
+	// 逐条比对 modelId：数量相同但内容不同（例如漏掉入口版本）同样是回归。
+	for i, v := range before.Versions {
+		if patched.Versions[i].ModelID != v.ModelID {
+			t.Fatalf("versions[%d] = %s, want %s", i, patched.Versions[i].ModelID, v.ModelID)
+		}
+	}
+	if got := patched.Notes; got != notes {
+		t.Fatalf("PATCH 响应 notes=%q want %q", got, notes)
+	}
+}
+
 func TestVersionsNotFoundForInvisibleTarget(t *testing.T) {
 	ta, _, v10, _, _ := seedVersionGroup(t)
 	p := userRegular
