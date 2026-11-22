@@ -227,6 +227,10 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 			}
 		}
 
+		// 逐来源的新增/变化在这里只登记并入队 ingest，**不** bump 目录代次：
+		// 一次对账可能有 50k 个候选，ingest 随后要逐个来源发布；若在发布路径上
+		// 逐条 BumpCatalog，settings 的同一行会被 50k 次 UPDATE 打成热点。
+		// 逐来源发布依赖缓存 TTL 兜底（≤30s），不在此处 bump（设计稿 §10.4）。
 		for _, cand := range inv.candidates {
 			prev, seen := index[cand.relPath]
 			switch {
@@ -299,6 +303,20 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 				return err
 			}
 			counts.missing = int(n)
+			// 来源状态刚刚可能从 active 变成 missing（文件被删/改名），或从 missing
+			// 恢复成 active（重新出现）—— 两者都改变可见集的形状，所以要在**同一个
+			// 事务内**递增目录代次，让旧游标与分面/计数缓存（键含 catalogEpoch）失效
+			// （设计稿 §10.4）。
+			//
+			// 只在完整对账这条路径上 bump：Complete=false 表示遍历异常（符号链接、
+			// 大小写冲突、超深、不可读），这一轮一条 missing 都没标，视图未变；周期性
+			// 对账若在不完整时也 bump，缓存会被整片打掉（白白回源）。
+			//
+			// bump 的错误必须上抛：写失败时整笔事务回滚，绝不能留下「来源已标 missing、
+			// 代次却没变」的窗口。
+			if err := tx.Settings().BumpCatalog(ctx, now); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

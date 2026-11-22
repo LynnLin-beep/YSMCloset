@@ -13,22 +13,24 @@ import (
 
 // stubStore 是 scanner 测试用的内存实现。
 //
-// 只覆盖 scanner 需要的仓储子集（Roots / Sources）；其余仓储通过内嵌 nil 的
-// app.Tx 占位满足接口，一旦被调用会 panic —— 这正是我们想要的：测试能立刻发现
-// scanner 越界使用了不属于它的仓储。
+// 只覆盖 scanner 需要的仓储子集（Roots / Sources / Settings）；其余仓储通过内嵌
+// nil 的 app.Tx 占位满足接口，一旦被调用会 panic —— 这正是我们想要的：测试能立刻
+// 发现 scanner 越界使用了不属于它的仓储。
 type stubStore struct {
 	mu             sync.Mutex
 	roots          map[domain.RootID]domain.Root
 	sources        map[string]domain.Source // key: rootID + "\x00" + relPath
-	markMissing    int                      // MarkMissingNotSeen 调用次数
+	settings       *stubSettings
+	markMissing    int // MarkMissingNotSeen 调用次数
 	lastMissingGen int64
 	upsertCalls    int
 }
 
 func newStubStore() *stubStore {
 	return &stubStore{
-		roots:   map[domain.RootID]domain.Root{},
-		sources: map[string]domain.Source{},
+		roots:    map[domain.RootID]domain.Root{},
+		sources:  map[string]domain.Source{},
+		settings: &stubSettings{},
 	}
 }
 
@@ -97,32 +99,84 @@ func (s *stubStore) markMissingCalls() int {
 	return s.markMissing
 }
 
+// catalogBumps 返回本 store 上目录代次被递增的次数。
+func (s *stubStore) catalogBumps() int { return s.settings.bumpCount() }
+
 func (s *stubStore) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// 内存事务：失败时回滚到进入事务前的快照。
+	// 内存事务：失败时回滚到进入事务前的快照。目录代次也在快照范围内 ——
+	// 代次是靠 UPDATE settings 递增的，事务回滚时它必须一起回滚。
 	snapshot := make(map[string]domain.Source, len(s.sources))
 	for k, v := range s.sources {
 		snapshot[k] = v
 	}
+	savedBumps := s.settings.bumpCount()
 	err := fn(ctx, &stubTx{store: s})
 	if err != nil {
 		s.sources = snapshot
+		s.settings.setBumpCount(savedBumps)
 	}
 	return err
 }
 
+// stubSettings 记录目录代次递增次数（scanner 只用得到 BumpCatalog）。
+//
+// 另外两个方法显式失败：对账只改来源状态（missing / active），不碰策略；
+// 越界调用要立刻显形，而不是返回零值让断言"看起来通过"。
+type stubSettings struct {
+	mu           sync.Mutex
+	catalogBumps int
+	policyBumps  int
+	// bumpErr 让 BumpCatalog 返回错误，用来验证"代次写失败必须整笔回滚"。
+	bumpErr error
+}
+
+func (s *stubSettings) Epochs(ctx context.Context) (int64, int64, error) {
+	return 0, 0, fmt.Errorf("stub: Epochs must not be called by the scanner")
+}
+
+func (s *stubSettings) BumpPolicy(ctx context.Context, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.policyBumps++
+	return fmt.Errorf("stub: BumpPolicy must not be called by the scanner")
+}
+
+func (s *stubSettings) BumpCatalog(ctx context.Context, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bumpErr != nil {
+		return s.bumpErr
+	}
+	s.catalogBumps++
+	return nil
+}
+
+func (s *stubSettings) bumpCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.catalogBumps
+}
+
+func (s *stubSettings) setBumpCount(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.catalogBumps = n
+}
+
 func (s *stubStore) Close() error { return nil }
 
-// stubTx 只实现 Roots / Sources；其余方法由内嵌 nil 的 app.Tx 提供（调用即 panic）。
+// stubTx 只实现 Roots / Sources / Settings；其余方法由内嵌 nil 的 app.Tx 提供（调用即 panic）。
 type stubTx struct {
 	app.Tx
 	store *stubStore
 }
 
-func (t *stubTx) Roots() app.RootRepo     { return &stubRoots{store: t.store} }
-func (t *stubTx) Sources() app.SourceRepo { return &stubSources{store: t.store} }
+func (t *stubTx) Roots() app.RootRepo        { return &stubRoots{store: t.store} }
+func (t *stubTx) Sources() app.SourceRepo    { return &stubSources{store: t.store} }
+func (t *stubTx) Settings() app.SettingsRepo { return t.store.settings }
 
 type stubRoots struct{ store *stubStore }
 
