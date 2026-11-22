@@ -115,6 +115,18 @@ type Config struct {
 	CacheSize int
 	// CacheMaxBytes 是 LRU 字节预算（默认 32 MiB）。
 	CacheMaxBytes int64
+
+	// IdSnapshotSize / IdSnapshotMaxBytes 是**代表 id 快照**（设计稿 §11）的容量，
+	// 与上面三个分面/总数参数**相互独立**（§11.1 要求单列：8 份 / 4 MiB）。
+	//
+	// 为什么必须分开：两份缓存的大小差两个数量级——分面每份几 KB，25k 组的 id 快照
+	// 约 1.3 MiB。共用一份预算时，要么把分面挤出缓存（它们的键更碎、命中率更高），
+	// 要么让 id 快照永远超预算。分开之后各自的 LRU 只会淘汰自己，退路也各自独立
+	// （快照被淘汰 → 退回 §10 的只查列表路径，见 searchcache.go）。
+	IdSnapshotSize int
+	// IdSnapshotMaxBytes 同时兼作"快照查询的硬上限"（按每条 id 的固定开销换算成条数）：
+	// 装不下的库不缓存快照，而不是缓存半份（半份会让 TotalEstimate 变成截断值）。
+	IdSnapshotMaxBytes int64
 }
 
 // CacheEnabled 报告检索缓存是否生效（默认生效，见 Config.CacheDisabled 的说明）。
@@ -159,6 +171,15 @@ func (c Config) normalized() Config {
 	}
 	if c.CacheMaxBytes <= 0 {
 		c.CacheMaxBytes = defaultCacheMaxBytes
+	}
+	// 代表 id 快照的两支同理（§11.1）：<=0 一律回落。
+	// 0 当成上限会让"一条都存不下 / 一次都不存"，等于把 §11 静默关掉，
+	// 而 §11 的收益（340 ms → 50 ms）本就只在配置正确时才存在。
+	if c.IdSnapshotSize <= 0 {
+		c.IdSnapshotSize = defaultIDSnapshotEntries
+	}
+	if c.IdSnapshotMaxBytes <= 0 {
+		c.IdSnapshotMaxBytes = defaultIDSnapshotMaxBytes
 	}
 	return c
 }
@@ -218,6 +239,10 @@ type App struct {
 	log          *slog.Logger
 	// cache 是分面/总数缓存（设计稿 §10）；按配置为 nil 时整条缓存路径关闭。
 	cache *searchCache
+	// snapshots 是代表 id 快照（设计稿 §11）：容量与上面那份缓存独立（§11.1）。
+	snapshots *idCache
+	// flight 是同键回源的单飞登记：一次回源同时构建两份缓存，所以单飞也必须是同一份。
+	flight *searchFlight
 }
 
 // 编译期断言：App 必须实现 Service。
@@ -256,9 +281,15 @@ func New(d Deps) (*App, error) {
 	}
 	// 缓存默认开启（见 Config.CacheDisabled 的反向布尔取舍）；关掉时整条路径不存在，
 	// 而不是"存在但不用"——nil 缓存让读路径只有一条（全量查询），不留双分支。
-	var cache *searchCache
+	var (
+		cache  *searchCache
+		snaps  *idCache
+		flight *searchFlight
+	)
 	if d.Config.CacheEnabled() {
 		cache = newSearchCache(d.Config)
+		snaps = newIDCache(d.Config)
+		flight = newSearchFlight()
 	}
 	return &App{
 		store:        d.Store,
@@ -278,6 +309,8 @@ func New(d Deps) (*App, error) {
 		cfg:          d.Config,
 		log:          d.Logger,
 		cache:        cache,
+		snapshots:    snaps,
+		flight:       flight,
 	}, nil
 }
 
@@ -293,6 +326,18 @@ func (a *App) CacheStats() (hits, misses, evictions, bytes int64) {
 		return 0, 0, 0, 0
 	}
 	return a.cache.stats()
+}
+
+// SnapshotStats 返回**代表 id 快照**缓存（设计稿 §11）的累计计数与占用字节。
+//
+// 与 CacheStats 分开而不是相加：两份缓存的键相同但容量独立（§11.1），
+// 相加会把"快照被淘汰但聚合还在"这种关键状态抹平——而那正是"命中率虚高、
+// 实际每次都退回只查列表"的征兆。bench（tests/perf）与后续的可观测项按需各取一条。
+func (a *App) SnapshotStats() (hits, misses, evictions, bytes int64) {
+	if a.snapshots == nil {
+		return 0, 0, 0, 0
+	}
+	return a.snapshots.stats()
 }
 
 // Clock 暴露注入时钟供测试断言。

@@ -194,16 +194,18 @@ func envCount(name string) int {
 	return v
 }
 
-// CacheConfig 返回**检索缓存相关字段已按环境变量覆盖**的用例层配置（设计稿 §10）。
+// CacheConfig 返回**检索缓存相关字段已按环境变量覆盖**的用例层配置（设计稿 §10、§11）。
 //
 // 默认值来自 app.DefaultConfig()（默认值只有那一处来源），这里只做覆盖：
-//   - YMM_CACHE_DISABLED（1/true/yes/on）关闭缓存；
+//   - YMM_CACHE_DISABLED（1/true/yes/on）关闭整条缓存路径（§10 与 §11 一起关）；
 //   - YMM_CACHE_TTL（"30s" 或纯秒数）；
-//   - YMM_CACHE_SIZE（LRU 条数）；
-//   - YMM_CACHE_MAX_BYTES（字节预算）。
+//   - YMM_CACHE_SIZE（分面/总数 LRU 条数）；
+//   - YMM_CACHE_MAX_BYTES（分面/总数字节预算）；
+//   - YMM_ID_SNAPSHOT_SIZE（代表 id 快照 LRU 条数，§11.1）；
+//   - YMM_ID_SNAPSHOT_MAX_BYTES（代表 id 快照字节预算，§11.1；同时是"这份快照存不存"的门槛）。
 //
 // 单独成函数而不是内联进 Build：`ymm doctor` 要打印与 serve **完全同源**的生效值，
-// 而 doctor 在库连不上时也要能跑，不该为了读四个数字去组装整个 Runtime。
+// 而 doctor 在库连不上时也要能跑，不该为了读六个数字去组装整个 Runtime。
 func CacheConfig() app.Config {
 	cfg := app.DefaultConfig()
 	cfg.CacheDisabled = envFlag("YMM_CACHE_DISABLED")
@@ -215,6 +217,12 @@ func CacheConfig() app.Config {
 	}
 	if v := envBytes("YMM_CACHE_MAX_BYTES"); v > 0 {
 		cfg.CacheMaxBytes = v
+	}
+	if v := envCount("YMM_ID_SNAPSHOT_SIZE"); v > 0 {
+		cfg.IdSnapshotSize = v
+	}
+	if v := envBytes("YMM_ID_SNAPSHOT_MAX_BYTES"); v > 0 {
+		cfg.IdSnapshotMaxBytes = v
 	}
 	return cfg
 }
@@ -338,12 +346,14 @@ func Build(opts Options) (*Runtime, error) {
 			PackageMaxBytes: firstPositive(opts.PackageMaxBytes, envBytes("YMM_PACKAGE_MAX_BYTES")),
 			// 临时 zip 的落脚点；app 侧若拿到空串会回落到系统临时目录（仅测试路径会走到）。
 			PackageTempDir: packageTempDir,
-			// 检索缓存（分面/总数，设计稿 §10）：四个旋钮全部由 CacheConfig 统一解释，
+			// 检索缓存（分面/总数 §10、代表 id 快照 §11）：全部旋钮由 CacheConfig 统一解释，
 			// 默认值来自 app.DefaultConfig()，环境变量只做覆盖。
-			CacheDisabled: cacheCfg.CacheDisabled,
-			CacheTTL:      cacheCfg.CacheTTL,
-			CacheSize:     cacheCfg.CacheSize,
-			CacheMaxBytes: cacheCfg.CacheMaxBytes,
+			CacheDisabled:      cacheCfg.CacheDisabled,
+			CacheTTL:           cacheCfg.CacheTTL,
+			CacheSize:          cacheCfg.CacheSize,
+			CacheMaxBytes:      cacheCfg.CacheMaxBytes,
+			IdSnapshotSize:     cacheCfg.IdSnapshotSize,
+			IdSnapshotMaxBytes: cacheCfg.IdSnapshotMaxBytes,
 		},
 	})
 	if err != nil {

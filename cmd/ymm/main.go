@@ -149,7 +149,7 @@ func runServe(args []string) error {
 		logger.Warn("untrusted decode disabled (index-only)", "reason", reason)
 	}
 
-	// 检索缓存生效配置打一行（设计稿 §10.6 的可观测项）：命中率不可见，配置也常被
+	// 检索缓存生效配置打一行（设计稿 §10.6 / §11.5 的可观测项）：命中率不可见，配置也常被
 	// 环境变量悄悄改掉（例如运维为排障设了 YMM_CACHE_DISABLED=1 却忘了摘）。
 	// 与 doctor 同源（wire.CacheConfig），两处不会各说一套。
 	{
@@ -158,7 +158,9 @@ func runServe(args []string) error {
 			"enabled", cc.CacheEnabled(),
 			"ttl", cc.CacheTTL.String(),
 			"entries", cc.CacheSize,
-			"maxBytes", cc.CacheMaxBytes)
+			"maxBytes", cc.CacheMaxBytes,
+			"idSnapshots", cc.IdSnapshotSize,
+			"idSnapshotBytes", cc.IdSnapshotMaxBytes)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -365,12 +367,14 @@ func runDoctor(args []string) error {
 		"tlsVerified":     false,
 		"windowsVerified": false, // 平台口径：本环境只能验收 Linux
 	}
-	// 检索缓存（设计稿 §10）：doctor 报的是**生效配置**，不是运行期计数——缓存计数
-	// 只存在于活着的进程里，而 doctor 不该为了四个数字把整个 Runtime 组起来
-	// （库连不上时 doctor 仍要能跑）。命中率看 serve 启动行的同源配置 + App.CacheStats()。
+	// 检索缓存（设计稿 §10 分面/总数 + §11 代表 id 快照）：doctor 报的是**生效配置**，
+	// 不是运行期计数——缓存计数只存在于活着的进程里，而 doctor 不该为了几个数字把整个
+	// Runtime 组起来（库连不上时 doctor 仍要能跑）。命中率看 serve 启动行的同源配置
+	// + App.CacheStats()/SnapshotStats()。
 	cacheCfg := wire.CacheConfig()
-	report["searchCache"] = fmt.Sprintf("enabled=%t ttl=%s entries=%d maxBytes=%d",
-		cacheCfg.CacheEnabled(), cacheCfg.CacheTTL, cacheCfg.CacheSize, cacheCfg.CacheMaxBytes)
+	report["searchCache"] = fmt.Sprintf("enabled=%t ttl=%s entries=%d maxBytes=%d idSnapshots=%d idSnapshotBytes=%d",
+		cacheCfg.CacheEnabled(), cacheCfg.CacheTTL, cacheCfg.CacheSize, cacheCfg.CacheMaxBytes,
+		cacheCfg.IdSnapshotSize, cacheCfg.IdSnapshotMaxBytes)
 
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
 	doctorDB(report, *dbDSN, *sqliteFlag)

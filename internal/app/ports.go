@@ -92,6 +92,32 @@ type ModelRepo interface {
 	Create(ctx context.Context, m domain.Model) (created bool, err error)
 	// SearchVisible 返回当前可见集合内的一页结果，并计算分面。
 	SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error)
+	// ListRepresentativeIDs 返回可见集内**整份**有序代表 id 列表（代表 id 快照的构建入口，
+	// 设计稿 §11.2）。
+	//
+	// 契约：
+	//   - ids[k] 是排序 (updated_at DESC, id ASC) 上的第 k 行——收敛模式下是每组的代表
+	//     版本，spec.Ungrouped 时为逐版本（一行一个版本）；
+	//   - versionCounts[k] 是 ids[k] 那条代表版本的**可见**版本数（ACL 先于计数：
+	//     被挡掉的版本不计数；逐版本模式恒为 1），与 SearchVisible 的 Items[].VersionCount 同口径；
+	//   - updatedAtMicro[k] 是 ids[k] 的排序键（Unix 微秒），用于游标在快照里的定位；
+	//   - 与 SearchVisible 的 Items 必须**逐条同序**（适配器层有同数据集对照用例）。
+	//
+	// **忽略 spec.After**：快照是"整份列表"，分页由调用方按下标切；带游标只拿到半截，
+	// 会让深翻页定位到错误下标。SkipFacets/SkipTotal 同样与它无关（它不算分面也不数总数）。
+	//
+	// limit <= 0 表示不限；> 0 是调用方按内存预算给出的硬上限。**返回条数 == limit 时
+	// 调用方不得把结果当作完整快照**（可能被截断），必须放弃缓存、走 SearchVisible。
+	ListRepresentativeIDs(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) (ids []domain.ModelID, versionCounts []int32, updatedAtMicro []int64, err error)
+	// ByIDs 按 id 批量取回**当前可见**的整行摘要（快照命中路径的回表步骤，设计稿 §11.2 第 3 步）。
+	//
+	// 纵深防御：即使调用方手里的 id 来自一份过期快照，这里也必须带完整可见性谓词；
+	// 不可见/已删除的 id 直接缺席（不报错），调用方据"取回条数 < 请求条数"判定快照失效。
+	// 返回顺序不作保证（调用方按快照顺序重排）。
+	//
+	// VersionCount 不在这里计算：它是"组口径"，需要另一次聚合（等于 ListRepresentativeIDs
+	// 的 versionCounts），因此留 0；快照命中路径必须用快照里的 counts 覆盖它。
+	ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids []domain.ModelID) ([]domain.ModelSummary, error)
 	// SuggestVisible 返回可见集合内的标签联想。
 	//
 	// 计数口径跟随默认收敛模式；无关键词/分面筛选时与分面一致（同一套可见性 +

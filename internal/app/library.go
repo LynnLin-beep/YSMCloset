@@ -74,13 +74,21 @@ func (a *App) Search(ctx context.Context, p domain.Principal, req SearchRequest)
 			return err
 		}
 		out = SearchResult{AppliedLimit: limit}
-		if res == nil {
+		if res.res == nil {
 			return nil
 		}
-		items := res.Items
+		items := res.res.Items
 		if len(items) > limit {
 			items = items[:limit]
 			last := items[len(items)-1]
+			// offset 提示（设计稿 §11.3）：本页**末行**在代表 id 快照里的下标，续页从它
+			// 后面一行开始。没有快照可用时（start<0）留零值——游标里就不带 offset，
+			// 命中路径会退回有序定位（见 app/searchcache.go 的 idSnapshot.locate）。
+			// 提示只是提示：命中路径会核对 (updatedAt,id) 是否真在该下标上。
+			offset := 0
+			if res.start != noSnapshotStart {
+				offset = res.start + limit - 1
+			}
 			out.NextCursor = a.planner.Encode(domain.CursorPosition{
 				UpdatedAtMicro: last.UpdatedAt.UTC().UnixMicro(),
 				ModelID:        last.ID,
@@ -88,11 +96,12 @@ func (a *App) Search(ctx context.Context, p domain.Principal, req SearchRequest)
 				UserID:         string(p.UserID),
 				PolicyEpoch:    vis.PolicyEpoch,
 				CatalogEpoch:   vis.CatalogEpoch,
+				Offset:         offset,
 			})
 		}
 		out.Items = items
-		out.Facets = res.Facets
-		out.TotalEstimate = res.TotalEstimate
+		out.Facets = res.res.Facets
+		out.TotalEstimate = res.res.TotalEstimate
 		out.PolicyEpoch = vis.PolicyEpoch
 		return nil
 	})

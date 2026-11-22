@@ -146,6 +146,21 @@ type fakeModels struct {
 	searchSpecs []domain.SearchSpec
 	searchHook  func(spec domain.SearchSpec)
 	searchMake  func(spec domain.SearchSpec) *domain.SearchResult
+
+	// ---- 代表 id 快照（设计稿 §11）----
+	//
+	// computeSearch 为真时 SearchVisible **按 byID 真算**（收敛、游标、VersionCount 全都有），
+	// 供"命中路径与回源路径逐字段相等"这类用例使用；为假时仍走 searchMake 桩
+	// （既有用例只关心"回源几次、带没带跳过标志"）。
+	computeSearch bool
+	// repCalls / byIDsCalls 数快照构建与回表的次数：命中路径必须"不构建快照、只回表"。
+	repCalls   int
+	byIDsCalls int
+	// repHook 在 ListRepresentativeIDs 真正开算之前调用（并发单飞用例要卡住领头者）。
+	repHook func()
+	// hiddenByID 让 ByIDs 对这些 id "取不回"：模拟快照建好后行被删/不可见，
+	// 用来单独钉住"行数不匹配 ⇒ 快照失效"这条路径（不必真的改数据）。
+	hiddenByID map[domain.ModelID]bool
 }
 
 // searchCallCount 返回 SearchVisible 被调用的次数（= 回源次数）。
@@ -177,6 +192,154 @@ func (f *fakeModels) setSearchMake(fn func(domain.SearchSpec) *domain.SearchResu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searchMake = fn
+}
+
+// setComputeSearch 让 SearchVisible 按登记的行**真算**结果（见字段注释）。
+func (f *fakeModels) setComputeSearch() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.computeSearch = true
+}
+
+// setReplaceHook 让 ByIDs 对某些 id "取不回"（模拟快照建好后行被删或刚被挡掉）。
+func (f *fakeModels) setHiddenIDs(ids ...domain.ModelID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hiddenByID == nil {
+		f.hiddenByID = map[domain.ModelID]bool{}
+	}
+	for _, id := range ids {
+		f.hiddenByID[id] = true
+	}
+}
+
+// repCallCount / byIDsCallCount 返回快照构建与回表的次数。
+func (f *fakeModels) repCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.repCalls
+}
+
+func (f *fakeModels) byIDsCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.byIDsCalls
+}
+
+// setRepHook 设置"进入 ListRepresentativeIDs 时"的回调（不持锁调用）。
+func (f *fakeModels) setRepHook(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.repHook = fn
+}
+
+// principalOf 用可见集反构主体（假件的可见性判定与生产 visibleClause 同源：只看组）。
+func principalOf(vis domain.VisibilityFilter) domain.Principal {
+	return domain.Principal{UserID: vis.UserID, Role: vis.Role, Groups: vis.GroupIDs}
+}
+
+// snapshotRow 是假件眼里的一行代表版本：id + 排序键 + 可见版本数。
+type snapshotRow struct {
+	id     domain.ModelID
+	micros int64
+	count  int32
+}
+
+// groupKeyOf 复刻"有组按组、无组自成一组"（ADR 0003 §3）：
+// 未分组模型不能因为 groupID 都是空串就被合成一个组。
+func groupKeyOf(m *fakeModel) string {
+	if m.groupID != "" {
+		return string(m.groupID)
+	}
+	return "model:" + string(m.id)
+}
+
+// betterRep 复刻 ADR 0003 §3 的代表版本规则：
+// version_sort 大者优先，同值 updated_at 新者优先，再同值 id 小者优先。
+func betterRep(a, b *fakeModel) bool {
+	if a.versionSort != b.versionSort {
+		return a.versionSort > b.versionSort
+	}
+	if !a.updatedAt.Equal(b.updatedAt) {
+		return a.updatedAt.After(b.updatedAt)
+	}
+	return a.id < b.id
+}
+
+// snapshotRows 复刻适配器 ListRepresentativeIDs 的语义：
+// 可见性先于收敛、代表版本规则同上、排序 (updated_at DESC, id ASC)。
+func (f *fakeModels) snapshotRows(vis domain.VisibilityFilter, spec domain.SearchSpec) []snapshotRow {
+	p := principalOf(vis)
+	visible := make([]*fakeModel, 0, len(f.byID))
+	for _, m := range f.byID {
+		if m.visibleTo(p) {
+			visible = append(visible, m)
+		}
+	}
+	// 先按 id 排序：map 迭代无序，不排的话"同 updated_at 同版本号"的行在两份快照里
+	// 可能互换，测试会随机红。
+	sort.Slice(visible, func(i, j int) bool { return visible[i].id < visible[j].id })
+
+	var out []snapshotRow
+	if spec.Ungrouped {
+		for _, m := range visible {
+			out = append(out, snapshotRow{id: m.id, micros: m.updatedAt.UTC().UnixMicro(), count: 1})
+		}
+	} else {
+		counts := map[string]int32{}
+		reps := map[string]*fakeModel{}
+		for _, m := range visible {
+			key := groupKeyOf(m)
+			counts[key]++
+			if rep := reps[key]; rep == nil || betterRep(m, rep) {
+				reps[key] = m
+			}
+		}
+		for key, rep := range reps {
+			out = append(out, snapshotRow{id: rep.id, micros: rep.updatedAt.UTC().UnixMicro(), count: counts[key]})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].micros != out[j].micros {
+			return out[i].micros > out[j].micros
+		}
+		return out[i].id < out[j].id
+	})
+	return out
+}
+
+// computeSearchVisible 是"回源路径"的内存实现：分页键与适配器逐条一致
+// （游标是 (updated_at DESC, id ASC) 上的开区间），Limit+1 条供调用方判页。
+func (f *fakeModels) computeSearchVisible(vis domain.VisibilityFilter, spec domain.SearchSpec) *domain.SearchResult {
+	rows := f.snapshotRows(vis, spec)
+	start := 0
+	if after := spec.After; after != nil {
+		for start < len(rows) {
+			r := rows[start]
+			if r.micros < after.UpdatedAtMicro ||
+				(r.micros == after.UpdatedAtMicro && r.id > after.ModelID) {
+				break
+			}
+			start++
+		}
+	}
+	limit := spec.Limit
+	if limit <= 0 {
+		limit = 1
+	}
+	end := start + limit + 1
+	if end > len(rows) {
+		end = len(rows)
+	}
+	items := make([]domain.ModelSummary, 0, end-start)
+	for _, r := range rows[start:end] {
+		if m := f.byID[r.id]; m != nil {
+			summary := m.summary(nil)
+			summary.VersionCount = int(r.count)
+			items = append(items, summary)
+		}
+	}
+	return &domain.SearchResult{Items: items, TotalEstimate: len(rows)}
 }
 
 // add 登记一个版本行；groupID 为空表示它就是自己一组。
@@ -309,13 +472,16 @@ func (f *fakeModels) SearchVisible(ctx context.Context, vis domain.VisibilityFil
 	f.lastSpec = &got
 	f.searchCalls++
 	f.searchSpecs = append(f.searchSpecs, spec)
-	hook, make_ := f.searchHook, f.searchMake
+	hook, make_, compute := f.searchHook, f.searchMake, f.computeSearch
 	f.mu.Unlock()
 	if hook != nil {
 		hook(spec)
 	}
 	var res *domain.SearchResult
-	if make_ != nil {
+	switch {
+	case compute:
+		res = f.computeSearchVisible(vis, spec)
+	case make_ != nil:
 		res = make_(spec)
 	}
 	if res == nil {
@@ -330,6 +496,57 @@ func (f *fakeModels) SearchVisible(ctx context.Context, vis domain.VisibilityFil
 		res.TotalEstimate = 0
 	}
 	return res, nil
+}
+
+// ListRepresentativeIDs 复刻适配器契约（设计稿 §11.2）：整份有序代表 id 列表，
+// 忽略 spec.After，limit>0 是硬上限。VersionCount 只数**可见**版本。
+func (f *fakeModels) ListRepresentativeIDs(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) ([]domain.ModelID, []int32, []int64, error) {
+	f.mu.Lock()
+	f.repCalls++
+	hook := f.repHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	rows := f.snapshotRows(vis, spec)
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	ids := make([]domain.ModelID, len(rows))
+	counts := make([]int32, len(rows))
+	micros := make([]int64, len(rows))
+	for i, r := range rows {
+		ids[i], counts[i], micros[i] = r.id, r.count, r.micros
+	}
+	return ids, counts, micros, nil
+}
+
+// ByIDs 复刻适配器契约（设计稿 §11.2 第 3 步）：只回**当前可见**的行，
+// 不可见/不存在/被 setHiddenIDs 标记的 id 直接缺席。
+//
+// 顺序刻意**倒着**返回：端口只承诺"取回这些行"，顺序由调用方按快照重排。
+// 假件按入参顺序返回的话，"按快照顺序重排"那段代码在用例里就永远不会被检验。
+func (f *fakeModels) ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids []domain.ModelID) ([]domain.ModelSummary, error) {
+	f.mu.Lock()
+	f.byIDsCalls++
+	hidden := make(map[domain.ModelID]bool, len(f.hiddenByID))
+	for id, v := range f.hiddenByID {
+		hidden[id] = v
+	}
+	f.mu.Unlock()
+
+	p := principalOf(vis)
+	out := make([]domain.ModelSummary, 0, len(ids))
+	for i := len(ids) - 1; i >= 0; i-- {
+		id := ids[i]
+		m := f.byID[id]
+		if m == nil || hidden[id] || !m.visibleTo(p) {
+			continue
+		}
+		// VersionCount 留 0（组口径由快照 counts 覆盖），与适配器契约一致。
+		out = append(out, m.summary(nil))
+	}
+	return out, nil
 }
 
 func (f *fakeModels) BySource(ctx context.Context, sourceID domain.SourceID) (*domain.Model, error) {

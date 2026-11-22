@@ -180,3 +180,52 @@ func TestFilterHashUsesNormalizedQuery(t *testing.T) {
 		t.Fatalf("等价查询应同哈希: %q vs %q", a, b)
 	}
 }
+
+// TestCursorOffsetHint 钉住代表 id 快照（设计稿 §11.3）新增的 offset 提示：
+//
+//   - 它随游标原样往返（客户端无感：游标仍是不透明字符串）；
+//   - 它**不削弱**校验：Validate 仍逐条比对 user/filterHash/两个代次，带 offset 的
+//     过期游标照样 ErrCursorStale；
+//   - 零值不带进 JSON（`Offset` 是"跳到第几行"的加速提示，缺省 = 没有提示；命中路径
+//     必须自己核对 (updatedAt,id) 与下标的行是否一致，见 app/searchcache.go）。
+//
+// 为什么 offset 只做"提示"而不是正确性的依据：快照随时可能被淘汰/重建，游标里的
+// 下标只在"快照没变"时有效；把它当权威就等于让一次缓存淘汰变成一串错页。
+func TestCursorOffsetHint(t *testing.T) {
+	codec := search.NewCodec()
+
+	pos := samplePosition()
+	pos.Offset = 42
+	got, err := codec.Decode(codec.Encode(pos))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if got.Offset != 42 {
+		t.Fatalf("Offset = %d, want 42（提示必须原样往返）", got.Offset)
+	}
+	if got.UpdatedAtMicro != pos.UpdatedAtMicro || got.ModelID != pos.ModelID {
+		t.Fatalf("排序位置被 offset 带歪了: %+v", got)
+	}
+
+	// 校验口径不变：带 offset 的游标仍必须通过 user/filterHash/两代次。
+	hash := pos.FilterHash
+	if err := codec.Validate(got, hash, samplePrincipal(), pos.PolicyEpoch, pos.CatalogEpoch); err != nil {
+		t.Fatalf("同一请求 + 同一代次的游标被拒: %v", err)
+	}
+	if err := codec.Validate(got, hash, samplePrincipal(), pos.PolicyEpoch, pos.CatalogEpoch+1); !errors.Is(err, domain.ErrCursorStale) {
+		t.Fatalf("catalogEpoch 变化仍被接受（offset 不得削弱代次绑定）: %v", err)
+	}
+
+	// 零值不写进 JSON：缺失即"没有提示"。
+	zero := samplePosition()
+	raw, err := base64.RawURLEncoding.DecodeString(codec.Encode(zero))
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	if strings.Contains(string(raw), "offset") {
+		t.Fatalf("offset=0 被写进了游标 JSON：%s", raw)
+	}
+	if got, err := codec.Decode(codec.Encode(zero)); err != nil || got.Offset != 0 {
+		t.Fatalf("无提示游标的 Offset = %d, err = %v", got.Offset, err)
+	}
+}

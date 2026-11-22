@@ -238,12 +238,7 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		return nil, fmt.Errorf("sqlite: search models: %w", err)
 	}
 
-	type row struct {
-		row          *modelRow
-		capabilities string
-		versions     int
-	}
-	collected := make([]row, 0, limit+1)
+	collected := make([]searchedRow, 0, limit+1)
 	// total 由窗口列带出（合并路径）；没有行时（游标已越过末页 / 空结果）再补一条
 	// countVisible——那是唯一还需要单独数一次的场景。
 	var (
@@ -272,7 +267,7 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		if merged && !hasTotal {
 			total, hasTotal = rowTotal, true
 		}
-		collected = append(collected, row{row: scanned, capabilities: capabilities, versions: versions})
+		collected = append(collected, searchedRow{row: scanned, capabilities: capabilities, versions: versions})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -280,24 +275,9 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 	}
 	rows.Close()
 
-	ids := make([]domain.ModelID, len(collected))
-	for i, c := range collected {
-		ids[i] = c.row.model.ID
-	}
-	tags, err := r.tagsForModels(ctx, ids)
+	items, err := r.buildSummaries(ctx, collected)
 	if err != nil {
 		return nil, err
-	}
-
-	items := make([]domain.ModelSummary, 0, len(collected))
-	for _, c := range collected {
-		summary := c.row.summary(tags[c.row.model.ID])
-		summary.Capability = decodeCapability(c.capabilities)
-		summary.VersionCount = c.versions
-		if c.row.model.PublishedRevisionID == "" || summary.Capability.Static == domain.CapabilityUnavailable {
-			summary.PreviewUnavailableReason = previewUnavailableReason
-		}
-		items = append(items, summary)
 	}
 
 	// SkipFacets 是缓存命中路径（设计稿 §10.5）：分面由缓存层回填，所以这里
@@ -325,6 +305,188 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		TotalEstimate: total,
 		PolicyEpoch:   vis.PolicyEpoch,
 	}, nil
+}
+
+// searchedRow 是"扫出来的一行 + 紧随其后的附加列"，列表与按 id 回表共用。
+//
+// versions 是列表派生表里的 version_count 列（逐版本路径恒为 1）。按 id 回表
+// （ByIDs）不知道该口径，留 0，由调用方用代表 id 快照里的 counts 覆盖。
+type searchedRow struct {
+	row          *modelRow
+	capabilities string
+	versions     int
+}
+
+// buildSummaries 把扫描结果装配成列表条目。
+//
+// 为什么必须只有这一处：代表 id 快照的命中路径用 ByIDs 取回同样的行，再用同一段
+// 装配产出 Items（设计稿 §11.2）。若各自拼一份，字段迟早会漂——最典型的是
+// PreviewUnavailableReason（它同时看"有没有已发布版本"和"能力是否可用"），
+// 漂了就是"同一行在翻页前后 JSON 不一样"。
+func (r *modelRepo) buildSummaries(ctx context.Context, rows []searchedRow) ([]domain.ModelSummary, error) {
+	ids := make([]domain.ModelID, len(rows))
+	for i, c := range rows {
+		ids[i] = c.row.model.ID
+	}
+	tags, err := r.tagsForModels(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	items := make([]domain.ModelSummary, 0, len(rows))
+	for _, c := range rows {
+		summary := c.row.summary(tags[c.row.model.ID])
+		summary.Capability = decodeCapability(c.capabilities)
+		summary.VersionCount = c.versions
+		if c.row.model.PublishedRevisionID == "" || summary.Capability.Static == domain.CapabilityUnavailable {
+			summary.PreviewUnavailableReason = previewUnavailableReason
+		}
+		items = append(items, summary)
+	}
+	return items, nil
+}
+
+// representativeUpdatedAtOffset 是 representativeKey 里 updated_at 段的起始位置（1 基）。
+//
+// 打包键 = 补(version_sort)‖补(updated_at)‖id，三段分别是 19/19/剩余，所以
+// updated_at 段就是 [20, 38]，id 段从 39 起（见 representativeIDOffset）。
+const representativeUpdatedAtOffset = representativeIDOffset - 19
+
+// representativeIDsSQL 构造「整份有序代表 id 列表」的查询（代表 id 快照的构建，设计稿 §11.2）。
+//
+// 与 visibleSetSQL 的 summary 形态**同源不同层**：都用同一份 collapsedGroupsSQL 聚合，
+// 但这里不回表（不 JOIN models/sources/model_groups/model_revisions）、不套窗口、
+// 不带游标条件——快照要的只是"每组一行 + 计数 + 排序键"，整行是命中路径按 51 个 id
+// 才做的事（§11.2 第 3 步）。
+//
+// 排序键从打包键里**解出来**而不是再回表取：代表版本是谁（id）与它排第几（updated_at）
+// 出自同一个 MIN() 聚合。补码还原用 `MAX - 补码`，与 representativeKey 的编码互为逆运算；
+// 若改成"JOIN models 取 updated_at"，25k 组就要多 25k 次回表——正是 §11 要消掉的那部分成本。
+func representativeIDsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec) (string, []any) {
+	where, args := searchWhere(vis, spec, nil)
+	if spec.Ungrouped {
+		// 逐版本：一行一个版本，version_count 固定 1（与 visibleSetSQL 的逐版本形态同义）。
+		return `SELECT m.id AS id, 1 AS version_count, m.updated_at AS updated_at` + visibleFrom + `
+		         WHERE ` + where + `
+		         ORDER BY m.updated_at DESC, m.id ASC`, args
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT SUBSTR(g.k, ` + strconv.Itoa(representativeIDOffset) + `) AS id,
+		       g.version_count AS version_count,
+		       9223372036854775807 - CAST(SUBSTR(g.k, ` + strconv.Itoa(representativeUpdatedAtOffset) + `, 19) AS INTEGER) AS updated_at
+		  FROM (SELECT v.gk AS gk, COUNT(*) AS version_count, MIN(` + representativeKey + `) AS k
+		          FROM (SELECT m.id AS id, ` + groupKeyExpr + ` AS gk,
+		                       m.version_sort AS version_sort, m.updated_at AS updated_at` + visibleFrom + `
+		                 WHERE ` + where + `) v
+		         GROUP BY v.gk) g
+		 ORDER BY updated_at DESC, id ASC`)
+	return b.String(), args
+}
+
+// ListRepresentativeIDs 返回可见集内**整份**有序代表 id 列表（设计稿 §11.2）。
+//
+// 语义与 SearchVisible 的 Items 逐条同序（适配器层有同数据集对照用例）：
+//   - 收敛模式：每组一行，代表版本与列表同一条规则（version_sort 最大 → updated_at 最新
+//     → id 最小），versionCount 是**可见**版本数；
+//   - spec.Ungrouped：逐版本，一行一个版本，versionCount 恒 1。
+//
+// 这是**快照构建**，所以不带游标、不带窗口、不带 LIMIT：整份列表只在每个键的 TTL/代次
+// 边界上算一次，命中路径按游标下标切片（见 app/searchcache.go）。仍然复刻 SearchVisible
+// 的同一条"库里没有组就跳过收敛"探测：那时收敛是恒等映射，白付一次 GROUP BY。
+func (r *modelRepo) ListRepresentativeIDs(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) ([]domain.ModelID, []int32, []int64, error) {
+	if !spec.Ungrouped {
+		grouped, err := r.hasAnyGroup(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if !grouped {
+			// 恒等收敛 ⇒ 直接走逐版本形状：结果逐字段相同（含 version_count=1）。
+			ungrouped := spec
+			ungrouped.Ungrouped = true
+			spec = ungrouped
+		}
+	}
+
+	query, args := representativeIDsSQL(vis, spec)
+	if limit > 0 {
+		// limit 是调用方按内存预算给的硬上限，不是分页：截断了就**不能**当快照用，
+		// 由调用方据"返回条数 >= limit"判定（见 ports.go 的契约）。
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	rows, err := r.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("sqlite: list representative ids: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		ids    []domain.ModelID
+		counts []int32
+		micros []int64
+	)
+	for rows.Next() {
+		var (
+			id      domain.ModelID
+			count   int
+			updated int64
+		)
+		if err := rows.Scan(&id, &count, &updated); err != nil {
+			return nil, nil, nil, fmt.Errorf("sqlite: scan representative id: %w", err)
+		}
+		ids = append(ids, id)
+		counts = append(counts, int32(count))
+		micros = append(micros, updated)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("sqlite: iterate representative ids: %w", err)
+	}
+	return ids, counts, micros, nil
+}
+
+// ByIDs 按 id 批量取回**当前可见**的整行摘要（设计稿 §11.2 第 3 步）。
+//
+// 可见性谓词与列表逐字相同（visibleClause）：快照里的 id 可能已经不可见、可能已被删，
+// 这里一律让它们"取不回"——app 层据此判定快照失效并回源（§11.2 第 4 步）。
+// 因此快照偏旧也不会多给一条模型（纵深防御，不依赖代次一定被 bump）。
+//
+// 不带 ORDER BY：顺序由调用方按快照顺序重排（SQL 侧排序只会白付一次 filesort）。
+func (r *modelRepo) ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids []domain.ModelID) ([]domain.ModelSummary, error) {
+	// 空入参不发查询：游标越过末页时命中路径就是从这里返回空页。
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	clause, clauseArgs := visibleClause(vis)
+	qargs := make([]any, 0, len(clauseArgs)+len(ids))
+	qargs = append(qargs, clauseArgs...)
+	qargs = append(qargs, idArgs(ids)...)
+
+	rows, err := r.q.QueryContext(ctx,
+		`SELECT `+modelRowColumns+`, COALESCE(pr.capabilities, '{}') AS capabilities`+
+			visibleFrom+modelGroupsJoin+`
+			 LEFT JOIN model_revisions pr ON pr.id = m.published_revision_id
+			 WHERE `+clause+` AND m.id IN (`+placeholders(len(ids))+`)`, qargs...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: models by ids: %w", err)
+	}
+	defer rows.Close()
+
+	collected := make([]searchedRow, 0, len(ids))
+	for rows.Next() {
+		var capabilities string
+		scanned, err := scanModelRow(rows, &capabilities)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: scan model by id: %w", err)
+		}
+		// versions 留 0：组口径的版本数在这里算不出来（见 searchedRow 注释）。
+		collected = append(collected, searchedRow{row: scanned, capabilities: capabilities})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate models by ids: %w", err)
+	}
+	return r.buildSummaries(ctx, collected)
 }
 
 // countVisible 返回忽略游标的可见命中总数（分页总数估计）。

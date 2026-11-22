@@ -1,15 +1,21 @@
 package app
 
-// 本文件是「分面 + 总数」缓存（设计稿 §10，用户批准方案 A）。
+// 本文件是检索的两层缓存：
 //
-// 动机（§10）：50k 模型下一次浏览要**扫三遍可见集**——分面 375 ms + 列表 275 ms +
-// 总数 149 ms。列表那一遍省不掉（随游标变化、必须实时反映 ACL），所以只缓存
-// 分面与总数这两类"同一个键下答案相同"的聚合。
+//   - 「分面 + 总数」缓存（设计稿 §10，方案 A）；
+//   - 「有序代表 id 列表」快照（设计稿 §11，方案 B）。
 //
-// 安全不变量（§10.1，最重要的一条）：**绝不缓存 Items**。
-// 缓存里只有 TotalEstimate + Facets + 生成时间，因此失效最多让"共 N 个"与徽标
-// 数字短暂偏旧，**不可能多给或少给一条模型**，也不会越过 ACL：命中路径的条目
-// 永远来自当次事务内的实时查询（见 App.searchListOnly）。
+// 两者的分工：
+//
+//	§10 缓存聚合（总数/分面）——命中时省掉 5 条分面查询与窗口计数；
+//	§11 缓存 id 序列  ——命中时连列表那一遍也不扫（不再 GROUP BY、不再排序），
+//	                     只按 51 个 id 回表。
+//
+// 安全不变量（§10.1、§11.1，最重要的一条）：**绝不缓存 Items，也绝不缓存行**。
+// 快照里只有 id、每行 versionCount 与排序键；命中路径用 ByIDs 按 id 取回整行，
+// 且**仍带完整可见性谓词**。因此缓存失效最多让"共 N 个"与排列顺序短暂偏旧，
+// **不可能多给或少给一条模型**，也不会越过 ACL——即便代次因为漏 bump 而不可信（§11.2 第 4 步
+// 的行数校验会把这种快照当场删掉并回源）。
 
 import (
 	"container/list"
@@ -25,21 +31,31 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// 分面/总数缓存的默认参数（设计稿 §10.3）。
+// 缓存的默认参数（设计稿 §10.3、§11.1）。
 const (
 	// defaultCacheTTL 是兜底有效期：代次漏 bump 的路径最多偏旧 30 s。
 	defaultCacheTTL = 30 * time.Second
-	// defaultCacheEntries 是 LRU 条数上限（512 条键，够覆盖"几十个筛选组合 × 若干组集合"）。
+	// defaultCacheEntries 是分面/总数 LRU 的条数上限（512 条键，够覆盖"几十个筛选组合 × 若干组集合"）。
 	defaultCacheEntries = 512
-	// defaultCacheMaxBytes 是 LRU 字节预算（32 MiB）。分面每类最多 200 条，
+	// defaultCacheMaxBytes 是分面/总数 LRU 的字节预算（32 MiB）。分面每类最多 200 条，
 	// 单份快照通常几 KB；32 MiB 能装下几百份仍留足余量，又不会让缓存变成内存黑洞。
 	defaultCacheMaxBytes int64 = 32 << 20
+	// defaultIDSnapshotEntries 是代表 id 快照的条数上限（8 份，§11.1）。
+	// 快照按"可见集签名 + 筛选组合"分键，热门浏览通常只有个位数组合。
+	defaultIDSnapshotEntries = 8
+	// defaultIDSnapshotMaxBytes 是代表 id 快照的字节预算（4 MiB，§11.1）。
+	//
+	// 实测口径（见 round17-b 报告）：一份 25k 组的快照 ≈ 1.3 MiB（26 字符的 id），
+	// 因此 4 MiB 大约装得下 3 份 25k 组的快照；更大的库或更多热门组合请调
+	// YMM_ID_SNAPSHOT_MAX_BYTES。取小值是刻意的：快照只是加速手段，装不下就淘汰，
+	// 淘汰后自动退回 §10 的命中路径（只查列表），不会给出错误结果。
+	defaultIDSnapshotMaxBytes int64 = 4 << 20
 )
 
 // searchCacheKey 是缓存键：sha256 摘要定长、可直接做 map 键，也不泄露组/用户 ID。
 type searchCacheKey [sha256.Size]byte
 
-// facetSnapshot 是缓存内容：**只有**总数与分面（+ 生成时间），没有 Items（§10.1）。
+// facetSnapshot 是 §10 的缓存内容：**只有**总数与分面（+ 生成时间），没有 Items（§10.1）。
 //
 // 字段未导出 + 只在包内使用：缓存不对外暴露，任何"顺手把 Items 塞进来"的改动
 // 都得先改这个类型，评审能看见。
@@ -49,39 +65,85 @@ type facetSnapshot struct {
 	storedAt time.Time
 }
 
-// cacheEntry 是 LRU 链表里的节点值（key 冗余存放，淘汰时才能反查 map）。
-type cacheEntry struct {
-	key  searchCacheKey
-	snap facetSnapshot
-	size int64
-}
-
-// inflightSearch 是一次"同键正在回源"的登记项（单飞）。
+// idSnapshot 是 §11 的缓存内容：有序代表 id 列表 + 每行可见版本数 + 排序键。
 //
-// 为什么自己实现而不用 golang.org/x/sync/singleflight：本仓库的依赖清单是刻意
-// 收紧的（go.mod 只有 5 个直接依赖），为一个 40 行的 map+channel 引入新依赖不划算。
-type inflightSearch struct {
-	// done 在领头者发布结果（或失败）后关闭；等待者据此苏醒。
-	done chan struct{}
-	// snap / err 只在 done 关闭后读取（close 建立 happens-before）。
-	snap facetSnapshot
-	err  error
+// 三个切片一一对齐（同一份可见集、同一次聚合算出）。micros 是排序键（Unix 微秒）：
+// 它让"按游标定位"能在内存里用与 SQL keyset **完全一样**的谓词完成（见 locate），
+// 而不是依赖游标里那个可能已失效的 offset 提示。
+type idSnapshot struct {
+	ids      []domain.ModelID
+	counts   []int32
+	micros   []int64
+	storedAt time.Time
 }
 
-// searchCache 是带 TTL + LRU + 单飞的分面/总数缓存。
+// locate 返回"严格排在游标之后"的第一行下标（= 续页起点）。
+//
+// 语义与持久层逐字相同：
+//
+//	WHERE updated_at < ? OR (updated_at = ? AND id > ?)
+//
+// 因此"游标那一行已经不在快照里"不是失效，而是与回源路径一样的正常分页——两条路径
+// 对同一个游标必须给出同一页（§11.5 "游标越界 → 与未命中路径相同行为"）。
+//
+// 先试游标自带的 offset 提示（快路），并用 (updatedAt, id) 双重核对：提示只在"同一份
+// 快照"内有效，快照被重建/淘汰后下标就失去意义，把它当权威会让一次缓存淘汰变成一串错页。
+func (s *idSnapshot) locate(after *domain.CursorPosition) int {
+	if after == nil {
+		return 0
+	}
+	if h := after.Offset; h >= 0 && h < len(s.ids) &&
+		s.ids[h] == after.ModelID && s.micros[h] == after.UpdatedAtMicro {
+		return h + 1
+	}
+	// 慢路：有序定位。25k 组的二分 ≈ 15 次比较，只在"提示缺失/失效"时才走。
+	return sort.Search(len(s.ids), func(i int) bool {
+		return s.micros[i] < after.UpdatedAtMicro ||
+			(s.micros[i] == after.UpdatedAtMicro && s.ids[i] > after.ModelID)
+	})
+}
+
+// sizeOf 估算一份快照占用的字节数（供 LRU 字节预算）。
+//
+// 估算口径与 snapshotBytes 同一条理由：预算是容量上限而不是内存审计，估算刻意**偏保守**
+// （宁可多算）。这里按"字符串头 + 两个数值列 + id 字节数"算，25k 组 26 字符的 id
+// 实测约 1.3 MiB（报告里有实测值）。
+func (s idSnapshot) sizeOf() int64 {
+	const perID = 16 + 4 + 8 // ModelID 字符串头 + int32 + int64
+	n := int64(96)           // 快照自身（三个切片头 + 时间）
+	n += int64(len(s.ids)) * perID
+	for _, id := range s.ids {
+		n += int64(len(id))
+	}
+	return n
+}
+
+// cacheValue 是两份快照的共同契约：都要能用 TTL 判过期（泛型 lookup 需要读起点）。
+//
+// 用约束而不是在 lookup 里对 any 做类型断言：那样会在运行期 panic，而这里漏实现
+// 一个方法本该在编译期就红。
+type cacheValue interface {
+	getStoredAt() time.Time
+}
+
+// lruCache 是带 TTL + LRU 的通用缓存：分面/总数与代表 id 快照共用同一份实现，
+// 只是容量参数与字节估算不同（§10.3 / §11.1）。
+//
+// 为什么做成泛型而不是复制两份：两者的淘汰逻辑、过期语义、统计口径必须**逐字相同**
+// （同一把锁、同样的时钟回拨处理），复制一份就意味着两处会慢慢分叉；而它们的差异
+// 其实只有"值是什么、怎么算大小"。
 //
 // 并发模型：一把互斥锁保护"map + 链表 + 计数器"，**回源查询绝不在锁内执行**
-// （否则整个检索会被串成一列）。单飞通过 inflight map 表达：同键只有一个领头者
-// 回源，其余在 channel 上等它。
-type searchCache struct {
+// （否则整个检索会被串成一列）。
+type lruCache[V cacheValue] struct {
 	mu       sync.Mutex
 	entries  map[searchCacheKey]*list.Element
 	lru      *list.List // 头部最新、尾部最旧
-	inflight map[searchCacheKey]*inflightSearch
 
 	ttl        time.Duration
 	maxEntries int
 	maxBytes   int64
+	sizeOf     func(V) int64
 	bytes      int64
 
 	hits      int64
@@ -89,59 +151,84 @@ type searchCache struct {
 	evictions int64
 }
 
-// newSearchCache 用**已归一**的配置构造缓存（调用点：App.New 里的 normalized()）。
-func newSearchCache(cfg Config) *searchCache {
-	return &searchCache{
-		entries:    make(map[searchCacheKey]*list.Element, cfg.CacheSize),
+// cacheEntry 是 LRU 链表里的节点值（key 冗余存放，淘汰时才能反查 map）。
+type cacheEntry[V cacheValue] struct {
+	key  searchCacheKey
+	val  V
+	size int64
+}
+
+// newLRU 构造一份空缓存（调用方传入**已归一**的容量参数）。
+func newLRU[V cacheValue](ttl time.Duration, maxEntries int, maxBytes int64, sizeOf func(V) int64) *lruCache[V] {
+	return &lruCache[V]{
+		entries:    make(map[searchCacheKey]*list.Element, maxEntries),
 		lru:        list.New(),
-		inflight:   make(map[searchCacheKey]*inflightSearch),
-		ttl:        cfg.CacheTTL,
-		maxEntries: cfg.CacheSize,
-		maxBytes:   cfg.CacheMaxBytes,
+		ttl:        ttl,
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		sizeOf:     sizeOf,
 	}
+}
+
+// searchCache / idCache 是同一实现的两种实例（别名让调用点读起来仍是两个具体缓存）。
+type searchCache = lruCache[facetSnapshot]
+type idCache = lruCache[idSnapshot]
+
+// newSearchCache 构造「分面 + 总数」缓存（调用点：App.New 里的 normalized() 之后）。
+func newSearchCache(cfg Config) *searchCache {
+	return newLRU(cfg.CacheTTL, cfg.CacheSize, cfg.CacheMaxBytes,
+		func(s facetSnapshot) int64 { return snapshotBytes(s.facets) })
+}
+
+// newIDCache 构造「代表 id 快照」缓存（容量独立：§11.1 要求单列 8 份 / 4 MiB）。
+func newIDCache(cfg Config) *idCache {
+	return newLRU(cfg.CacheTTL, cfg.IdSnapshotSize, cfg.IdSnapshotMaxBytes,
+		func(s idSnapshot) int64 { return s.sizeOf() })
 }
 
 // lookup 取一份未过期的快照；命中时把条目提到 LRU 头部。
 //
 // 过期条目当场删除（而不是留着等淘汰）：TTL 是"漏 bump 的兜底"，留着一份已过期的
 // 快照只占容量、还会让后续同样的键反复走过期判定。
-func (c *searchCache) lookup(key searchCacheKey, now time.Time) (facetSnapshot, bool) {
+func (c *lruCache[V]) lookup(key searchCacheKey, now time.Time) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	el, ok := c.entries[key]
 	if !ok {
 		c.misses++
-		return facetSnapshot{}, false
+		var zero V
+		return zero, false
 	}
-	snap := el.Value.(*cacheEntry).snap
+	entry := el.Value.(*cacheEntry[V])
 	// 时钟回拨（now < storedAt）时 now.Sub(...) 为负，按"仍有效"处理：
 	// 因为回拨只可能来自 NTP 校正，把它当过期会让整批缓存瞬间失效，
 	// 而偏旧的上界仍由下一次真正超时的 lookup 兜住。
-	if now.Sub(snap.storedAt) >= c.ttl {
+	if now.Sub(entry.val.getStoredAt()) >= c.ttl {
 		c.removeElement(el)
 		c.misses++
-		return facetSnapshot{}, false
+		var zero V
+		return zero, false
 	}
 	c.lru.MoveToFront(el)
 	c.hits++
-	return snap, true
+	return entry.val, true
 }
 
 // store 写入一份快照，并按条数/字节预算从尾部淘汰。
-func (c *searchCache) store(key searchCacheKey, snap facetSnapshot) {
-	size := snapshotBytes(snap.facets)
+func (c *lruCache[V]) store(key searchCacheKey, val V) {
+	size := c.sizeOf(val)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// 覆盖同一个键：先按旧尺寸扣减，避免字节预算慢慢漂高。
 	if existing, ok := c.entries[key]; ok {
 		c.removeElement(existing)
 	}
-	// 单条就超预算：不存。缓存只是加速手段，不是正确性依赖——为一份超大分面
+	// 单条就超预算：不存。缓存只是加速手段，不是正确性依赖——为一份超大快照
 	// 把整张表挤空（然后自己也被挤掉）是纯亏损。
 	if c.maxEntries <= 0 || size > c.maxBytes {
 		return
 	}
-	el := c.lru.PushFront(&cacheEntry{key: key, snap: snap, size: size})
+	el := c.lru.PushFront(&cacheEntry[V]{key: key, val: val, size: size})
 	c.entries[key] = el
 	c.bytes += size
 	for c.lru.Len() > c.maxEntries || c.bytes > c.maxBytes {
@@ -154,47 +241,34 @@ func (c *searchCache) store(key searchCacheKey, snap facetSnapshot) {
 	}
 }
 
+// remove 主动删掉一个键（快照失效时用：§11.2 第 4 步"删除该条目并按未命中回源"）。
+func (c *lruCache[V]) remove(key searchCacheKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[key]; ok {
+		c.removeElement(el)
+	}
+}
+
 // removeElement 摘掉一个节点并更新索引与字节账（调用方必须持有 mu）。
-func (c *searchCache) removeElement(el *list.Element) {
-	entry := el.Value.(*cacheEntry)
+func (c *lruCache[V]) removeElement(el *list.Element) {
+	entry := el.Value.(*cacheEntry[V])
 	c.lru.Remove(el)
 	delete(c.entries, entry.key)
 	c.bytes -= entry.size
 }
 
-// begin 登记"同键回源中"。返回登记项与"自己是不是领头者"。
-//
-// 领头者负责真正回源并调用 finish；其余等待者在 done 上等结果。
-// 注意：等待者**不参与回源**，因此并发 10 个同键请求只会产生 1 次完整查询（§10.5）。
-func (c *searchCache) begin(key searchCacheKey) (*inflightSearch, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if call, ok := c.inflight[key]; ok {
-		return call, false
-	}
-	call := &inflightSearch{done: make(chan struct{})}
-	c.inflight[key] = call
-	return call, true
-}
-
-// finish 由领头者调用：发布结果（或错误）给所有等待者，并撤销登记。
-func (c *searchCache) finish(key searchCacheKey, call *inflightSearch, snap facetSnapshot, err error) {
-	c.mu.Lock()
-	call.snap, call.err = snap, err
-	if c.inflight[key] == call {
-		delete(c.inflight, key)
-	}
-	c.mu.Unlock()
-	// 先写字段、后关闭：close 建立 happens-before，等待者看到的一定是写好的值。
-	close(call.done)
-}
-
 // stats 返回累计命中/未命中/淘汰数与当前占用字节。
-func (c *searchCache) stats() (hits, misses, evictions, bytes int64) {
+func (c *lruCache[V]) stats() (hits, misses, evictions, bytes int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.hits, c.misses, c.evictions, c.bytes
 }
+
+// storedAt 是两份快照共有的字段（放方法里：泛型 lookup 靠它判 TTL 是否到期）。
+func (s facetSnapshot) getStoredAt() time.Time { return s.storedAt }
+
+func (s idSnapshot) getStoredAt() time.Time { return s.storedAt }
 
 // facetSlotBytes 是单个分面条目的固定开销估计（两个字符串头 + int + 指针开销）。
 const facetSlotBytes = 48
@@ -215,7 +289,7 @@ func snapshotBytes(f domain.Facets) int64 {
 	return n
 }
 
-// searchCacheKeyFor 计算缓存键（设计稿 §10.2）：
+// searchCacheKeyFor 计算缓存键（设计稿 §10.2；§11.1 复用同一个键）：
 //
 //	sha256(policyEpoch | catalogEpoch | ungrouped | 可见性签名 | 归一关键词 | 排序后的分面筛选)
 //
@@ -229,6 +303,8 @@ func snapshotBytes(f domain.Facets) int64 {
 //     缓存可以共享。**不含 userID** 是有意的：否则"同组 N 个用户"会各占一份缓存，
 //     命中率被用户数整除；
 //   - **不含 cursor / limit**：分面与总数与分页位置无关，翻页共用同一份（§10.2）；
+//     代表 id 快照同理——它存的是**整份**列表，分页由调用方按下标切（§11.3）。
+//     把 cursor 写进键会让每一页各占一份快照，正好抵消快照的意义；
 //   - **跳过标志不进键**：SkipFacets/SkipTotal 是**读路径产物**（由缓存层置真），
 //     不是查询语义的一部分；把它们写进键会让"命中"永远算不到"未命中"的回填上。
 //
@@ -309,7 +385,7 @@ func keyStrings(h hash.Hash, values []string) {
 }
 
 // ---------------------------------------------------------------------------
-// 与检索用例的接缝
+// 单飞
 // ---------------------------------------------------------------------------
 
 // errCacheLeaderAborted 是"领头者没跑完就退出了"（panic 传播路径）时发给等待者的错误。
@@ -318,92 +394,321 @@ func keyStrings(h hash.Hash, values []string) {
 // （"共 0 个结果"），而真实原因是回源没跑完。宁可让等待者自己整查一次。
 var errCacheLeaderAborted = errors.New("app: search cache leader aborted")
 
-// searchWithCache 在「分面/总数缓存」之上执行一次检索（设计稿 §10.5）。
+// flightCall 是一次"同键正在回源"的登记项。
 //
-// 三条路径：
+// 为什么自己实现而不用 golang.org/x/sync/singleflight：本仓库的依赖清单是刻意
+// 收紧的（go.mod 只有 5 个直接依赖），为一个 60 行的 map+channel 引入新依赖不划算。
+type flightCall struct {
+	// done 在领头者发布结果（或失败）后关闭；等待者据此苏醒。
+	done chan struct{}
+	// snap / ids / err 只在 done 关闭后读取（close 建立 happens-before）。
+	//
+	// 一次回源同时产出两份缓存，因此单飞也必须是**一份**：分成两个 singleflight
+	// 会让同键并发建出两套不一致的快照/分面（总数与 id 条数对不上）。
+	snap facetSnapshot
+	ids  *idSnapshot
+	err  error
+}
+
+// searchFlight 是同键回源的登记表（两条缓存共用）。
+type searchFlight struct {
+	mu    sync.Mutex
+	calls map[searchCacheKey]*flightCall
+}
+
+func newSearchFlight() *searchFlight {
+	return &searchFlight{calls: make(map[searchCacheKey]*flightCall)}
+}
+
+// begin 登记"同键回源中"。返回登记项与"自己是不是领头者"。
+//
+// 领头者负责真正回源并调用 finish；其余等待者在 done 上等结果。
+// 注意：等待者**不参与回源**，因此并发 10 个同键请求只会产生 1 次完整查询、
+// 1 次快照构建（§10.5、§11.5）。
+func (f *searchFlight) begin(key searchCacheKey) (*flightCall, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if call, ok := f.calls[key]; ok {
+		return call, false
+	}
+	call := &flightCall{done: make(chan struct{})}
+	f.calls[key] = call
+	return call, true
+}
+
+// finish 由领头者调用：发布结果（或错误）给所有等待者，并撤销登记。
+func (f *searchFlight) finish(key searchCacheKey, call *flightCall, snap facetSnapshot, ids *idSnapshot, err error) {
+	f.mu.Lock()
+	call.snap, call.ids, call.err = snap, ids, err
+	if f.calls[key] == call {
+		delete(f.calls, key)
+	}
+	f.mu.Unlock()
+	// 先写字段、后关闭：close 建立 happens-before，等待者看到的一定是写好的值。
+	close(call.done)
+}
+
+// ---------------------------------------------------------------------------
+// 与检索用例的接缝
+// ---------------------------------------------------------------------------
+
+// searchOutcome 是一次检索的产物：结果 + 本页首行在代表 id 快照里的下标。
+//
+// start < 0 表示"这次没有可用的快照"（缓存关闭、快照不可用、退路路径）：调用方据此
+// 不写游标的 offset 提示——宁可少一个提示，也不写一个自己都不确定的下标。
+type searchOutcome struct {
+	res *domain.SearchResult
+	// start 是本页**第一行**在快照里的下标（游标定位的结果）。
+	start int
+}
+
+// noSnapshotStart 是"没有快照可用"的标记值。
+const noSnapshotStart = -1
+
+// searchWithCache 在两层缓存之上执行一次检索（设计稿 §10.5 + §11.2）。
+//
+// 五条路径：
 //   - 关闭缓存（a.cache == nil）→ 直接整查；
-//   - 命中 → 只取列表（SkipFacets/SkipTotal 置真），分面与总数用快照回填；
-//   - 未命中 → 单飞：领头者整查并回填快照，等待者拿快照后**各自**再取一次列表。
+//   - 分面命中 + 快照命中 → **只回表**（ByIDs），分面/总数/顺序都来自缓存；
+//   - 分面命中但快照不在（预算淘汰/被删）→ 退回 §10 的命中路径（只查列表）；
+//   - 未命中 → 单飞：领头者整查 + 构建两份缓存，等待者拿快照各自回表；
+//   - 快照与行对不上（有 id 取不回）→ 删快照、按未命中回源（§11.2 第 4 步）。
 //
-// 关键不变量：**Items 永不来自缓存**。等待者即使拿到了别人的快照，也必须在
-// 自己的事务里重新取列表——可见集、游标位置、排序都可能与领头者那一笔不同
-// （尤其带 cursor 的翻页与刚撤销的 ACL）。这就是"命中路径只省聚合、不省列表"。
+// 关键不变量：**Items 永不来自缓存**。即使等待者拿到了别人的快照，也必须在自己的
+// 事务里按 id 回表（可见集、行内容都可能与领头者那一笔不同）。
 //
 // 事务边界：整段逻辑在调用方的同一个 Tx 内执行（与 Authorizer.Resolve 同一个快照，
 // 见 Search 的注释）。代价是等待者会**持有一个连接**等领头者回源；换来的是
-// "可见性判定与结果集同快照"这条更强的正确性保证。先取样、再开事务会让撤销后的
-// 策略有几十毫秒窗口被旧可见集放行，那不是可以拿吞吐换的东西。
-func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
+// "可见性判定与结果集同快照"这条更强的正确性保证。
+func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec) (searchOutcome, error) {
 	if a.cache == nil {
-		return tx.Models().SearchVisible(ctx, vis, spec)
+		res, err := tx.Models().SearchVisible(ctx, vis, spec)
+		return searchOutcome{res: res, start: noSnapshotStart}, err
 	}
 	key := searchCacheKeyFor(vis, spec)
-	if snap, ok := a.cache.lookup(key, a.clock.Now()); ok {
-		return a.searchListOnly(ctx, tx, vis, spec, snap)
+	now := a.clock.Now()
+	fac, facetOK := a.cache.lookup(key, now)
+	if facetOK {
+		snap, snapOK := a.snapshots.lookup(key, now)
+		if !snapOK {
+			// 快照不在但聚合还在：那是 §10 就能回答的问题（列表实时查，数字来自缓存）。
+			return a.searchListOnly(ctx, tx, vis, spec, fac)
+		}
+		out, hit, err := a.pageFromSnapshot(ctx, tx, vis, spec, fac, snap)
+		if err != nil {
+			return searchOutcome{}, err
+		}
+		if hit {
+			return out, nil
+		}
+		// 有 id 取不回：快照已经与可见集对不上了（§11.2 第 4 步）。删掉它并按未命中回源，
+		// 回源那一笔会顺手重建两份缓存——保守但正确，且只付一次代价。
+		a.snapshots.remove(key)
 	}
 
-	call, leader := a.cache.begin(key)
+	call, leader := a.flight.begin(key)
 	if !leader {
 		select {
 		case <-call.done:
 		case <-ctx.Done():
 			// 请求取消：不再等别人的回源。登记项由领头者负责撤销，这里不碰它。
-			return nil, ctx.Err()
+			return searchOutcome{}, ctx.Err()
 		}
 		if call.err != nil {
 			// 领头者失败（例如它那一笔事务的死锁重试耗尽）：不把别人的失败转嫁给
 			// 本请求，自己整查一次。缓存不参与正确性，所以退化成"无缓存"是对的。
-			return tx.Models().SearchVisible(ctx, vis, spec)
+			res, err := tx.Models().SearchVisible(ctx, vis, spec)
+			return searchOutcome{res: res, start: noSnapshotStart}, err
+		}
+		if call.ids != nil {
+			out, hit, err := a.pageFromSnapshot(ctx, tx, vis, spec, call.snap, *call.ids)
+			if err != nil {
+				return searchOutcome{}, err
+			}
+			if hit {
+				return out, nil
+			}
+			// 别人的快照对我也失效了（例如刚撤权）：本请求不再重复整查（那会把单飞
+			// 放大成 N 次），退回"列表实时查 + 数字用快照"，并把失效条目删掉让后续重建。
+			a.snapshots.remove(key)
 		}
 		return a.searchListOnly(ctx, tx, vis, spec, call.snap)
 	}
 	return a.searchLead(ctx, tx, vis, spec, key, call)
 }
 
-// searchLead 是单飞里的领头者：整查一次、回填缓存、把快照交给等待者。
+// searchLead 是单飞里的领头者：整查一次、构建两份缓存、把结果交给等待者。
 //
 // 用 defer 发布结果而不是在每条返回路径上各写一次：panic 传播时等待者必须被唤醒，
 // 否则它们会永久阻塞在一个已经不可能关闭的 channel 上（请求被取消只是其中一种运气）。
 func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec,
-	key searchCacheKey, call *inflightSearch) (res *domain.SearchResult, err error) {
+	key searchCacheKey, call *flightCall) (out searchOutcome, err error) {
 	var (
-		snap      facetSnapshot
+		fac       facetSnapshot
+		snap      *idSnapshot
 		published bool
 	)
 	defer func() {
 		if published {
-			a.cache.finish(key, call, snap, nil)
+			a.flight.finish(key, call, fac, snap, nil)
 			return
 		}
 		if err == nil {
 			err = errCacheLeaderAborted
 		}
-		a.cache.finish(key, call, facetSnapshot{}, err)
+		a.flight.finish(key, call, facetSnapshot{}, nil, err)
 	}()
 
-	res, err = tx.Models().SearchVisible(ctx, vis, spec)
+	res, err := tx.Models().SearchVisible(ctx, vis, spec)
 	if err != nil {
-		return nil, err
+		return searchOutcome{}, err
 	}
 	// 防御端口违约（(nil, nil)）：后面要解引用，而正确形状是"空结果"。
 	if res == nil {
 		res = &domain.SearchResult{}
 	}
-	snap = facetSnapshot{total: res.TotalEstimate, facets: res.Facets, storedAt: a.clock.Now()}
-	a.cache.store(key, snap)
+	now := a.clock.Now()
+	fac = facetSnapshot{total: res.TotalEstimate, facets: res.Facets, storedAt: now}
+
+	// 代表 id 快照（§11.2）：构建失败或不值得存（太大/口径对不上）都不影响本次响应——
+	// 缓存只是加速手段，下一次请求自然会退回 §10 的路径。
+	start := noSnapshotStart
+	if snap = a.buildIDSnapshot(ctx, tx, vis, spec, res.TotalEstimate, now); snap != nil {
+		a.snapshots.store(key, *snap)
+		// §11.3：整查之后**顺带**算出本页首行的下标（同一次遍历，不额外查询）。
+		start = snap.locate(spec.After)
+	}
+	// 两份缓存**一起**发布，且都要晚于快照构建：若先写分面再建快照，中间的窗口里
+	// 并发请求会"分面命中、快照未就绪"→ 各自退回只查列表（实测 10 并发首请求因此
+	// 变成 10 次列表查询），单飞就漏了。顺序写对之后，同键并发要么都等领头者，
+	// 要么都命中同一份快照。
+	a.cache.store(key, fac)
 	published = true
-	return res, nil
+	return searchOutcome{res: res, start: start}, nil
 }
 
-// searchListOnly 是命中路径：只取列表，分面与总数来自快照。
+// buildIDSnapshot 构建代表 id 快照；返回 nil 表示"这一份不存"（不是错误）。
+//
+// 不存的三种情况（都写在这里，避免"什么时候没缓存"散落到调用点）：
+//   - 查询失败：本请求已经拿到完整结果，快照是纯加速，失败不该冒泡；
+//   - 被 limit 截断：半个列表会让 TotalEstimate 变成截断值（比不缓存更糟）；
+//   - 与整查总数不一致：说明两条路径的口径分叉了（bug），宁可不缓存也不要存一份
+//     与响应自相矛盾的快照。
+func (a *App) buildIDSnapshot(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec,
+	wantTotal int, now time.Time) *idSnapshot {
+	limit := snapshotQueryLimit(a.cfg.IdSnapshotMaxBytes)
+	ids, counts, micros, err := tx.Models().ListRepresentativeIDs(ctx, vis, spec, limit)
+	if err != nil {
+		a.log.Debug("search: id snapshot build failed", "err", err)
+		return nil
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if limit > 0 && len(ids) >= limit {
+		a.log.Debug("search: id snapshot refused (larger than budget)",
+			"ids", len(ids), "limit", limit, "maxBytes", a.cfg.IdSnapshotMaxBytes)
+		return nil
+	}
+	if len(ids) != wantTotal || len(counts) != len(ids) || len(micros) != len(ids) {
+		a.log.Debug("search: id snapshot refused (caliber mismatch)",
+			"ids", len(ids), "total", wantTotal,
+			"counts", len(counts), "micros", len(micros))
+		return nil
+	}
+	return &idSnapshot{ids: ids, counts: counts, micros: micros, storedAt: now}
+}
+
+// snapshotQueryLimit 把字节预算换算成"最多能存多少条 id"，作为快照查询的硬上限。
+//
+// 除的是每条 id 的**固定开销**（不含 id 字节数），所以换出来的是上限而不是精确值：
+// 截断判定只看"返回条数 >= limit"，偏大偏小都只影响"这份快照存不存"，不影响正确性。
+func snapshotQueryLimit(maxBytes int64) int {
+	if maxBytes <= 0 {
+		return 0
+	}
+	const perIDFloor = 28 // 字符串头 + int32 + int64，不含 id 字节
+	return int(maxBytes/perIDFloor) + 1
+}
+
+// pageFromSnapshot 是快照命中路径：按游标定位 → 切 51 个 id → 回表 → 按快照顺序重排。
+//
+// 返回 hit=false 表示"有 id 取不回"：调用方必须把它当快照失效处理（§11.2 第 4 步），
+// **不能**用剩下的行拼一个缺页返回——那正是"代次漏 bump + 代表版本刚被挡掉"时
+// 会多给或少给一条模型的路径。
+func (a *App) pageFromSnapshot(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec,
+	fac facetSnapshot, snap idSnapshot) (searchOutcome, bool, error) {
+	start := snap.locate(spec.After)
+	if start > len(snap.ids) {
+		start = len(snap.ids)
+	}
+	limit := spec.Limit
+	if limit <= 0 {
+		limit = 1
+	}
+	end := start + limit + 1
+	if end > len(snap.ids) {
+		end = len(snap.ids)
+	}
+	window := snap.ids[start:end]
+	if len(window) == 0 {
+		// 游标越过末页：空页 + 快照里的总数（与回源路径同一个答案）。
+		return searchOutcome{
+			res: &domain.SearchResult{
+				Facets:        fac.facets,
+				TotalEstimate: len(snap.ids),
+				PolicyEpoch:   vis.PolicyEpoch,
+			},
+			start: noSnapshotStart,
+		}, true, nil
+	}
+
+	// 纵深防御：回表仍带完整可见性谓词（§11.1），所以快照再旧也取不回被挡掉的行。
+	rows, err := tx.Models().ByIDs(ctx, vis, window)
+	if err != nil {
+		return searchOutcome{}, false, err
+	}
+	if len(rows) != len(window) {
+		return searchOutcome{}, false, nil
+	}
+	byID := make(map[domain.ModelID]domain.ModelSummary, len(rows))
+	for _, s := range rows {
+		byID[s.ID] = s
+	}
+	// 按**快照顺序**重排：ByIDs 不保证顺序（SQL 侧排序只会白付一次 filesort），
+	// 而列表顺序是语义（updated_at DESC, id ASC）。
+	items := make([]domain.ModelSummary, 0, len(window))
+	for k, id := range window {
+		summary, ok := byID[id]
+		if !ok {
+			// 条数相等但内容对不上（端口违约）：同样按失效处理，不在缺行的页面上碰运气。
+			return searchOutcome{}, false, nil
+		}
+		// versionCount 取快照里的 counts（§11.2 第 4 步）：那是一次聚合算出来的可见版本数，
+		// 回表侧算不出来（它需要另一条 GROUP BY，正是快照要省掉的东西）。
+		summary.VersionCount = int(snap.counts[start+k])
+		items = append(items, summary)
+	}
+	return searchOutcome{
+		res: &domain.SearchResult{
+			Items:         items,
+			Facets:        fac.facets,
+			TotalEstimate: len(snap.ids),
+			PolicyEpoch:   vis.PolicyEpoch,
+		},
+		start: start,
+	}, true, nil
+}
+
+// searchListOnly 是 §10 的命中路径（快照不可用时的退路）：只取列表，分面与总数来自缓存。
 func (a *App) searchListOnly(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec,
-	snap facetSnapshot) (*domain.SearchResult, error) {
+	snap facetSnapshot) (searchOutcome, error) {
 	// spec 是值拷贝：给适配器的这份副本带上"跳过聚合"的标志，不影响调用方。
 	spec.SkipFacets = true
 	spec.SkipTotal = true
 	res, err := tx.Models().SearchVisible(ctx, vis, spec)
 	if err != nil {
-		return nil, err
+		return searchOutcome{}, err
 	}
 	if res == nil {
 		res = &domain.SearchResult{}
@@ -412,5 +717,5 @@ func (a *App) searchListOnly(ctx context.Context, tx Tx, vis domain.VisibilityFi
 	// 因此不需要深拷贝（任何一方要改都必须先复制）。
 	res.Facets = snap.facets
 	res.TotalEstimate = snap.total
-	return res, nil
+	return searchOutcome{res: res, start: noSnapshotStart}, nil
 }

@@ -104,6 +104,19 @@ type CursorPosition struct {
 	// PolicyEpoch / CatalogEpoch 绑定目录与策略代次。
 	PolicyEpoch  int64 `json:"policyEpoch"`
 	CatalogEpoch int64 `json:"catalogEpoch"`
+
+	// Offset 是"续页第一行在**代表 id 快照**里的下标减一"，即游标那次排序里的行号
+	// （设计稿 §11.3）。零值 = 没有提示（`omitempty`，客户端无感：游标始终是不透明串）。
+	//
+	// 为什么是**提示**而不是权威：快照会被 TTL 淘汰、会被 LRU 挤掉、会被代次换掉，
+	// 游标里的下标只在"同一份快照"内有效。命中路径因此必须先核对快照里该下标的
+	// (updatedAt, id) 是否就是这个游标，不一致就回退到有序定位（见
+	// app/searchcache.go 的 idSnapshot.locate）。把它当权威的话，一次缓存淘汰就会
+	// 让翻页静默跳到错误的行——那比慢几十微秒贵得多。
+	//
+	// 为什么放这里而不是单独一个 map[cursor]offset：游标本来就随响应发给客户端、
+	// 随请求回来，缓存侧不必再维护一张"游标 → 下标"的无限增长表。
+	Offset int `json:"offset,omitempty"`
 }
 
 // FacetCount 是分面计数条目。

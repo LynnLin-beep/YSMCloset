@@ -174,3 +174,54 @@ func TestSearchCacheConfigDefaults(t *testing.T) {
 		t.Fatalf("CacheDisabled=true 被归一成了开启")
 	}
 }
+
+// TestIDSnapshotConfigDefaults 钉住代表 id 快照（设计稿 §11.1）的两支默认值与回落。
+//
+// 与 §10 的三支同一裁决：<=0 一律回落。IdSnapshotMaxBytes<=0 会让快照"一份都存不下"
+// （snapshotQueryLimit 返回 0 → 查询无限条 → 条数 >= limit 判定成"太大"→ 永不缓存），
+// IdSnapshotSize<=0 会让 LRU 一条都不存——两者都是"配错就静默退化成关闭"，
+// 而 §11 的收益（340 ms → 50 ms）只在配置正确时存在。
+//
+// 默认值以 DefaultConfig() 为唯一来源（不抄字面量：两处分叉时这里会红）。
+func TestIDSnapshotConfigDefaults(t *testing.T) {
+	defaults := DefaultConfig()
+	if defaults.IdSnapshotSize != 8 {
+		t.Fatalf("IdSnapshotSize = %d, want 8（设计稿 §11.1）", defaults.IdSnapshotSize)
+	}
+	if defaults.IdSnapshotMaxBytes != 4<<20 {
+		t.Fatalf("IdSnapshotMaxBytes = %d, want 4 MiB（设计稿 §11.1）", defaults.IdSnapshotMaxBytes)
+	}
+	// 与 §10 的预算相互独立：改其中一边不得影响另一边。
+	if defaults.IdSnapshotMaxBytes == defaults.CacheMaxBytes {
+		t.Fatalf("两份缓存的字节预算被配成了同一个值（%d）：§11.1 要求容量独立",
+			defaults.IdSnapshotMaxBytes)
+	}
+
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"零值 Config", Config{}},
+		{"显式零", Config{IdSnapshotSize: 0, IdSnapshotMaxBytes: 0}},
+		{"负值", Config{IdSnapshotSize: -1, IdSnapshotMaxBytes: -1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := c.cfg.normalized()
+			if got.IdSnapshotSize != defaults.IdSnapshotSize {
+				t.Fatalf("normalized().IdSnapshotSize = %d, want %d（<=0 必须回落）",
+					got.IdSnapshotSize, defaults.IdSnapshotSize)
+			}
+			if got.IdSnapshotMaxBytes != defaults.IdSnapshotMaxBytes {
+				t.Fatalf("normalized().IdSnapshotMaxBytes = %d, want %d（<=0 必须回落）",
+					got.IdSnapshotMaxBytes, defaults.IdSnapshotMaxBytes)
+			}
+		})
+	}
+
+	// 显式正值原样生效：回落分支不能顺手覆盖合法配置。
+	got := (Config{IdSnapshotSize: 3, IdSnapshotMaxBytes: 1 << 20}).normalized()
+	if got.IdSnapshotSize != 3 || got.IdSnapshotMaxBytes != 1<<20 {
+		t.Fatalf("显式快照配置被覆盖: %+v", got)
+	}
+}

@@ -1072,3 +1072,331 @@ func TestSearchSkipFlagsIssueOnlyListQuery(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// 代表 id 快照（设计稿 §11）：ListRepresentativeIDs / ByIDs
+// ---------------------------------------------------------------------------
+
+// addRestrictedTagTo 给某行挂一个"只授权给 groupID"的受限标签（模拟 ACL 挡掉一个版本）。
+//
+// 用途：§11.5 的安全用例要求"某个代表版本被挡掉"能被两种读路径一致地看见；
+// 这里直接走生产写入（Tags.Create + Policies.Set + PatchMetadata），不手改表。
+func addRestrictedTagTo(t *testing.T, db *DB, id domain.ModelID, tagID domain.TagID, groupID domain.GroupID) {
+	t.Helper()
+	var rowVersion int64
+	if err := db.sql.QueryRow(`SELECT row_version FROM models WHERE id = ?`, id).Scan(&rowVersion); err != nil {
+		t.Fatalf("read row_version of %s: %v", id, err)
+	}
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Identities().CreateGroup(ctx, domain.Group{ID: groupID, Name: string(groupID), CreatedAt: testNow}); err != nil {
+			return err
+		}
+		if err := tx.Tags().Create(ctx, domain.Tag{
+			ID: tagID, Type: domain.TagCustom, Name: string(tagID), Canonical: string(tagID),
+		}); err != nil {
+			return err
+		}
+		if err := tx.Policies().Set(ctx, tagID, []domain.GroupID{groupID}, testNow); err != nil {
+			return err
+		}
+		_, err := tx.Models().PatchMetadata(ctx, id, rowVersion,
+			domain.MetadataPatch{AddTags: []domain.TagID{tagID}}, testNow.Add(time.Hour))
+		return err
+	}); err != nil {
+		t.Fatalf("restricted tag on %s: %v", id, err)
+	}
+}
+
+// listRepIDs 走端口上的 ListRepresentativeIDs（limit<=0 = 不限）。
+func listRepIDs(t *testing.T, db *DB, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) ([]domain.ModelID, []int32, []int64) {
+	t.Helper()
+	var (
+		ids    []domain.ModelID
+		counts []int32
+		micros []int64
+	)
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		ids, counts, micros, err = tx.Models().ListRepresentativeIDs(ctx, vis, spec, limit)
+		return err
+	}); err != nil {
+		t.Fatalf("ListRepresentativeIDs: %v", err)
+	}
+	return ids, counts, micros
+}
+
+// walkSearch 用游标逐页走完整查，返回 (ids, 每行 versionCount)。
+//
+// 这是"回源路径"的权威口径：快照的 ids/counts 必须与它逐条相等（设计稿 §11.5 等价性）。
+func walkSearch(t *testing.T, db *DB, vis domain.VisibilityFilter, base domain.SearchSpec, pageSize int) ([]domain.ModelID, []int32) {
+	t.Helper()
+	var (
+		ids    []domain.ModelID
+		counts []int32
+		after  *domain.CursorPosition
+	)
+	for page := 0; page < 100; page++ {
+		spec := base
+		spec.Limit = pageSize
+		spec.After = after
+		var res *domain.SearchResult
+		if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			var err error
+			res, err = tx.Models().SearchVisible(ctx, vis, spec)
+			return err
+		}); err != nil {
+			t.Fatalf("SearchVisible(page %d): %v", page, err)
+		}
+		items := res.Items
+		hasNext := len(items) > pageSize
+		if hasNext {
+			items = items[:pageSize]
+		}
+		for _, it := range items {
+			ids = append(ids, it.ID)
+			counts = append(counts, int32(it.VersionCount))
+		}
+		if !hasNext {
+			return ids, counts
+		}
+		last := items[len(items)-1]
+		after = &domain.CursorPosition{
+			UpdatedAtMicro: last.UpdatedAt.UTC().UnixMicro(),
+			ModelID:        last.ID,
+		}
+	}
+	t.Fatalf("翻页超过 100 页：数据集或游标有问题")
+	return nil, nil
+}
+
+// TestListRepresentativeIDsMatchesSearchOrder 是 §11.5 的等价性用例（适配器层）：
+// 快照构建出来的 (id, versionCount) 序列必须与整查逐页走完的结果**逐条相等**。
+//
+// 为什么要在适配器层单独钉：app 层的等价性用例用的是内存假件，它证明不了 SQL 的
+// "代表版本选取 + 排序"与"整查"是同一套口径——那恰好是最容易分叉的地方
+// （快照走 MIN(打包键) 的副产品，整查走 rep_id 回表 + ORDER BY updated_at）。
+func TestListRepresentativeIDsMatchesSearchOrder(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+
+	wantIDs, wantCounts := walkSearch(t, f.db, vis, domain.SearchSpec{}, 2)
+	if len(wantIDs) != 3 {
+		t.Fatalf("数据集应有 3 个代表版本（两组 + 未分组 solo），实得 %d: %v", len(wantIDs), wantIDs)
+	}
+
+	ids, counts, micros := listRepIDs(t, f.db, vis, domain.SearchSpec{}, 0)
+	if !reflect.DeepEqual(ids, wantIDs) {
+		t.Fatalf("快照 id 序 = %v, want %v（必须与整查 Items 同序）", ids, wantIDs)
+	}
+	if !reflect.DeepEqual(counts, wantCounts) {
+		t.Fatalf("快照 versionCount = %v, want %v（必须与列表徽标同口径）", counts, wantCounts)
+	}
+	if len(micros) != len(ids) {
+		t.Fatalf("micros = %d 条, want %d（与 ids 对齐）", len(micros), len(ids))
+	}
+	// micros 必须与整查里的 updatedAt 一致：它是游标定位的排序键，错一位就会错一页。
+	for i, id := range ids {
+		var updated int64
+		if err := f.db.sql.QueryRow(`SELECT updated_at FROM models WHERE id = ?`, id).Scan(&updated); err != nil {
+			t.Fatalf("read updated_at of %s: %v", id, err)
+		}
+		if micros[i] != updated {
+			t.Fatalf("%s 的排序键 = %d, want %d", id, micros[i], updated)
+		}
+	}
+
+	// 上限：limit=2 时只返回前 2 条（调用方据 len == limit 判定"这份快照太大，别存"）。
+	capped, cappedCounts, _ := listRepIDs(t, f.db, vis, domain.SearchSpec{}, 2)
+	if !reflect.DeepEqual(capped, wantIDs[:2]) || !reflect.DeepEqual(cappedCounts, wantCounts[:2]) {
+		t.Fatalf("limit=2 返回 %v/%v, want %v/%v", capped, cappedCounts, wantIDs[:2], wantCounts[:2])
+	}
+
+	// 游标不影响快照：整份列表永远从第一行开始（分页由调用方按下标切）。
+	after := &domain.CursorPosition{UpdatedAtMicro: micros[0], ModelID: ids[0]}
+	withCursor, _, _ := listRepIDs(t, f.db, vis, domain.SearchSpec{After: after}, 0)
+	if !reflect.DeepEqual(withCursor, wantIDs) {
+		t.Fatalf("带游标时返回 %v, want %v（快照必须忽略 After）", withCursor, wantIDs)
+	}
+}
+
+// TestListRepresentativeIDsRespectsACL 钉住"可见性先于收敛"在快照路径上同样成立：
+// 把组 A 的代表版本（a-1.10）挂上只授权给 group-other 的受限标签后，
+// 代表版本退回 a-1.9、versionCount 退到 2，且未授权用户拿不到 a-1.10。
+func TestListRepresentativeIDsRespectsACL(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+	addRestrictedTagTo(t, f.db, "a-1.10", "tag-restricted-a", "group-other")
+
+	ids, counts, _ := listRepIDs(t, f.db, vis, domain.SearchSpec{}, 0)
+	wantIDs, wantCounts := walkSearch(t, f.db, vis, domain.SearchSpec{}, 2)
+	if !reflect.DeepEqual(ids, wantIDs) || !reflect.DeepEqual(counts, wantCounts) {
+		t.Fatalf("ACL 下快照 (%v/%v) 与整查 (%v/%v) 不一致", ids, counts, wantIDs, wantCounts)
+	}
+	for _, id := range ids {
+		if id == "a-1.10" {
+			t.Fatalf("不可见的代表版本仍出现在快照里: %v", ids)
+		}
+	}
+	// 组 A 的代表退回 1.9，版本数 2（1.10 被挡掉）。
+	for i, id := range ids {
+		if id == "a-1.9" && counts[i] != 2 {
+			t.Fatalf("a-1.9 的 versionCount = %d, want 2（被 ACL 挡掉的版本不计数）", counts[i])
+		}
+	}
+}
+
+// TestListRepresentativeIDsUngrouped 钉住逐版本形态：一行一个版本、versionCount 恒 1、
+// 顺序仍是 (updated_at DESC, id ASC)，且**不发分组聚合**（Ungrouped 走的是原来的快路径）。
+func TestListRepresentativeIDsUngrouped(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+	spec := domain.SearchSpec{Ungrouped: true}
+
+	ids, counts, _ := listRepIDs(t, f.db, vis, spec, 0)
+	wantIDs, wantCounts := walkSearch(t, f.db, vis, spec, 2)
+	if !reflect.DeepEqual(ids, wantIDs) {
+		t.Fatalf("逐版本快照 = %v, want %v", ids, wantIDs)
+	}
+	if !reflect.DeepEqual(counts, wantCounts) {
+		t.Fatalf("逐版本 versionCount = %v, want %v", counts, wantCounts)
+	}
+	for i, c := range counts {
+		if c != 1 {
+			t.Fatalf("第 %d 条 versionCount = %d, want 1（逐版本模式）", i, c)
+		}
+	}
+
+	// SQL 形状：逐版本路径不得出现分组聚合（它是快路径，白付一次 GROUP BY 就是回退）。
+	rec := &recordingQuerier{}
+	if err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
+		sqltx, ok := atx.(*tx)
+		if !ok {
+			t.Fatalf("unexpected Tx implementation %T", atx)
+		}
+		rec.querier = sqltx.q
+		_, _, _, err := (&modelRepo{q: rec}).ListRepresentativeIDs(ctx, vis, spec, 0)
+		return err
+	}); err != nil {
+		t.Fatalf("ListRepresentativeIDs: %v", err)
+	}
+	if got := rec.countMatching(`GROUP BY v.gk`); got != 0 {
+		t.Fatalf("逐版本路径发了 %d 次分组聚合, want 0", got)
+	}
+}
+
+// TestByIDsRespectsVisibility 钉住 §11.1 的纵深防御：按 id 回表**仍然带可见性谓词**——
+// 快照再旧，被挡掉的版本也取不回来（"取回条数 < 请求条数"正是 app 层判定快照失效的依据）。
+func TestByIDsRespectsVisibility(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+	addRestrictedTagTo(t, f.db, "a-1.10", "tag-restricted-a", "group-other")
+
+	var got []domain.ModelSummary
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		got, err = tx.Models().ByIDs(ctx, vis, []domain.ModelID{"a-1.9", "a-1.10", "solo", "does-not-exist"})
+		return err
+	}); err != nil {
+		t.Fatalf("ByIDs: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("取回 %d 行, want 2（不可见/不存在都必须缺席）: %+v", len(got), got)
+	}
+	byID := map[domain.ModelID]domain.ModelSummary{}
+	for _, s := range got {
+		byID[s.ID] = s
+	}
+	if _, ok := byID["a-1.10"]; ok {
+		t.Fatalf("不可见的 a-1.10 被按 id 取回了（可见性谓词漏了）")
+	}
+	if _, ok := byID["solo"]; !ok {
+		t.Fatalf("可见的 solo 没取回来: %+v", got)
+	}
+
+	// 字段必须与列表条目逐字段一致（快照命中路径的响应就是这些行拼起来的）：
+	// 只比 VersionCount 之外的内容——VersionCount 是组口径，由调用方按快照 counts 覆盖。
+	var listed *domain.ModelSummary
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		res, err := tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+		if err != nil {
+			return err
+		}
+		for i := range res.Items {
+			if res.Items[i].ID == "solo" {
+				listed = &res.Items[i]
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	if listed == nil {
+		t.Fatalf("列表里没有 solo：用例假设失败")
+	}
+	viaIDs := byID["solo"]
+	listed.VersionCount = viaIDs.VersionCount // 见端口注释：ByIDs 不计算组口径
+	if !reflect.DeepEqual(viaIDs, *listed) {
+		t.Fatalf("ByIDs 行与列表行不一致:\n got %+v\nwant %+v", viaIDs, *listed)
+	}
+
+	// 空入参：不发查询、返回空（不报错）。
+	var empty []domain.ModelSummary
+	if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+		var err error
+		empty, err = tx.Models().ByIDs(ctx, vis, nil)
+		return err
+	}); err != nil {
+		t.Fatalf("ByIDs(nil): %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("ByIDs(nil) = %+v, want 空", empty)
+	}
+}
+
+// TestByIDsIssuesNoAggregateOrSort 用 **SQL 形状**钉住 §11 的核心主张：
+// 命中路径**不再做 GROUP BY、不再排序**——有序 id 列表已经在快照里了。
+//
+// 为什么必须形状断言：ByIDs 的返回行集合与"整查一页"看起来一样（等价性用例已经证明
+// 逐字段相等），只有"这条 SQL 里有没有聚合/排序"能区分 340 ms 与 50 ms。
+// 变异自检：给 ByIDs 加回 `ORDER BY m.updated_at DESC, m.id ASC`（"顺手排一下"）→ 本用例红。
+func TestByIDsIssuesNoAggregateOrSort(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+	rec := &recordingQuerier{}
+	if err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
+		sqltx, ok := atx.(*tx)
+		if !ok {
+			t.Fatalf("unexpected Tx implementation %T", atx)
+		}
+		rec.querier = sqltx.q
+		rows, err := (&modelRepo{q: rec}).ByIDs(ctx, vis, []domain.ModelID{"a-1.10", "b-2.0", "solo"})
+		if err != nil {
+			return err
+		}
+		if len(rows) != 3 {
+			t.Fatalf("取回 %d 行, want 3", len(rows))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ByIDs: %v", err)
+	}
+	// 只看**按 id 回表的那条**查询：同一次调用还会取标签，而标签查询按
+	// (type, canonical) 排序是列表路径逐字同源的既定行为（它不扫可见集、不排组）。
+	var rowQuery string
+	for _, q := range rec.queries {
+		if strings.Contains(q, `m.id IN (`) {
+			rowQuery = q
+		}
+	}
+	if rowQuery == "" {
+		t.Fatalf("没有记录到按 id 回表的查询: %v", rec.queries)
+	}
+	for _, frag := range []string{`GROUP BY`, `ORDER BY`, `COUNT(`, `OVER (`} {
+		if strings.Contains(rowQuery, frag) {
+			t.Fatalf("命中路径的回表查询含 %q，want 无聚合/无排序/无窗口:\n%s", frag, rowQuery)
+		}
+	}
+	if got := rec.countMatching(`ORDER BY`); got != 1 {
+		t.Fatalf("ORDER BY 共出现 %d 次, want 1（只剩标签查询那一处）", got)
+	}
+}
