@@ -18,11 +18,15 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
+	"github.com/ysm-model-manager/ymm/internal/wire"
 	"github.com/ysm-model-manager/ymm/tests/perf"
 )
 
@@ -47,6 +51,8 @@ func main() {
 		err = runAll(ctx, args)
 	case "explain":
 		err = runExplain(ctx, args)
+	case "cachewatch":
+		err = runCacheWatch(ctx, args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -66,6 +72,7 @@ func usage() {
   run      在已有基准库上跑负载并输出分位延迟
   all      gen + 预热 + 单并发 + 10 并发（一键出报告数字）
   explain  用 MariaDB slow_log 抓真实 SQL 并给出 EXPLAIN
+  cachewatch 验证「代次失效」：命中后改标签，再请求必须 miss 且数字更新
 
 公共参数：
   -dsn       YMM_DB_DSN（默认取环境变量）
@@ -131,6 +138,8 @@ func runMeasure(ctx context.Context, args []string) error {
 	warmup := fs.Int("warmup", 50, "预热轮数（丢弃）")
 	mode := fs.String("only", "", "只跑名字匹配的用例（逗号分隔子串）")
 	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本（?grouped=false）")
+	viaApp := fs.Bool("via-app", false, "经 app.App.Search/Suggest 执行（会经过检索缓存；默认走仓储，不含缓存）")
+	dumpSamples := fs.Bool("dump-samples", false, "在 -json 里附每个样本的延迟（毫秒），用于看首次未命中与跨 TTL 尖峰")
 	fs.Parse(args)
 
 	db, dsn, err := openExisting(ctx, o)
@@ -143,32 +152,79 @@ func runMeasure(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	runner := &perf.Runner{DB: db, Meta: meta, Ungrouped: !*grouped, Warn: func(f string, a ...any) {
-		fmt.Fprintf(os.Stderr, f+"\n", a...)
-	}}
-	fmt.Printf("库=%s 数据集：模型 %d，分组 %d 组/%d 个已分组模型；模式=%s\n",
-		o.dbName, meta.Models, meta.Groups, meta.GroupedModels, modeLabel(*grouped))
+	warn := func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
+	runner := &perf.Runner{DB: db, Meta: meta, Ungrouped: !*grouped, Warn: warn}
+	var appRunner *perf.AppRunner
+	if *viaApp {
+		appRunner, err = openAppRunner(dsn, meta, !*grouped, warn)
+		if err != nil {
+			return err
+		}
+	}
+	fmt.Printf("库=%s 数据集：模型 %d，分组 %d 组/%d 个已分组模型；模式=%s；路径=%s\n",
+		o.dbName, meta.Models, meta.Groups, meta.GroupedModels, modeLabel(*grouped), perfPathLabel(*viaApp))
+	if *viaApp {
+		hits, misses, evictions, bytes := appRunner.CacheStats()
+		fmt.Printf("缓存（app 层）：TTL=%s 生效；起始 hits=%d misses=%d evictions=%d bytes=%d\n",
+			envCacheTTL(), hits, misses, evictions, bytes)
+	}
 	if *warmup > 0 {
 		fmt.Printf("warmup: %d 轮混合请求（丢弃）\n", *warmup)
-		if err := runner.Warmup(ctx, *warmup); err != nil {
+		if appRunner != nil {
+			if err := appRunner.Warmup(ctx, *warmup); err != nil {
+				return err
+			}
+		} else if err := runner.Warmup(ctx, *warmup); err != nil {
 			return err
 		}
 	}
 	cases := filterCases(perf.Cases(), *mode)
 	summaries := make([]perf.Summary, 0, len(cases))
+	samples := map[string][]float64{}
+	cacheDeltas := map[string]map[string]int64{}
 	started := time.Now()
 	for _, c := range cases {
-		s, err := runner.Run(ctx, c, *conc, *iterations)
+		if appRunner != nil && c.Kind == perf.KindResolveOnly {
+			continue // app 层没有「只做可见性解析」的入口，跳过（不参与判定）
+		}
+		var (
+			s              perf.Summary
+			per            []float64
+			h0, m0, e0, b0 int64
+		)
+		if appRunner != nil {
+			h0, m0, e0, b0 = appRunner.CacheStats()
+		}
+		if appRunner != nil {
+			s, per, err = appRunner.Run(ctx, c, *conc, *iterations)
+		} else {
+			s, err = runner.Run(ctx, c, *conc, *iterations)
+		}
 		if err != nil {
 			return fmt.Errorf("用例 %s: %w", c.Name, err)
 		}
 		summaries = append(summaries, s)
-		fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f\n",
-			s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS)
+		if *dumpSamples && per != nil {
+			samples[c.Name] = per
+		}
+		if appRunner != nil {
+			h1, m1, e1, b1 := appRunner.CacheStats()
+			cacheDeltas[c.Name] = map[string]int64{
+				"hits": h1 - h0, "misses": m1 - m0, "evictions": e1 - e0, "bytes": b1 - b0,
+			}
+			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f  cache(hits=%d misses=%d)\n",
+				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS, h1-h0, m1-m0)
+		} else {
+			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f\n",
+				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS)
+		}
 	}
 	worst, failed := perf.Aggregate(summaries)
 	fmt.Printf("\n并发=%d 迭代=%d 用时=%.1fs\n", *conc, *iterations, time.Since(started).Seconds())
 	printTable(os.Stdout, summaries)
+	if appRunner != nil {
+		printCacheTable(os.Stdout, cases, cacheDeltas)
+	}
 	fmt.Printf("\n最差 p95：%s = %.1f ms（阈值 %.0f ms）\n", worst.Case, worst.P95ms, worst.TargetMS)
 	if len(failed) == 0 {
 		fmt.Printf("结论：全部用例满足 p95 ≤ %.0f ms\n", perf.TargetP95.Seconds()*1000)
@@ -176,28 +232,215 @@ func runMeasure(ctx context.Context, args []string) error {
 		fmt.Printf("结论：不达标，超阈值用例：%s\n", strings.Join(failed, ", "))
 	}
 	if o.out != "" {
-		return writeJSON(o.out, map[string]any{
+		report := map[string]any{
 			"machine":     perf.ProbeMachine(ctx, dsn, o.dataPath),
 			"server":      mustSettings(ctx, dsn),
 			"dataset":     meta,
 			"grouped":     *grouped,
 			"mode":        modeLabel(*grouped),
+			"viaApp":      *viaApp,
+			"cacheTTL":    envCacheTTL(),
 			"db":          o.dbName,
 			"concurrency": *conc,
 			"iterations":  *iterations,
 			"summaries":   summaries,
 			"failed":      failed,
-		})
+		}
+		if appRunner != nil {
+			hits, misses, evictions, bytes := appRunner.CacheStats()
+			report["cache"] = map[string]int64{"hits": hits, "misses": misses, "evictions": evictions, "bytes": bytes}
+			report["cachePerCase"] = cacheDeltas
+		}
+		if *dumpSamples {
+			report["samples"] = samples
+		}
+		return writeJSON(o.out, report)
 	}
 	return nil
 }
 
-// modeLabel 是报告里用的模式名：默认收敛 vs 逐版本（?grouped=false）。
+// openAppRunner 组装真实应用层（wire.Build），用于测量分面/总数缓存。
+//
+// 为什么走 wire 而不是手搭 Deps：块 3 的被测对象就是"部署时的那条装配"——
+// 缓存的配置（YMM_CACHE_* 环境变量）、authorizer、planner 都来自同一处；
+// 手搭一份会让"测的缓存"与"线上缓存"可能是两套参数。
+func openAppRunner(dsn string, meta *perf.Meta, ungrouped bool, warn func(string, ...any)) (*perf.AppRunner, error) {
+	dataDir := filepath.Join(os.Getenv("YMM_TMP"), "bench-data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, err
+	}
+	rt, err := wire.Build(wire.Options{DSN: dsn, DataDir: dataDir})
+	if err != nil {
+		return nil, fmt.Errorf("组装 app（wire）: %w", err)
+	}
+	return &perf.AppRunner{
+		App:       rt.App,
+		Store:     rt.DB,
+		Meta:      meta,
+		Principal: perf.AppPrincipal(meta),
+		Ungrouped: ungrouped,
+		Warn:      warn,
+	}, nil
+}
+
+// perfPathLabel 说明这次测量走的是哪条路径（报告里的数字必须能自证）。
+func perfPathLabel(viaApp bool) string {
+	if viaApp {
+		return "app.Search（含分面/总数缓存）"
+	}
+	return "仓库直连（无缓存，块 1/2 口径）"
+}
+
+// envCacheTTL 打印生效的缓存 TTL（来自 YMM_CACHE_TTL，默认 30s），让产物自证。
+func envCacheTTL() string {
+	if v := strings.TrimSpace(os.Getenv("YMM_CACHE_TTL")); v != "" {
+		return v + "（YMM_CACHE_TTL）"
+	}
+	return "30s（默认）"
+}
+
+// printCacheTable 打印每个用例的缓存命中/未命中（块 3 的命中率证据）。
+func printCacheTable(w *os.File, cases []perf.Case, deltas map[string]map[string]int64) {
+	fmt.Fprintf(w, "\n| 用例 | hits | misses | 命中率 |\n|---|---:|---:|---:|\n")
+	for _, c := range cases {
+		d, ok := deltas[c.Name]
+		if !ok {
+			continue
+		}
+		total := d["hits"] + d["misses"]
+		rate := "—"
+		if total > 0 {
+			rate = fmt.Sprintf("%.0f%%", 100*float64(d["hits"])/float64(total))
+		}
+		fmt.Fprintf(w, "| %s | %d | %d | %s |\n", c.Name, d["hits"], d["misses"], rate)
+	}
+}
 func modeLabel(grouped bool) string {
 	if grouped {
 		return "默认（组收敛）"
 	}
+
 	return "逐版本（grouped=false）"
+}
+
+// ---- cachewatch -----------------------------------------------------------
+//
+// 验证「代次失效」：缓存命中后改一次标签（走生产写路径 PatchMetadata，它会递增
+// catalog_epoch），再请求同一条查询，必须变成 miss 且数字更新。
+//
+// 为什么一次进程内做完：缓存是**进程内内存**，换进程就等于换缓存，跨进程无法观察命中/失效。
+// 为什么用 PatchMetadata 而不是 UPDATE：它是生产里唯一的普通标签写入路径，
+// 手工 SQL 改 model_tags 不会 bump 代次，测出来的会是"缓存不失效"的假象。
+
+func runCacheWatch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("cachewatch", flag.ExitOnError)
+	o := commonFlags(fs)
+	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本")
+	fs.Parse(args)
+
+	db, dsn, err := openExisting(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	meta, err := loadMeta(ctx, dsn, o.dbName)
+	if err != nil {
+		return err
+	}
+	if len(meta.Authors) == 0 {
+		return fmt.Errorf("基准库没有 author 标签")
+	}
+	warn := func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
+	runner, err := openAppRunner(dsn, meta, !*grouped, warn)
+	if err != nil {
+		return err
+	}
+	c := caseByName("facet_only")
+	if c.Name == "" {
+		return fmt.Errorf("找不到 facet_only 用例")
+	}
+
+	probe := func(label string) (perf.ProbeResult, error) {
+		h0, m0, _, _ := runner.CacheStats()
+		t0 := time.Now()
+		res, err := runner.Probe(ctx, c)
+		d := time.Since(t0)
+		h1, m1, _, _ := runner.CacheStats()
+		if err != nil {
+			return res, err
+		}
+		fmt.Printf("%-10s total=%-6d facetSum=%-8d items=%-3d 耗时=%7.1fms cache(hits+%d misses+%d)\n",
+			label, res.Total, res.FacetSum, res.Items, float64(d.Microseconds())/1000.0, h1-h0, m1-m0)
+		return res, nil
+	}
+
+	before, err := probe("miss(1st)")
+	if err != nil {
+		return err
+	}
+	hit, err := probe("hit(2nd)")
+	if err != nil {
+		return err
+	}
+	if before.Total != hit.Total || before.FacetSum != hit.FacetSum {
+		return fmt.Errorf("命中与未命中的数字不一致：%+v vs %+v", before, hit)
+	}
+	if hit.FirstID == "" {
+		return fmt.Errorf("首页为空，无法挑一个可见模型改标签")
+	}
+
+	// 改标签：给首页第一条模型加一个它还没有的 author 标签（走 PatchMetadata）。
+	var added domain.TagID
+	err = runner.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		tags, err := tx.Models().TagsForModel(ctx, hit.FirstID)
+		if err != nil {
+			return err
+		}
+		have := map[domain.TagID]bool{}
+		for _, t := range tags {
+			have[t.ID] = true
+		}
+		for _, cand := range meta.Authors {
+			if !have[cand] {
+				added = cand
+				break
+			}
+		}
+		if added == "" {
+			return fmt.Errorf("模型 %s 已持有全部 author 标签", hit.FirstID)
+		}
+		m, err := tx.Models().Get(ctx, hit.FirstID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Models().PatchMetadata(ctx, hit.FirstID, m.RowVersion,
+			domain.MetadataPatch{AddTags: []domain.TagID{added}}, time.Now())
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("改标签: %w", err)
+	}
+	fmt.Printf("改标签：模型 %s += %s（PatchMetadata，已 bump catalog_epoch）\n", hit.FirstID, added)
+
+	after, err := probe("miss(3rd)")
+	if err != nil {
+		return err
+	}
+	if after.FacetSum != hit.FacetSum+1 {
+		return fmt.Errorf("改标签后分面指纹应 +1：%d → %d（未更新说明缓存没失效）", hit.FacetSum, after.FacetSum)
+	}
+	fmt.Printf("结论：改标签后命中失效且数字更新（facetSum %d → %d，+1）\n", hit.FacetSum, after.FacetSum)
+	return nil
+}
+
+// caseByName 按名字精确取用例（filterCases 是子串匹配，这里要唯一）。
+func caseByName(name string) perf.Case {
+	for _, c := range perf.Cases() {
+		if c.Name == name {
+			return c
+		}
+	}
+	return perf.Case{}
 }
 
 // ---- all ------------------------------------------------------------------
