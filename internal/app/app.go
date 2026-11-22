@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -127,6 +128,24 @@ type Config struct {
 	// IdSnapshotMaxBytes 同时兼作"快照查询的硬上限"（按每条 id 的固定开销换算成条数）：
 	// 装不下的库不缓存快照，而不是缓存半份（半份会让 TotalEstimate 变成截断值）。
 	IdSnapshotMaxBytes int64
+
+	// CacheSWRDisabled 关闭 stale-while-revalidate（设计稿 §12，`YMM_CACHE_SWR=0`）。
+	//
+	// 同样是**反向**布尔：SWR 的默认值是开启（TTL 到期先返回旧快照、重建挪到后台），
+	// 而布尔零值是 false。若正向存 CacheSWR bool，`Config{}`（忘了配的构造点、嵌入方
+	// 的最小配置）会被读成"显式关闭"，默认值就只能靠每个构造点各自记得填 true——
+	// 与 CacheDisabled 完全同一条裁决。对外的正向语义由 Config.SWREnabled() 给出。
+	//
+	// 关掉它的效果是**退回 §10/§11 的时间语义**：TTL 一到就同步重建（老行为），
+	// 而不是"缓存变小"或"结果不同"——SWR 只影响延迟与数字的瞬时新旧。
+	CacheSWRDisabled bool
+	// StaleMaxFactor 是**陈旧上限**的倍数：同键条目最多陈旧 TTL×factor（默认 5，
+	// 即 30 s TTL 下最多 150 s），超过就强制同步重建（§12.1）。
+	//
+	// 为什么要有上限：后台连续失败（DB 抖动、磁盘满）时，"一直返回旧数字"必须有个头，
+	// 否则一次持续的故障会让浏览页永远停在某个快照上，且没有任何迹象。
+	// <=0 回落默认值：0 会让上限等于 0（等于把 SWR 静默关掉），负值同理。
+	StaleMaxFactor int
 }
 
 // CacheEnabled 报告检索缓存是否生效（默认生效，见 Config.CacheDisabled 的说明）。
@@ -134,6 +153,20 @@ type Config struct {
 // 单独给一个方法而不是让调用方写 `!cfg.CacheDisabled`：正向语义只在这里出现一次，
 // 免得每个读配置的地方各写一遍取反（漏一个就变成"配置反着理解"）。
 func (c Config) CacheEnabled() bool { return !c.CacheDisabled }
+
+// SWREnabled 报告 stale-while-revalidate 是否生效（默认生效，见 Config.CacheSWRDisabled）。
+//
+// 与 CacheEnabled 同一条理由：正向语义只出现一次，免得每个读配置的地方各写一遍取反。
+// 注意它**不隐含** CacheEnabled：缓存整体关闭时 SWR 无从谈起，调用点必须先确认有缓存
+// （App 侧用 a.flight == nil 表达那件事）。
+func (c Config) SWREnabled() bool { return !c.CacheSWRDisabled }
+
+// defaultStaleMaxFactor 是陈旧上限的默认倍数（设计稿 §12.1：TTL×5）。
+//
+// 取 5（默认 TTL 30 s → 最多陈旧 150 s）的理由：既能让周期性的 TTL 尖峰全部消失
+// （后台刷新有 5 个 TTL 的时间窗去成功），又给"后台连续失败"留了一个明确的、可解释的
+// 上界——超过它浏览页必须回到真实数据，而不是无限期停留在旧快照。
+const defaultStaleMaxFactor = 5
 
 // defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6，`YMM_PACKAGE_MAX_BYTES`）。
 //
@@ -180,6 +213,14 @@ func (c Config) normalized() Config {
 	}
 	if c.IdSnapshotMaxBytes <= 0 {
 		c.IdSnapshotMaxBytes = defaultIDSnapshotMaxBytes
+	}
+	// SWR 的陈旧上限倍数（§12.1）<=0 一律回落：
+	//   - 0 会让上限变成"恰好 TTL"，等于把 SWR 静默降级成"TTL 到期即重建"（老行为）；
+	//   - 负值让上限为负，条目一写进去就"超过上限"，比关掉还糟（每次请求都同步重建，
+	//     却还要付一次后台判定的代价）。
+	// CacheSWRDisabled 不做归一：零值 false = 开着，正是期望的默认行为。
+	if c.StaleMaxFactor <= 0 {
+		c.StaleMaxFactor = defaultStaleMaxFactor
 	}
 	return c
 }
@@ -243,6 +284,14 @@ type App struct {
 	snapshots *idCache
 	// flight 是同键回源的单飞登记：一次回源同时构建两份缓存，所以单飞也必须是同一份。
 	flight *searchFlight
+	// swrRefreshing 数在飞的后台刷新（§12.2）。
+	//
+	// 它只有两个用途：测试要能**确定性地**等"后台刷新完成"（而不是 sleep），
+	// 以及把"后台 goroutine 的生命周期"写在一处——Add 只由发起刷新的一侧调用，
+	// Done 在 goroutine 退出时调用，因此 Wait 返回就意味着所有后台刷新都已结束。
+	// 生产路径不调用 Wait：App 没有 Close 钩子，后台刷新的上界由 swrRefreshTimeout
+	// 保证（见 refreshInBackground 的注释）。
+	swrRefreshing sync.WaitGroup
 }
 
 // 编译期断言：App 必须实现 Service。
@@ -338,6 +387,23 @@ func (a *App) SnapshotStats() (hits, misses, evictions, bytes int64) {
 		return 0, 0, 0, 0
 	}
 	return a.snapshots.stats()
+}
+
+// CacheSWRStats 返回 stale-while-revalidate（设计稿 §12.3）的累计计数。
+//
+// 为什么单独一个方法而不是往 CacheStats 的返回值里加三项：CacheStats 的四元组是
+// bench（tests/perf）与验收用例解构使用的既有形状，加一项就会把所有调用点的 `_, _, _, _`
+// 全部变成编译错误；而 SWR 的三个数字在语义上也**不属于**某一份缓存——staleServed 是
+// "这次响应用了旧快照"，background* 是"重建这个动作"的成败，两者跨两份缓存与单飞登记。
+// 因此计数挂在单飞登记（App 里唯一跨请求共享的协调点）上，由这里统一读出。
+//
+// 缓存关闭时返回全零（不是错误）：与 CacheStats 同一条裁决——可选的加速手段不该让
+// 调用方（doctor / 监控）为一个"没开"的功能报错。
+func (a *App) CacheSWRStats() (staleServed, backgroundRefreshes, backgroundErrors int64) {
+	if a.flight == nil {
+		return 0, 0, 0
+	}
+	return a.flight.swrStats()
 }
 
 // Clock 暴露注入时钟供测试断言。

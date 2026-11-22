@@ -160,7 +160,12 @@ func runServe(args []string) error {
 			"entries", cc.CacheSize,
 			"maxBytes", cc.CacheMaxBytes,
 			"idSnapshots", cc.IdSnapshotSize,
-			"idSnapshotBytes", cc.IdSnapshotMaxBytes)
+			"idSnapshotBytes", cc.IdSnapshotMaxBytes,
+			// SWR（设计稿 §12）：过期请求先返回旧快照、重建挪到后台。开关与陈旧上限
+			// 都打在启动行里——"为什么这段时间数字偏旧"与"为什么 TTL 尖峰还在"
+			// 这两类问题，第一个该看的就是这两个值。
+			"swr", cc.SWREnabled(),
+			"staleMaxFactor", cc.StaleMaxFactor)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -367,14 +372,15 @@ func runDoctor(args []string) error {
 		"tlsVerified":     false,
 		"windowsVerified": false, // 平台口径：本环境只能验收 Linux
 	}
-	// 检索缓存（设计稿 §10 分面/总数 + §11 代表 id 快照）：doctor 报的是**生效配置**，
-	// 不是运行期计数——缓存计数只存在于活着的进程里，而 doctor 不该为了几个数字把整个
-	// Runtime 组起来（库连不上时 doctor 仍要能跑）。命中率看 serve 启动行的同源配置
-	// + App.CacheStats()/SnapshotStats()。
+	// 检索缓存（设计稿 §10 分面/总数 + §11 代表 id 快照 + §12 SWR）：doctor 报的是
+	// **生效配置**，不是运行期计数——缓存计数只存在于活着的进程里，而 doctor 不该为了
+	// 几个数字把整个 Runtime 组起来（库连不上时 doctor 仍要能跑）。命中率与 SWR 计数
+	// 看 serve 启动行的同源配置 + App.CacheStats()/SnapshotStats()/CacheSWRStats()。
 	cacheCfg := wire.CacheConfig()
-	report["searchCache"] = fmt.Sprintf("enabled=%t ttl=%s entries=%d maxBytes=%d idSnapshots=%d idSnapshotBytes=%d",
+	report["searchCache"] = fmt.Sprintf("enabled=%t ttl=%s entries=%d maxBytes=%d idSnapshots=%d idSnapshotBytes=%d swr=%t staleMaxFactor=%d",
 		cacheCfg.CacheEnabled(), cacheCfg.CacheTTL, cacheCfg.CacheSize, cacheCfg.CacheMaxBytes,
-		cacheCfg.IdSnapshotSize, cacheCfg.IdSnapshotMaxBytes)
+		cacheCfg.IdSnapshotSize, cacheCfg.IdSnapshotMaxBytes,
+		cacheCfg.SWREnabled(), cacheCfg.StaleMaxFactor)
 
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
 	doctorDB(report, *dbDSN, *sqliteFlag)

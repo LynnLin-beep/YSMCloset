@@ -225,3 +225,49 @@ func TestIDSnapshotConfigDefaults(t *testing.T) {
 		t.Fatalf("显式快照配置被覆盖: %+v", got)
 	}
 }
+
+// TestSWRConfigDefaults 钉住 stale-while-revalidate（设计稿 §12）的两支配置：
+//
+//   - SWR **默认开启**：与缓存本身同一个取舍（反向布尔 CacheSWRDisabled），零值即开；
+//   - StaleMaxFactor 默认 5，<=0 回落（0 会让"陈旧上限 = 0"，等于把 SWR 静默关掉）。
+//
+// 默认值以 DefaultConfig() 为唯一来源（不抄字面量：两处分叉时这里会红）。
+func TestSWRConfigDefaults(t *testing.T) {
+	defaults := DefaultConfig()
+	if !defaults.SWREnabled() {
+		t.Fatalf("默认配置关闭了 SWR：默认必须是开启（§12.1）")
+	}
+	if defaults.StaleMaxFactor != 5 {
+		t.Fatalf("StaleMaxFactor = %d, want 5（§12.1 的默认陈旧上限倍数）", defaults.StaleMaxFactor)
+	}
+
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"零值 Config", Config{}},
+		{"显式零", Config{StaleMaxFactor: 0}},
+		{"负值", Config{StaleMaxFactor: -1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := c.cfg.normalized()
+			if got.StaleMaxFactor != defaults.StaleMaxFactor {
+				t.Fatalf("normalized().StaleMaxFactor = %d, want %d（<=0 必须回落）",
+					got.StaleMaxFactor, defaults.StaleMaxFactor)
+			}
+			if !got.SWREnabled() {
+				t.Fatalf("零值/负值配置把 SWR 关掉了：默认必须是开启")
+			}
+		})
+	}
+
+	// 显式正值原样生效：回落分支不能顺手覆盖合法配置。
+	if got := (Config{StaleMaxFactor: 9}).normalized().StaleMaxFactor; got != 9 {
+		t.Fatalf("显式 StaleMaxFactor = %d, want 9", got)
+	}
+	// 关闭开关不做归一：排障时临时关 SWR 必须原样生效（与 CacheDisabled 同一条裁决）。
+	if (Config{CacheSWRDisabled: true}).normalized().SWREnabled() {
+		t.Fatalf("CacheSWRDisabled=true 被归一成了开启")
+	}
+}

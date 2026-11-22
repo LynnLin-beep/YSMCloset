@@ -166,6 +166,11 @@ type fakeModels struct {
 	facetsCalls int
 	// repHook 在 ListRepresentativeIDs 真正开算之前调用（并发单飞用例要卡住领头者）。
 	repHook func()
+	// facetsHook / facetsErr 供 §12 的 SWR 用例用：hook 在 FacetsVisible 返回**之前**调用
+	// （把后台刷新卡在中间，好让"刷新期间到来的请求"有窗口可测）；err 让分面查询直接失败
+	// （后台刷新失败路径——响应必须照旧返回旧快照）。
+	facetsHook func()
+	facetsErr  error
 	// hiddenByID 让 ByIDs 对这些 id "取不回"：模拟快照建好后行被删/不可见，
 	// 用来单独钉住"行数不匹配 ⇒ 快照失效"这条路径（不必真的改数据）。
 	hiddenByID map[domain.ModelID]bool
@@ -255,6 +260,20 @@ func (f *fakeModels) setRepHook(fn func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.repHook = fn
+}
+
+// setFacetsHook 设置"FacetsVisible 返回之前"的回调（不持锁调用）。
+func (f *fakeModels) setFacetsHook(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.facetsHook = fn
+}
+
+// setFacetsErr 让 FacetsVisible 以给定错误失败（nil 恢复正常行为）。
+func (f *fakeModels) setFacetsErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.facetsErr = err
 }
 
 // principalOf 用可见集反构主体（假件的可见性判定与生产 visibleClause 同源：只看组）。
@@ -573,7 +592,15 @@ func (f *fakeModels) FacetsVisible(ctx context.Context, vis domain.VisibilityFil
 	f.mu.Lock()
 	f.facetsCalls++
 	f.recordReadSpec(spec)
+	hook, failure := f.facetsHook, f.facetsErr
 	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if failure != nil {
+		// 失败也要先记一次调用：SWR 用例要能区分"没去刷新"与"刷新了但失败"。
+		return domain.Facets{}, failure
+	}
 	return fakeFacets(), nil
 }
 

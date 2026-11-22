@@ -23,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"sort"
 	"sync"
@@ -52,6 +53,11 @@ const (
 	// 装不下的库/组合数照样按 LRU 淘汰，淘汰后退回 §10，不会给出错误结果。
 	// 更大规模（>30k 组）或更多热门组合请调 YMM_ID_SNAPSHOT_MAX_BYTES。
 	defaultIDSnapshotMaxBytes int64 = 16 << 20
+	// swrRefreshTimeout 是后台刷新（§12.2）的硬超时：见 refreshInBackground 的注释。
+	//
+	// 30 s 与默认 TTL 同量级：一次正常重建在 50k 上 ≈ 0.4 s，30 s 已经远超"慢"的范畴，
+	// 而它同时是"后台 goroutine 最长生命周期"与"卡住时归还单飞登记"的上界。
+	swrRefreshTimeout = 30 * time.Second
 )
 
 // searchCacheKey 是缓存键：sha256 摘要定长、可直接做 map 键，也不泄露组/用户 ID。
@@ -143,6 +149,7 @@ type lruCache[V cacheValue] struct {
 	lru     *list.List // 头部最新、尾部最旧
 
 	ttl        time.Duration
+	staleMax   time.Duration
 	maxEntries int
 	maxBytes   int64
 	sizeOf     func(V) int64
@@ -161,11 +168,16 @@ type cacheEntry[V cacheValue] struct {
 }
 
 // newLRU 构造一份空缓存（调用方传入**已归一**的容量参数）。
-func newLRU[V cacheValue](ttl time.Duration, maxEntries int, maxBytes int64, sizeOf func(V) int64) *lruCache[V] {
+//
+// staleMax 是陈旧上限（§12.1）：`ttl × StaleMaxFactor`。它与 ttl 一起传进来而不是让
+// lruCache 自己去乘倍数：倍数属于配置语义（0/负值已经在 normalized() 里回落），
+// 缓存只该看到"到什么时候必须重建"这个时间点。
+func newLRU[V cacheValue](ttl, staleMax time.Duration, maxEntries int, maxBytes int64, sizeOf func(V) int64) *lruCache[V] {
 	return &lruCache[V]{
 		entries:    make(map[searchCacheKey]*list.Element, maxEntries),
 		lru:        list.New(),
 		ttl:        ttl,
+		staleMax:   staleMax,
 		maxEntries: maxEntries,
 		maxBytes:   maxBytes,
 		sizeOf:     sizeOf,
@@ -176,44 +188,98 @@ func newLRU[V cacheValue](ttl time.Duration, maxEntries int, maxBytes int64, siz
 type searchCache = lruCache[facetSnapshot]
 type idCache = lruCache[idSnapshot]
 
+// staleMaxOf 把"TTL × StaleMaxFactor"算成时间点（两份缓存共用同一条口径）。
+//
+// 单独成函数是为了让两份缓存**不可能**配上不同的陈旧上限：§12.1 的上限讲的是"这个键
+// 最多陈旧多久"，而两份缓存服务的是同一个键——一边 5×、另一边 3× 只会让"用 stale 的
+// ids 出页"与"分面已经同步重建"交错出现。
+func staleMaxOf(cfg Config) time.Duration {
+	return cfg.CacheTTL * time.Duration(cfg.StaleMaxFactor)
+}
+
 // newSearchCache 构造「分面 + 总数」缓存（调用点：App.New 里的 normalized() 之后）。
 func newSearchCache(cfg Config) *searchCache {
-	return newLRU(cfg.CacheTTL, cfg.CacheSize, cfg.CacheMaxBytes,
+	return newLRU(cfg.CacheTTL, staleMaxOf(cfg), cfg.CacheSize, cfg.CacheMaxBytes,
 		func(s facetSnapshot) int64 { return snapshotBytes(s.facets) })
 }
 
 // newIDCache 构造「代表 id 快照」缓存（容量独立：§11.1 要求单列 8 份 / 16 MiB）。
 func newIDCache(cfg Config) *idCache {
-	return newLRU(cfg.CacheTTL, cfg.IdSnapshotSize, cfg.IdSnapshotMaxBytes,
+	return newLRU(cfg.CacheTTL, staleMaxOf(cfg), cfg.IdSnapshotSize, cfg.IdSnapshotMaxBytes,
 		func(s idSnapshot) int64 { return s.sizeOf() })
 }
 
-// lookup 取一份未过期的快照；命中时把条目提到 LRU 头部。
+// cacheLookupState 是缓存命中判定的三态（设计稿 §12.1）：
 //
-// 过期条目当场删除（而不是留着等淘汰）：TTL 是"漏 bump 的兜底"，留着一份已过期的
-// 快照只占容量、还会让后续同样的键反复走过期判定。
-func (c *lruCache[V]) lookup(key searchCacheKey, now time.Time) (V, bool) {
+//	fresh : age ≤ TTL                —— 命中，直接用；
+//	stale : TTL < age ≤ TTL×上限     —— 同键过期：**可以用旧数据出页**，但要顺手后台重建；
+//	miss  : 无条目，或 age > 上限    —— 同步重建（SWR 之前的唯一路径）。
+//
+// 为什么必须是三态而不是"有效/无效"：SWR 的整个收益来自"stale 既不是命中也不是未命中"——
+// 它要既能立刻返回，又要能被观测、并触发一次后台重建。把它并进任一侧都会丢掉一边
+// （并进 fresh → 永远不刷新；并进 miss → 回到 TTL 尖峰）。
+type cacheLookupState int
+
+const (
+	// cacheMiss 是"没有可用条目"：无条目，或已超过陈旧上限（条目当场删除）。
+	cacheMiss cacheLookupState = iota
+	// cacheFresh 是"TTL 之内"。
+	cacheFresh
+	// cacheStale 是"同键、过期但仍在陈旧上限之内"（§12.1）。
+	cacheStale
+)
+
+// String 让断言/日志里的状态可读（%v 打出来是 fresh 而不是 1）。
+func (s cacheLookupState) String() string {
+	switch s {
+	case cacheFresh:
+		return "fresh"
+	case cacheStale:
+		return "stale"
+	default:
+		return "miss"
+	}
+}
+
+// lookupState 取一份条目并给出三态判定；命中（fresh/stale）时把条目提到 LRU 头部。
+//
+// 与 SWR 之前的 lookup 相比，只有"过期之后怎么处理"变了：
+//   - 陈旧上限之内**不删**条目（它还要继续服务到重建成功，或直到超过上限）；
+//   - 超过上限才当场删除。留着它只会占容量，并让后续请求反复走过期判定——
+//     而删掉之后那一次请求会同步重建，正好把数据带回真实值。
+//
+// 时钟回拨（now < storedAt）时 age 为负，按 fresh 处理：回拨只可能来自 NTP 校正，
+// 把它当过期会让整批缓存瞬间失效，而偏旧的上界仍由下一次真正超时的判定兜住。
+//
+// hits 把 stale 也算进去（它确实服务了一次）；"这次响应到底新不新"由 App 层的
+// staleServed 单独记账（§12.3）——两个数字回答的是不同的问题。
+func (c *lruCache[V]) lookupState(key searchCacheKey, now time.Time) (V, cacheLookupState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	el, ok := c.entries[key]
 	if !ok {
 		c.misses++
 		var zero V
-		return zero, false
+		return zero, cacheMiss
 	}
 	entry := el.Value.(*cacheEntry[V])
-	// 时钟回拨（now < storedAt）时 now.Sub(...) 为负，按"仍有效"处理：
-	// 因为回拨只可能来自 NTP 校正，把它当过期会让整批缓存瞬间失效，
-	// 而偏旧的上界仍由下一次真正超时的 lookup 兜住。
-	if now.Sub(entry.val.getStoredAt()) >= c.ttl {
-		c.removeElement(el)
-		c.misses++
-		var zero V
-		return zero, false
+	age := now.Sub(entry.val.getStoredAt())
+	if age <= c.ttl {
+		c.lru.MoveToFront(el)
+		c.hits++
+		return entry.val, cacheFresh
 	}
-	c.lru.MoveToFront(el)
-	c.hits++
-	return entry.val, true
+	if age <= c.staleMax {
+		// stale 也算一次使用：它正在**承担**这个键的响应（后台刷新还在跑），
+		// 这时把它淘汰掉会让随后的请求直接掉进同步重建。
+		c.lru.MoveToFront(el)
+		c.hits++
+		return entry.val, cacheStale
+	}
+	c.removeElement(el)
+	c.misses++
+	var zero V
+	return zero, cacheMiss
 }
 
 // store 写入一份快照，并按条数/字节预算从尾部淘汰。
@@ -413,13 +479,55 @@ type flightCall struct {
 }
 
 // searchFlight 是同键回源的登记表（两条缓存共用）。
+//
+// 它同时是 §12 三个可观测计数的家：这些计数描述的是"重建这个动作"与"用旧快照服务"
+// （跨两份缓存、跨请求），而单飞登记本来就是唯一横跨这些概念的共享状态。
+// 与 calls 共用一把锁：三者都是"每次重建/每次 stale 响应"级别的低频计数，多一把锁
+// 只会多一条要维护的加锁顺序。
 type searchFlight struct {
 	mu    sync.Mutex
 	calls map[searchCacheKey]*flightCall
+
+	// §12.3 的可观测项。
+	staleServed         int64 // 用陈旧快照出页的响应数
+	backgroundRefreshes int64 // 真正起来的后台重建次数
+	backgroundErrors    int64 // 后台重建失败次数
 }
 
 func newSearchFlight() *searchFlight {
 	return &searchFlight{calls: make(map[searchCacheKey]*flightCall)}
+}
+
+// recordStaleServed 记一次"用陈旧快照出页"（§12.3）。
+func (f *searchFlight) recordStaleServed() {
+	f.mu.Lock()
+	f.staleServed++
+	f.mu.Unlock()
+}
+
+// recordBackgroundRefresh 记一次"后台重建起来了"。
+//
+// 记在 goroutine 里（而不是发起处）是有意的：它必须与 backgroundErrors 互斥地解释——
+// 只有"起来了但没成功"才算错误，若在发起处计数，"登记后立刻发现 ctx 已取消"这类
+// 情况会让 refreshes 与 errors 都是 1，读数字的人分不清是"没起来"还是"起来了但失败"。
+func (f *searchFlight) recordBackgroundRefresh() {
+	f.mu.Lock()
+	f.backgroundRefreshes++
+	f.mu.Unlock()
+}
+
+// recordBackgroundError 记一次后台重建失败。
+func (f *searchFlight) recordBackgroundError() {
+	f.mu.Lock()
+	f.backgroundErrors++
+	f.mu.Unlock()
+}
+
+// swrStats 返回三个累计计数（调用方：App.CacheSWRStats）。
+func (f *searchFlight) swrStats() (staleServed, backgroundRefreshes, backgroundErrors int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.staleServed, f.backgroundRefreshes, f.backgroundErrors
 }
 
 // begin 登记"同键回源中"。返回登记项与"自己是不是领头者"。
@@ -467,21 +575,24 @@ type searchOutcome struct {
 // noSnapshotStart 是"没有快照可用"的标记值。
 const noSnapshotStart = -1
 
-// searchWithCache 在两层缓存之上执行一次检索（设计稿 §10.5 + §11.2）。
+// searchWithCache 在两层缓存之上执行一次检索（设计稿 §10.5 + §11.2 + §12.2）。
 //
-// 五条路径：
+// 路径（按判定顺序）：
 //   - 关闭缓存（a.cache == nil）→ 直接整查；
-//   - 分面命中 + 快照命中 → **只回表**（ByIDs），分面/总数/顺序都来自缓存；
-//   - 分面命中但快照不在（预算淘汰/被删）→ 退回 §10 的命中路径（只查列表）；
-//   - 未命中 → 单飞：领头者整查 + 构建两份缓存，等待者拿快照各自回表；
-//   - 快照与行对不上（有 id 取不回）→ 删快照、按未命中回源（§11.2 第 4 步）。
+//   - 分面可用 + 快照可用（fresh，或 SWR 开时的 stale）→ 用快照出页
+//     （stale 的那一次还会**异步**触发一次后台重建，见 serveStaleAndRefresh）；
+//   - 分面可用但快照不可用（预算淘汰 / 超过陈旧上限）→ 退回 §10 的命中路径（只查列表）；
+//   - 未命中（无条目 / 超上限 / SWR 关闭时的过期）→ 单飞：领头者整查 + 构建两份缓存；
+//   - 快照与行对不上（有 id 取不回）→ 删快照、按未命中**同步**回源（§11.2 第 4 步，
+//     §12.2 明确要求陈旧快照也不打折——安全优先于"少付一次重建"）。
 //
-// 关键不变量：**Items 永不来自缓存**。即使等待者拿到了别人的快照，也必须在自己的
-// 事务里按 id 回表（可见集、行内容都可能与领头者那一笔不同）。
+// 关键不变量：**Items 永不来自缓存**。即使请求拿的是别人的（或更旧的）快照，也必须在
+// 自己的事务里按 id 回表（可见集、行内容都可能与产出快照的那一笔不同）。
 //
 // 事务边界：整段逻辑在调用方的同一个 Tx 内执行（与 Authorizer.Resolve 同一个快照，
 // 见 Search 的注释）。代价是等待者会**持有一个连接**等领头者回源；换来的是
-// "可见性判定与结果集同快照"这条更强的正确性保证。
+// "可见性判定与结果集同快照"这条更强的正确性保证。注意**后台**重建不受此约束：
+// 它自己开一个事务（refreshInBackground），因为请求的事务在响应返回时就没了。
 func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec) (searchOutcome, error) {
 	if a.cache == nil {
 		res, err := tx.Models().SearchVisible(ctx, vis, spec)
@@ -489,11 +600,12 @@ func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityF
 	}
 	key := searchCacheKeyFor(vis, spec)
 	now := a.clock.Now()
-	fac, facetOK := a.cache.lookup(key, now)
-	if facetOK {
-		snap, snapOK := a.snapshots.lookup(key, now)
-		if !snapOK {
+	fac, facState := a.cache.lookupState(key, now)
+	if a.cacheUsable(facState) {
+		snap, snapState := a.snapshots.lookupState(key, now)
+		if !a.cacheUsable(snapState) {
 			// 快照不在但聚合还在：那是 §10 就能回答的问题（列表实时查，数字来自缓存）。
+			// 这条路**不算** staleServed：行本身是当次事务里查出来的。
 			return a.searchListOnly(ctx, tx, vis, spec, fac)
 		}
 		out, hit, err := a.pageFromSnapshot(ctx, tx, vis, spec, fac, snap)
@@ -501,10 +613,15 @@ func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityF
 			return searchOutcome{}, err
 		}
 		if hit {
+			if facState == cacheStale || snapState == cacheStale {
+				// §12.2：同键过期 → 这一页照样立刻返回（上面已经出好了），
+				// 同时记一次 staleServed 并**异步**重建一次（单飞，失败只记账）。
+				a.serveStaleAndRefresh(key, vis, spec)
+			}
 			return out, nil
 		}
-		// 有 id 取不回：快照已经与可见集对不上了（§11.2 第 4 步）。删掉它并按未命中回源，
-		// 回源那一笔会顺手重建两份缓存——保守但正确，且只付一次代价。
+		// 有 id 取不回：快照已经与可见集对不上了（§11.2 第 4 步 / §12.2）。
+		// 删掉它并按未命中回源，回源那一笔会顺手重建两份缓存——保守但正确，且只付一次代价。
 		a.snapshots.remove(key)
 	}
 
@@ -537,6 +654,120 @@ func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityF
 		return a.searchListOnly(ctx, tx, vis, spec, call.snap)
 	}
 	return a.searchLead(ctx, tx, vis, spec, key, call)
+}
+
+// cacheUsable 报告三态里"这一份能不能用来出页"。
+//
+// fresh 一定可以；stale 只在 SWR 开着时可以——关掉 SWR 之后 stale 一律按 miss 处理，
+// 于是"TTL 到期即同步重建"就是关掉 SWR 的全部效果（§12.1 的开关语义：只影响延迟与
+// 数字的瞬时新旧，不影响结果集）。
+func (a *App) cacheUsable(s cacheLookupState) bool {
+	switch s {
+	case cacheFresh:
+		return true
+	case cacheStale:
+		return a.cfg.SWREnabled()
+	default:
+		return false
+	}
+}
+
+// serveStaleAndRefresh 在"已经用陈旧快照出好页"之后调用：记账一次 staleServed，
+// 并尝试起一次后台重建（§12.2）。
+//
+// 先记账、后起 goroutine：记账必须在响应写回之前完成，否则调用方观测到的会是
+// "响应回来了，但 staleServed 没动"。
+func (a *App) serveStaleAndRefresh(key searchCacheKey, vis domain.VisibilityFilter, spec domain.SearchSpec) {
+	a.flight.recordStaleServed()
+	a.refreshInBackground(key, vis, spec)
+}
+
+// refreshInBackground 异步重建同键的两份缓存（设计稿 §12.2）。
+//
+// 三条硬性约束：
+//
+//  1. **必须用独立的 ctx**：请求的 ctx 在响应写完之后立刻被 cancel，用它会让后台刷新
+//     必然半途而废（表现为 backgroundErrors 永远在涨、缓存永远不更新）。这里用
+//     context.Background() + swrRefreshTimeout，不继承请求 ctx 的任何取消或截止时间。
+//  2. **单飞、不排队**：与同步重建共用 a.flight 的同一个按键登记。已经不是领头者
+//     （同步重建或另一次后台刷新在跑）就**直接返回**——本条请求已经用旧快照出完页了，
+//     既不必等，也不会被塞进队列（§12.2）。
+//  3. **失败不上抛**：只记 backgroundErrors 与一条 Warn 日志；旧快照继续服务到陈旧上限，
+//     超过上限由下一次请求同步重建（§12.1）。
+//
+// goroutine 的生命周期（App 没有 Close 钩子，所以写在这里）：Add 在请求线程上、
+// Done 在 goroutine 退出时，二者之间最多 swrRefreshTimeout。组合根关闭时（关掉 store
+// 的连接池）它的查询会失败 → 计入 backgroundErrors 后退出，既不持有请求资源，
+// 也不会漏出错误结果，更不会阻塞进程退出。测试用 App.swrRefreshing.Wait() 确定性地等。
+func (a *App) refreshInBackground(key searchCacheKey, vis domain.VisibilityFilter, spec domain.SearchSpec) {
+	if a.flight == nil || !a.cfg.SWREnabled() {
+		return
+	}
+	call, leader := a.flight.begin(key)
+	if !leader {
+		return
+	}
+	a.swrRefreshing.Add(1)
+	go func() {
+		defer a.swrRefreshing.Done()
+		var (
+			fac       facetSnapshot
+			snap      *idSnapshot
+			published bool
+			err       error
+		)
+		defer func() {
+			// 后台刷新绝不能把进程带走：它是纯加速路径，一个 nil 解引用式的编程错误
+			// 在这里等于"可选优化把服务打挂"。与 internal/jobs 的 safeCall 同一条裁决：
+			// panic 转成错误（可观测、可告警），旧快照继续服务到陈旧上限。
+			if r := recover(); r != nil {
+				err = fmt.Errorf("search: background refresh panic: %v", r)
+			}
+			// 什么都没发布（例如端口违约给出 (nil,nil)）→ 按"领头者中止"处理：
+			// 万一有等待者（恰好在陈旧上限之外排队的请求），它们会自己整查，
+			// 而不是拿到零快照被当成"共 0 个结果"。
+			if !published && err == nil {
+				err = errCacheLeaderAborted
+			}
+			if err != nil {
+				a.flight.recordBackgroundError()
+				a.log.Warn("search: background refresh failed", "err", err)
+			}
+			// finish 撤销登记并唤醒等待者；即便此刻没有人等也必须调用，
+			// 否则这个键会永久占着单飞登记，后续请求再也触发不了刷新。
+			a.flight.finish(key, call, fac, snap, err)
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), swrRefreshTimeout)
+		defer cancel()
+		a.flight.recordBackgroundRefresh()
+
+		err = a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+			now := a.clock.Now()
+			built, ids, berr := a.buildCaches(ctx, tx, vis, spec, now)
+			if berr != nil {
+				return berr
+			}
+			if ids != nil {
+				a.storeCaches(key, built, *ids)
+				fac, snap, published = built, ids, true
+				return nil
+			}
+			// 快照存不下（太大 / 聚合失败）：至少把分面与总数刷新掉，口径与同步退路
+			// 完全一致（§10 的老路径）。否则这份键的数字会一直陈旧到上限。
+			res, rerr := tx.Models().SearchVisible(ctx, vis, spec)
+			if rerr != nil {
+				return rerr
+			}
+			if res == nil {
+				return nil // 端口违约：不发布任何东西，等下一次请求/上限
+			}
+			built = facetSnapshot{total: res.TotalEstimate, facets: res.Facets, storedAt: now}
+			a.cache.store(key, built)
+			fac, published = built, true
+			return nil
+		})
+	}()
 }
 
 // searchLead 是单飞里的领头者：**先建快照，再用快照出页**，并把两份缓存交给等待者。
@@ -572,15 +803,13 @@ func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter
 	}()
 
 	now := a.clock.Now()
-	// 1) 快照。构建失败或"太大不值得存"时返回 nil，退路见函数末尾。
-	if snap = a.buildIDSnapshot(ctx, tx, vis, spec, now); snap != nil {
-		// 2) 分面单独查：它与列表无关，未命中该付就付；命中路径则完全不发（§10 的缓存）。
-		facets, ferr := tx.Models().FacetsVisible(ctx, vis, spec)
-		if ferr != nil {
-			return searchOutcome{}, ferr
-		}
-		fac = facetSnapshot{total: len(snap.ids), facets: facets, storedAt: now}
-
+	// 1) 快照 + 2) 分面：与**后台刷新**共用同一个函数（§12.2 明确要求不写第二份逻辑）。
+	//    构建失败或"太大不值得存"时 snap 为 nil，退路见函数末尾。
+	fac, snap, berr := a.buildCaches(ctx, tx, vis, spec, now)
+	if berr != nil {
+		return searchOutcome{}, berr
+	}
+	if snap != nil {
 		// 3) 用快照出页：定位下标（§11.3 的 offset 提示 + (updatedAt,id) 核对）→ 切首页窗口 → 回表。
 		page, hit, herr := a.pageFromSnapshot(ctx, tx, vis, spec, fac, *snap)
 		if herr != nil {
@@ -590,8 +819,7 @@ func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter
 			// 两份缓存**一起**发布，且都在快照**可用之后**：若先写分面再建快照，中间的窗口里
 			// 并发请求会"分面命中、快照未就绪"→ 各自退回只查列表（实测 10 并发首请求因此
 			// 变成 10 次列表查询），单飞就漏了。
-			a.snapshots.store(key, *snap)
-			a.cache.store(key, fac)
+			a.storeCaches(key, fac, *snap)
 			published = true
 			return page, nil
 		}
@@ -613,6 +841,41 @@ func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter
 	a.cache.store(key, fac)
 	published = true
 	return searchOutcome{res: res, start: noSnapshotStart}, nil
+}
+
+// buildCaches 构建两份缓存的内容（**不写入**）。
+//
+// 这是"构建快照 + 分面"的**唯一**实现：同步未命中路径（searchLead）与后台刷新
+// （refreshInBackground）共用它（§12.2 明确要求后台刷新与同步重建不写第二份逻辑——
+// 两份逻辑迟早分叉，而分叉出来的结果差异只在半夜的后台刷新里出现）。
+//
+// 返回约定：
+//
+//	fac   —— 分面/总数快照；只有 snap != nil 时才有意义（总数 = 快照条数）；
+//	snap  —— 代表 id 快照；nil 表示"这一份不值得存"（太大 / 聚合查询失败，见 buildIDSnapshot）；
+//	fatal —— 让**本次回源**必然失败的错误（分面查询失败）。快照构建失败**不算** fatal：
+//	         缓存只是加速手段，没有快照仍能把这一页整查出来。
+func (a *App) buildCaches(ctx context.Context, tx Tx, vis domain.VisibilityFilter,
+	spec domain.SearchSpec, now time.Time) (facetSnapshot, *idSnapshot, error) {
+	snap := a.buildIDSnapshot(ctx, tx, vis, spec, now)
+	if snap == nil {
+		return facetSnapshot{}, nil, nil
+	}
+	// 分面单独查：它与列表无关，未命中该付就付；命中路径则完全不发（§10 的缓存）。
+	facets, err := tx.Models().FacetsVisible(ctx, vis, spec)
+	if err != nil {
+		return facetSnapshot{}, nil, err
+	}
+	return facetSnapshot{total: len(snap.ids), facets: facets, storedAt: now}, snap, nil
+}
+
+// storeCaches 把一次构建的结果**一起**写入两份缓存。
+//
+// 顺序（快照先、分面后）与"必须一起"的理由见 searchLead 里的注释：中间的窗口里
+// 并发请求会看到"分面命中、快照未就绪"，各自退回只查列表，把单飞的效果抹掉。
+func (a *App) storeCaches(key searchCacheKey, fac facetSnapshot, snap idSnapshot) {
+	a.snapshots.store(key, snap)
+	a.cache.store(key, fac)
 }
 
 // buildIDSnapshot 构建代表 id 快照；返回 nil 表示"这一份不存"（不是错误）。

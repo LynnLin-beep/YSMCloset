@@ -13,6 +13,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -142,27 +143,55 @@ func TestSearchCacheKeyDimensions(t *testing.T) {
 	}
 }
 
-// TestSearchCacheTTLExpiry 钉住 TTL：到期前命中、到期即回源且条目被删除。
-func TestSearchCacheTTLExpiry(t *testing.T) {
-	cfg := DefaultConfig() // 默认 TTL = 30 s
+// TestSearchCacheLookupStateThreeStates 钉住 §12.1 的三态判定（缓存层，不经用例层）：
+//
+//	fresh  : age ≤ TTL
+//	stale  : TTL < age ≤ TTL×StaleMaxFactor（同键、可用来出页，但要顺手后台重建）
+//	miss   : 无条目，或超过陈旧上限（条目**当场删除**，让下一次请求同步重建）
+//
+// 边界取值与设计稿一致（§12.1 写的是 ≤）：age 恰为 TTL 仍是 fresh，恰为 TTL×上限仍是 stale。
+// 变异自检：把 stale 并进 miss（像 SWR 之前那样）→ 本用例的 cacheStale 断言红。
+func TestSearchCacheLookupStateThreeStates(t *testing.T) {
+	cfg := DefaultConfig() // 默认 TTL = 30 s、StaleMaxFactor = 5
 	c := newSearchCache(cfg)
-	key := searchCacheKeyFor(baseVis(), baseSpec(t))
+	key := searchCacheKey{1}
 	start := fixedNow
 	c.store(key, facetSnapshot{total: 3, storedAt: start})
 
-	if snap, ok := c.lookup(key, start.Add(cfg.CacheTTL-time.Millisecond)); !ok || snap.total != 3 {
-		t.Fatalf("到期前应命中: ok=%v total=%d", ok, snap.total)
+	ttl := cfg.CacheTTL
+	staleMax := ttl * time.Duration(cfg.StaleMaxFactor)
+
+	if snap, st := c.lookupState(key, start.Add(ttl)); st != cacheFresh || snap.total != 3 {
+		t.Fatalf("age == TTL: state=%v total=%d, want fresh/3（设计稿写的是 age ≤ TTL）", st, snap.total)
 	}
-	if _, ok := c.lookup(key, start.Add(cfg.CacheTTL)); ok {
-		t.Fatalf("到期后仍命中：TTL = %v，过了就必须回源", cfg.CacheTTL)
+	if _, st := c.lookupState(key, start.Add(ttl+time.Second)); st != cacheStale {
+		t.Fatalf("age = TTL+1s: state=%v, want stale（SWR 的服务区间）", st)
 	}
-	// 过期条目当场删除（不是留着占容量）。
-	if _, ok := c.lookup(key, start.Add(cfg.CacheTTL+time.Second)); ok {
-		t.Fatalf("过期条目未被删除")
+	if _, st := c.lookupState(key, start.Add(staleMax)); st != cacheStale {
+		t.Fatalf("age == TTL×上限: state=%v, want stale（边界仍可服务）", st)
 	}
+	// 超过陈旧上限：过期，且条目当场删除（留着只占容量、还会让后续请求反复走判定）。
+	if _, st := c.lookupState(key, start.Add(staleMax+time.Second)); st != cacheMiss {
+		t.Fatalf("age > TTL×上限: state=%v, want miss（超过上限必须同步重建）", st)
+	}
+	c.mu.Lock()
+	_, still := c.entries[key]
+	c.mu.Unlock()
+	if still {
+		t.Fatalf("超过陈旧上限的条目没有被删除")
+	}
+
+	// 时钟回拨（NTP 校正）按 fresh 处理：把它当过期会让整批缓存瞬间失效，
+	// 而偏旧的上界仍由下一次真正超时的判定兜住（与 SWR 之前的取舍相同）。
+	c.store(key, facetSnapshot{total: 3, storedAt: start})
+	if _, st := c.lookupState(key, start.Add(-time.Hour)); st != cacheFresh {
+		t.Fatalf("时钟回拨: state=%v, want fresh", st)
+	}
+
+	// stale 也是"服务了一次"：计入 hits（fresh 与 stale 的区分在 App 层 staleServed）。
 	hits, misses, _, _ := c.stats()
-	if hits != 1 || misses != 2 {
-		t.Fatalf("hits/misses = %d/%d, want 1/2", hits, misses)
+	if hits != 4 || misses != 1 {
+		t.Fatalf("hits/misses = %d/%d, want 4/1（4 次服务 + 1 次超上限）", hits, misses)
 	}
 }
 
@@ -179,16 +208,16 @@ func TestSearchCacheLRUEviction(t *testing.T) {
 		c.store(k, facetSnapshot{total: 1, storedAt: fixedNow})
 	}
 	// 摸一下 k1，让它变成"最近使用"。
-	if _, ok := c.lookup(k1, fixedNow); !ok {
-		t.Fatalf("k1 应命中")
+	if _, st := c.lookupState(k1, fixedNow); st != cacheFresh {
+		t.Fatalf("k1 应命中: state=%v", st)
 	}
 	c.store(k3, facetSnapshot{total: 1, storedAt: fixedNow})
 
-	if _, ok := c.lookup(k1, fixedNow); !ok {
-		t.Fatalf("k1 被淘汰：LRU 应淘汰最久未用的 k2")
+	if _, st := c.lookupState(k1, fixedNow); st != cacheFresh {
+		t.Fatalf("k1 被淘汰：LRU 应淘汰最久未用的 k2（state=%v）", st)
 	}
-	if _, ok := c.lookup(k2, fixedNow); ok {
-		t.Fatalf("k2 仍在缓存：容量 2 已写入第三个键")
+	if _, st := c.lookupState(k2, fixedNow); st != cacheMiss {
+		t.Fatalf("k2 仍在缓存：容量 2 已写入第三个键（state=%v）", st)
 	}
 	if _, _, evictions, _ := c.stats(); evictions != 1 {
 		t.Fatalf("evictions = %d, want 1", evictions)
@@ -210,8 +239,8 @@ func TestSearchCacheBytesBudget(t *testing.T) {
 		t.Fatalf("用例假设失败：构造的快照没有超过预算（%d <= %d）", snapshotBytes(huge), cfg.CacheMaxBytes)
 	}
 	c.store(searchCacheKey{9}, facetSnapshot{facets: huge, storedAt: fixedNow})
-	if _, ok := c.lookup(searchCacheKey{9}, fixedNow); ok {
-		t.Fatalf("单条超预算的快照被缓存了")
+	if _, st := c.lookupState(searchCacheKey{9}, fixedNow); st != cacheMiss {
+		t.Fatalf("单条超预算的快照被缓存了（state=%v）", st)
 	}
 	if _, _, _, bytes := c.stats(); bytes != 0 {
 		t.Fatalf("bytes = %d, want 0（超预算的快照不占账）", bytes)
@@ -438,10 +467,18 @@ func itemByID(items []domain.ModelSummary, id domain.ModelID) *domain.ModelSumma
 	return nil
 }
 
-// TestSearchCacheTTLExpiryThroughApp 从用例层验证 TTL：到期前命中（不整查）、到期后回源。
+// TestSearchCacheTTLExpiryThroughApp 从用例层验证时间维度的两条边界：
+//
+//	TTL 之内（age = TTL/2）→ 命中，不重建；
+//	超过**陈旧上限**（age > TTL×StaleMaxFactor）→ 同步重建。
+//
+// TTL 与陈旧上限之间的那一段是 SWR 的服务区间（先返回旧快照 + 后台重建），
+// 单独由 TestSearchCacheSWRServesStaleAndRefreshesInBackground 覆盖；
+// 这里特意跳到上限之外，钉住"SWR 的兜底下界仍与 SWR 之前的 TTL 语义一致"（§12.1）。
 func TestSearchCacheTTLExpiryThroughApp(t *testing.T) {
+	cfg := DefaultConfig()
 	clock := newMutableClock()
-	cached := newTestAppDeps(t, clock, DefaultConfig(), func(*fakeAuthorizer) {})
+	cached := newTestAppDeps(t, clock, cfg, func(*fakeAuthorizer) {})
 	seedSnapshotLibrary(t, cached)
 	ctx := t.Context()
 	req := SearchRequest{Limit: 10}
@@ -449,7 +486,7 @@ func TestSearchCacheTTLExpiryThroughApp(t *testing.T) {
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#1: %v", err)
 	}
-	clock.advance(DefaultConfig().CacheTTL / 2)
+	clock.advance(cfg.CacheTTL / 2)
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#2: %v", err)
 	}
@@ -460,18 +497,19 @@ func TestSearchCacheTTLExpiryThroughApp(t *testing.T) {
 		t.Fatalf("ByIDs 次数 = %d, want 2（miss 一次 + 命中一次）", got)
 	}
 
-	clock.advance(DefaultConfig().CacheTTL)
+	clock.advance(cfg.CacheTTL*time.Duration(cfg.StaleMaxFactor) + time.Second)
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#3: %v", err)
 	}
+	// 同步：Search 返回时重建已经完成（不需要等后台），这正是"超过上限"的判据。
 	if got := cached.models.repCallCount(); got != 2 {
-		t.Fatalf("快照构建次数 = %d, want 2（TTL 到期必须重建快照）", got)
+		t.Fatalf("快照构建次数 = %d, want 2（超过陈旧上限必须同步重建）", got)
 	}
 	if got := cached.models.searchCallCount(); got != 0 {
-		t.Fatalf("整查次数 = %d, want 0（TTL 到期只需重建快照，不必整查）", got)
+		t.Fatalf("整查次数 = %d, want 0（重建快照即可，不必整查）", got)
 	}
-	if got := cached.models.repCallCount(); got != 2 {
-		t.Fatalf("快照构建次数 = %d, want 2（过期快照必须重建）", got)
+	if s, r, _ := cached.CacheSWRStats(); s != 0 || r != 0 {
+		t.Fatalf("超过陈旧上限仍走了 SWR: staleServed=%d refreshes=%d, want 0/0", s, r)
 	}
 }
 
@@ -1058,5 +1096,468 @@ func TestSearchSnapshotEmptyResultIsCached(t *testing.T) {
 	}
 	if got := ta.models.searchCallCount(); got != 0 {
 		t.Fatalf("整查次数 = %d, want 0", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// stale-while-revalidate（设计稿 §12）
+// ---------------------------------------------------------------------------
+//
+// 这一节的用例都发生在用例层（App.Search），因为 SWR 的语义是"**响应**先回旧数据、
+// 重建挪到后台"——只有从 Search 的返回时刻才看得出它有没有等待重建。
+//
+// 时间维度用 mutableClock 推进（TTL 是 30 s，真 sleep 不现实）；"后台刷新有没有完成"
+// 用 App.swrRefreshing 确定性地等（fixed sleep 会在慢机器上随机红）。
+
+// errSWRInjected 是"后台刷新失败"用例注入的错误。
+var errSWRInjected = errors.New("swr: injected background failure")
+
+// newSWRApps 造一对数据相同、时钟可推进的实例：cached 开缓存（含 SWR），plain 关缓存。
+//
+// plain 是**权威口径**：§12.4 要求"刷新后的结果与同步重建逐字段相等"，而"关缓存的同一份
+// 数据"正是同步重建的定义，比自己和自己比更有说服力。
+func newSWRApps(t *testing.T) (cached, plain *testApp, clock *mutableClock) {
+	t.Helper()
+	clock = newMutableClock()
+	cached = newTestAppDeps(t, clock, DefaultConfig(), func(*fakeAuthorizer) {})
+	seedSnapshotLibrary(t, cached)
+
+	cfg := DefaultConfig()
+	cfg.CacheDisabled = true
+	plain = newTestAppDeps(t, fixedClock{}, cfg, func(*fakeAuthorizer) {})
+	seedSnapshotLibrary(t, plain)
+	return cached, plain, clock
+}
+
+// addExtraGroupModel 给各实例各加一个新模型（组数 3 → 4），**故意不 bump 代次**。
+//
+// SWR 用例靠它区分两种响应：旧快照（总数 3）与新结果（总数 4）。
+// 只能在"没有后台刷新在飞"时调用：后台 goroutine 会并发读 byID，而假件的 add 不加锁
+// （用例层写数据本来就不与请求并发发生——这也正是真实读路径的假设）。
+func addExtraGroupModel(t *testing.T, apps ...*testApp) {
+	t.Helper()
+	for _, ta := range apps {
+		ta.models.add(&fakeModel{
+			id: "c-1.0", displayName: "C 1.0", state: domain.ModelPublished,
+			rowVersion: 1,
+			// updated_at 取最大：新行排在第一页最前，总数也从 3 变 4。
+			updatedAt: fixedNow.Add(10 * time.Minute),
+		})
+	}
+}
+
+// waitSWR 等所有在飞的后台刷新结束（最多 5 s）。
+func waitSWR(t *testing.T, ta *testApp) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		ta.App.swrRefreshing.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("后台刷新 5 s 内没有结束")
+	}
+}
+
+// waitSignal 等一个信号（最多 d）；超时直接失败。
+//
+// 为什么必须带超时：这些用例靠"后台刷新确实起来了"来推进。若实现漏掉了刷新，
+// 裸的 <-ch 会让整个用例挂到 go test 的总超时上——那时既看不出是哪条断言坏了，
+// 也看不出是"没有刷新"还是"卡在别处"。
+func waitSignal(t *testing.T, ch <-chan struct{}, d time.Duration, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(d):
+		t.Fatalf("%v：%v 内没有发生", what, d)
+	}
+}
+
+// searchWithin 在 d 内完成一次检索；超时直接失败。
+//
+// 为什么不用普通调用：SWR 的"立刻返回旧快照"正是被断言的行为。若实现把 stale 当 miss
+// （同步重建），请求会卡在用例故意卡住的 hook 上——没有超时的话整个用例只会挂到
+// go test 的十分钟总超时，看不出是哪条断言坏了。
+func searchWithin(t *testing.T, ta *testApp, req SearchRequest, d time.Duration) *SearchResult {
+	t.Helper()
+	type result struct {
+		res *SearchResult
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		res, err := ta.Search(context.Background(), userRegular, req)
+		ch <- result{res: res, err: err}
+	}()
+	select {
+	case got := <-ch:
+		if got.err != nil {
+			t.Fatalf("Search: %v", got.err)
+		}
+		return got.res
+	case <-time.After(d):
+		t.Fatalf("检索 %v 内没有返回：stale 被当成 miss 了（§12.2 要求先用旧快照出页）", d)
+		return nil
+	}
+}
+
+// TestSearchCacheSWRServesStaleAndRefreshesInBackground 是 §12 的主用例：
+//
+//	推进到 TTL 之后、陈旧上限之内 → 请求**立刻**用旧快照出页（行仍实时取），
+//	同时后台重建恰好 1 次；刷新完成后下一次请求拿到新数字，且与回源逐字段相等。
+//
+// 变异自检（两条都实测过）：
+//   - 把 stale 当 fresh（不触发后台刷新）→ 下面 backgroundRefreshes/staleServed 断言红；
+//   - 把 stale 当 miss（同步重建）→ searchWithin 在卡住的 repHook 上超时。
+func TestSearchCacheSWRServesStaleAndRefreshesInBackground(t *testing.T) {
+	cached, plain, clock := newSWRApps(t)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	if got := cached.models.repCallCount(); got != 1 {
+		t.Fatalf("warm-up 快照构建次数 = %d, want 1", got)
+	}
+
+	// 数据变了（不 bump 代次）：旧快照仍是 3 组，重建之后才该是 4。
+	addExtraGroupModel(t, cached, plain)
+
+	clock.advance(DefaultConfig().CacheTTL + time.Second) // 进入 stale 区间（§12.1）
+	// 卡住后台重建：若实现把 stale 当 miss，请求会阻塞在这里 → searchWithin 超时。
+	release := make(chan struct{})
+	cached.models.setRepHook(func() { <-release })
+
+	stale := searchWithin(t, cached, req, 3*time.Second)
+	if len(stale.Items) != 3 || stale.TotalEstimate != 3 {
+		close(release)
+		t.Fatalf("stale 响应 = %d 条/总数 %d, want 旧快照的 3/3（必须先返回旧快照）",
+			len(stale.Items), stale.TotalEstimate)
+	}
+	close(release)
+	waitSWR(t, cached)
+
+	if got := cached.models.repCallCount(); got != 2 {
+		t.Fatalf("快照构建次数 = %d, want 2（1 次未命中 + 1 次后台刷新）", got)
+	}
+	staleServed, refreshes, bgErrors := cached.CacheSWRStats()
+	if staleServed != 1 || refreshes != 1 || bgErrors != 0 {
+		t.Fatalf("SWR 计数 = staleServed %d / refreshes %d / errors %d, want 1/1/0",
+			staleServed, refreshes, bgErrors)
+	}
+
+	// 刷新完成后：新请求拿到新数字，且 Items/总数/分面与"关缓存实例"逐字段相等（§12.4）。
+	next, err := cached.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("Search after refresh: %v", err)
+	}
+	want, err := plain.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("plain Search: %v", err)
+	}
+	if next.TotalEstimate != 4 {
+		t.Fatalf("刷新后 TotalEstimate = %d, want 4（后台重建没有生效）", next.TotalEstimate)
+	}
+	if !reflect.DeepEqual(next.Items, want.Items) {
+		t.Fatalf("刷新后 Items 与回源不一致:\n got %+v\nwant %+v", next.Items, want.Items)
+	}
+	if next.TotalEstimate != want.TotalEstimate || !reflect.DeepEqual(next.Facets, want.Facets) {
+		t.Fatalf("刷新后 总数/分面 与回源不一致: got %d %+v, want %d %+v",
+			next.TotalEstimate, next.Facets, want.TotalEstimate, want.Facets)
+	}
+	// 刷新后已 fresh：不再触发刷新、也不再算 stale。
+	if s, r, _ := cached.CacheSWRStats(); s != 1 || r != 1 {
+		t.Fatalf("刷新后的命中又触发了 SWR: staleServed=%d refreshes=%d", s, r)
+	}
+	if got := cached.models.repCallCount(); got != 2 {
+		t.Fatalf("快照构建次数 = %d, want 2（刷新后应直接命中）", got)
+	}
+}
+
+// TestSearchCacheSWRSingleflightWhileRefreshing 钉住 §12.2 的单飞与"不排队"：
+// 后台刷新在飞时，后续请求**继续拿旧快照**（不等重建），且不会起第二个刷新。
+//
+// 变异自检：让每个 stale 请求各起一次重建 → refreshes/repCalls 断言红。
+func TestSearchCacheSWRSingleflightWhileRefreshing(t *testing.T) {
+	cached, _, clock := newSWRApps(t)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+
+	clock.advance(DefaultConfig().CacheTTL + time.Second)
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	cached.models.setRepHook(func() {
+		entered <- struct{}{}
+		<-release
+	})
+
+	first := searchWithin(t, cached, req, 3*time.Second) // 触发后台刷新（会卡在 hook）
+	waitSignal(t, entered, 3*time.Second, "后台刷新没有进入重建（stale 被当成了 fresh？）")
+
+	const extra = 3
+	for i := 0; i < extra; i++ {
+		got := searchWithin(t, cached, req, 3*time.Second)
+		if got.TotalEstimate != 3 {
+			close(release)
+			t.Fatalf("第 %d 个请求 TotalEstimate = %d, want 3（刷新期间应继续用旧快照）",
+				i+1, got.TotalEstimate)
+		}
+	}
+	if first.TotalEstimate != 3 {
+		close(release)
+		t.Fatalf("首个 stale 请求 TotalEstimate = %d, want 3", first.TotalEstimate)
+	}
+	if _, refreshes, _ := cached.CacheSWRStats(); refreshes != 1 {
+		close(release)
+		t.Fatalf("后台刷新次数 = %d, want 1（同键同时只允许一个重建在跑）", refreshes)
+	}
+	if got := cached.models.repCallCount(); got != 2 {
+		close(release)
+		t.Fatalf("快照构建次数 = %d, want 2（1 未命中 + 1 后台；多余的重建说明单飞失效）", got)
+	}
+	close(release)
+	waitSWR(t, cached)
+
+	if n := len(entered); n != 0 {
+		t.Fatalf("释放后又多出 %d 次重建：刷新期间到来的请求不该排队、也不该各起一次", n)
+	}
+	if s, _, _ := cached.CacheSWRStats(); s != 1+extra {
+		t.Fatalf("staleServed = %d, want %d（每个 stale 响应各记一次）", s, 1+extra)
+	}
+}
+
+// TestSearchCacheSWRBackgroundFailureIsInvisible 钉住 §12.2 的失败语义：
+//
+//	后台刷新失败（DB 抖动）→ 响应成功且仍是旧快照、只记 backgroundErrors 与日志；
+//	超过陈旧上限 → 转同步重建（staleServed 不增）。
+func TestSearchCacheSWRBackgroundFailureIsInvisible(t *testing.T) {
+	cached, plain, clock := newSWRApps(t)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	clock.advance(DefaultConfig().CacheTTL + time.Second)
+
+	// 注入失败并卡住分面查询：分面查询失败 = 本次后台重建整体失败（快照与分面必须一起发布）。
+	cached.models.setFacetsErr(errSWRInjected)
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	cached.models.setFacetsHook(func() {
+		entered <- struct{}{}
+		<-release
+	})
+
+	first := searchWithin(t, cached, req, 3*time.Second)
+	waitSignal(t, entered, 3*time.Second, "后台刷新没有进入重建")
+	second := searchWithin(t, cached, req, 3*time.Second) // 刷新在飞：仍拿旧快照
+	close(release)
+	waitSWR(t, cached)
+
+	for i, got := range []*SearchResult{first, second} {
+		if len(got.Items) != 3 || got.TotalEstimate != 3 {
+			t.Fatalf("第 %d 个响应的 = %d 条/总数 %d, want 3/3（后台失败不影响响应）",
+				i+1, len(got.Items), got.TotalEstimate)
+		}
+	}
+	staleServed, refreshes, bgErrors := cached.CacheSWRStats()
+	if staleServed != 2 || refreshes != 1 || bgErrors != 1 {
+		t.Fatalf("SWR 计数 = staleServed %d / refreshes %d / errors %d, want 2/1/1",
+			staleServed, refreshes, bgErrors)
+	}
+
+	// 修好注入的错误，并越过陈旧上限：必须转同步重建（staleServed 不增）。
+	cached.models.setFacetsErr(nil)
+	clock.advance(DefaultConfig().CacheTTL * time.Duration(DefaultConfig().StaleMaxFactor))
+	third, err := cached.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("超过陈旧上限的请求失败: %v", err)
+	}
+	if s, _, _ := cached.CacheSWRStats(); s != 2 {
+		t.Fatalf("超过陈旧上限仍走了 SWR: staleServed = %d, want 2（不增）", s)
+	}
+	if got := cached.models.repCallCount(); got != 3 {
+		t.Fatalf("快照构建次数 = %d, want 3（1 未命中 + 1 次后台失败 + 1 次同步重建）", got)
+	}
+	want, err := plain.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("plain Search: %v", err)
+	}
+	if !reflect.DeepEqual(third.Items, want.Items) || third.TotalEstimate != want.TotalEstimate {
+		t.Fatalf("同步重建结果与回源不一致:\n got %+v/%d\nwant %+v/%d",
+			third.Items, third.TotalEstimate, want.Items, want.TotalEstimate)
+	}
+}
+
+// TestSearchCacheSWREpochChangeRebuildsSynchronously 钉住 §12.1 的"代次变化不走 SWR"：
+//
+// 键变（代次 bump）之后**没有**"同键旧条目"可用——即使旧键的条目此刻正处在 stale 区间，
+// 也不许拿来出页。这条用例的布置就是冲着"跨代次找旧条目"的变异去的：旧键 stale、
+// 数据已变（3 → 4），若实现错拿旧快照，TotalEstimate 会是 3。
+func TestSearchCacheSWREpochChangeRebuildsSynchronously(t *testing.T) {
+	cached, plain, clock := newSWRApps(t)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	// 旧键此刻即将进入 stale 区间，且数据已变（新行 c-1.0）。
+	addExtraGroupModel(t, cached, plain)
+	clock.advance(DefaultConfig().CacheTTL + time.Second)
+
+	if err := cached.settings.BumpCatalog(ctx, fixedNow); err != nil {
+		t.Fatalf("BumpCatalog: %v", err)
+	}
+	got := searchWithin(t, cached, req, 3*time.Second)
+	if got.TotalEstimate != 4 {
+		t.Fatalf("代次变化后 TotalEstimate = %d, want 4（必须同步重建，不许用旧代次快照）",
+			got.TotalEstimate)
+	}
+	if s, r, _ := cached.CacheSWRStats(); s != 0 || r != 0 {
+		t.Fatalf("代次变化走了 SWR: staleServed=%d refreshes=%d, want 0/0", s, r)
+	}
+	if got := cached.models.repCallCount(); got != 2 {
+		t.Fatalf("快照构建次数 = %d, want 2（新键同步重建一次）", got)
+	}
+	want, err := plain.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("plain Search: %v", err)
+	}
+	if !reflect.DeepEqual(got.Items, want.Items) || got.TotalEstimate != want.TotalEstimate {
+		t.Fatalf("代次变化后的结果与回源不一致:\n got %+v/%d\nwant %+v/%d",
+			got.Items, got.TotalEstimate, want.Items, want.TotalEstimate)
+	}
+}
+
+// TestSearchCacheSWRDisabledRebuildsSynchronously 钉住配置开关（YMM_CACHE_SWR=0）：
+// 关掉 SWR 后 stale 一律按 miss 处理——TTL 到期就是同步重建，行为退回 §10/§11 的样子。
+func TestSearchCacheSWRDisabledRebuildsSynchronously(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.CacheSWRDisabled = true
+	clock := newMutableClock()
+	cached := newTestAppDeps(t, clock, cfg, func(*fakeAuthorizer) {})
+	seedSnapshotLibrary(t, cached)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	addExtraGroupModel(t, cached)
+	clock.advance(cfg.CacheTTL + time.Second) // 进入 stale 区间，但 SWR 被关掉
+
+	got := searchWithin(t, cached, req, 3*time.Second)
+	if got.TotalEstimate != 4 {
+		t.Fatalf("TotalEstimate = %d, want 4（SWR 关闭时 TTL 到期必须同步重建）", got.TotalEstimate)
+	}
+	if s, r, _ := cached.CacheSWRStats(); s != 0 || r != 0 {
+		t.Fatalf("SWR 被关掉还在记账: staleServed=%d refreshes=%d, want 0/0", s, r)
+	}
+	if got := cached.models.repCallCount(); got != 2 {
+		t.Fatalf("快照构建次数 = %d, want 2（同步重建一次）", got)
+	}
+	waitSWR(t, cached) // 没有后台 goroutine：Wait 必须立刻返回（否则就是关了还在起）
+}
+
+// TestSearchCacheSWRStaleSnapshotStillFailsClosed 是 §12.2 的安全腿（SWR 不许给安全打折）：
+//
+// 陈旧快照里若出现"取回行数不足"（有人绕过代次改了可见性），**不允许**用旧 ids 拼一页
+// 返回，而是按 §11.2 第 4 步判失效、删条目、**同步**回源——SWR 只允许"数字与顺序偏旧"，
+// 不允许"多给或少给一条模型"。
+//
+// 与 TestSearchSnapshotInvalidatedWhenRepresentativeHidden 的区别只在于"把快照推进到 stale
+// 区间"：那条用例走的是 fresh 命中路径，这条走的是 SWR 的旧快照路径——两条路径都必须关闭。
+func TestSearchCacheSWRStaleSnapshotStillFailsClosed(t *testing.T) {
+	cached, plain, clock := newSWRApps(t)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+
+	// 把组 A 的代表版本改为"只授权给 grp-other"：对 userRegular 不可见。
+	// 两个实例都改、且都**不** bump 代次（模拟漏 bump：快照只剩 TTL 兜底）。
+	for _, ta := range []*testApp{cached, plain} {
+		m := ta.models.byID["a-1.10"]
+		m.restricted = true
+		m.allowedGroups = []domain.GroupID{"grp-other"}
+	}
+	clock.advance(DefaultConfig().CacheTTL + time.Second) // 旧快照进入 stale 区间
+
+	before := cached.models.repCallCount()
+	got := searchWithin(t, cached, req, 3*time.Second)
+	want, err := plain.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("plain Search: %v", err)
+	}
+
+	if itemByID(got.Items, "a-1.10") != nil {
+		t.Fatalf("陈旧快照路径返回了刚被挡掉的行: %+v", got.Items)
+	}
+	if !reflect.DeepEqual(got.Items, want.Items) || got.TotalEstimate != want.TotalEstimate {
+		t.Fatalf("陈旧快照失效后的结果与回源不一致:\n got %+v/%d\nwant %+v/%d",
+			got.Items, got.TotalEstimate, want.Items, want.TotalEstimate)
+	}
+	repA := itemByID(got.Items, "a-1.9")
+	if repA == nil || repA.VersionCount != 2 {
+		t.Fatalf("组 A 的代表没有退回 a-1.9（版本数 2）: %+v", got.Items)
+	}
+	// 失效那一次必须**同步**重建（请求返回时已多一份快照），且不算 staleServed
+	// ——这一页不是"用旧快照出的"，而是重新查出来的。
+	if s, _, _ := cached.CacheSWRStats(); s != 0 {
+		t.Fatalf("失效回源被记成了 staleServed = %d, want 0", s)
+	}
+	if n := cached.models.repCallCount(); n != before+1 {
+		t.Fatalf("快照构建次数 = %d, want %d（失效必须同步重建一次）", n, before+1)
+	}
+}
+
+// TestSearchCacheSWRBackgroundPanicDoesNotKillProcess 钉住"后台刷新 panic 不许带走进程"：
+//
+// 后台 goroutine 里未捕获的 panic 会直接终止整个进程（net/http 的 recover 只覆盖请求
+// goroutine），所以 SWR 必须在自己的 goroutine 里兜住它——一条纯加速路径不该有能力
+// 打挂服务。兜住之后还要**撤销单飞登记**，否则那个键会永久占着登记、再也触发不了刷新
+// （这条断言正好检验 finish 在 panic 展开路径上也跑了）。
+func TestSearchCacheSWRBackgroundPanicDoesNotKillProcess(t *testing.T) {
+	cached, _, clock := newSWRApps(t)
+	ctx := t.Context()
+	req := SearchRequest{Limit: 10}
+
+	if _, err := cached.Search(ctx, userRegular, req); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	clock.advance(DefaultConfig().CacheTTL + time.Second)
+
+	cached.models.setFacetsHook(func() { panic("swr: injected panic") })
+	got := searchWithin(t, cached, req, 3*time.Second) // 响应照旧（陈旧快照）
+	if got.TotalEstimate != 3 {
+		t.Fatalf("TotalEstimate = %d, want 3（后台 panic 不该影响当前响应）", got.TotalEstimate)
+	}
+	waitSWR(t, cached) // panic 被兜住 → goroutine 正常退出（否则进程已经没了）
+
+	if _, refreshes, bgErrors := cached.CacheSWRStats(); refreshes != 1 || bgErrors != 1 {
+		t.Fatalf("SWR 计数 = refreshes %d / errors %d, want 1/1（panic 必须记成后台错误）",
+			refreshes, bgErrors)
+	}
+
+	// 登记已撤销：修好之后再撞上一次 stale，必须还能起新的刷新。
+	cached.models.setFacetsHook(nil)
+	again := searchWithin(t, cached, req, 3*time.Second)
+	if again.TotalEstimate != 3 {
+		t.Fatalf("TotalEstimate = %d, want 3", again.TotalEstimate)
+	}
+	waitSWR(t, cached)
+	if _, refreshes, _ := cached.CacheSWRStats(); refreshes != 2 {
+		t.Fatalf("后台刷新次数 = %d, want 2（panic 之后单飞登记没释放，刷新再也起不来）", refreshes)
 	}
 }

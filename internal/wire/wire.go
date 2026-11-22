@@ -133,6 +133,20 @@ func envFlag(name string) bool {
 	return false
 }
 
+// envFlagDefaultOn 解析**默认开启**的布尔开关（§12.2 的 YMM_CACHE_SWR）：
+// 只有显式写 0/false/no/off 才返回 false，未设置或其它值一律为 true。
+//
+// 为什么不复用 envFlag 再取反：在 envFlag 里"未设置"与"显式关"是同一个结果（false），
+// 取反后会把"没配"读成"关掉"，于是 SWR 的默认值当场失效。默认开启的开关必须能
+// 区分这两件事——这也正是 Config 侧用反向布尔 CacheSWRDisabled 的同一条理由。
+func envFlagDefaultOn(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "0", "false", "no", "off":
+		return false
+	}
+	return true
+}
+
 // envBytes 解析字节数型环境变量（纯十进制字节数）；未设置或非法返回 0。
 //
 // 非法值返回 0 而不是报错：0 会由 app.Config 归一成默认上限（512 MiB），
@@ -194,7 +208,7 @@ func envCount(name string) int {
 	return v
 }
 
-// CacheConfig 返回**检索缓存相关字段已按环境变量覆盖**的用例层配置（设计稿 §10、§11）。
+// CacheConfig 返回**检索缓存相关字段已按环境变量覆盖**的用例层配置（设计稿 §10、§11、§12）。
 //
 // 默认值来自 app.DefaultConfig()（默认值只有那一处来源），这里只做覆盖：
 //   - YMM_CACHE_DISABLED（1/true/yes/on）关闭整条缓存路径（§10 与 §11 一起关）；
@@ -202,10 +216,11 @@ func envCount(name string) int {
 //   - YMM_CACHE_SIZE（分面/总数 LRU 条数）；
 //   - YMM_CACHE_MAX_BYTES（分面/总数字节预算）；
 //   - YMM_ID_SNAPSHOT_SIZE（代表 id 快照 LRU 条数，§11.1）；
-//   - YMM_ID_SNAPSHOT_MAX_BYTES（代表 id 快照字节预算，§11.1；同时是"这份快照存不存"的门槛）。
+//   - YMM_ID_SNAPSHOT_MAX_BYTES（代表 id 快照字节预算，§11.1；同时是"这份快照存不存"的门槛）；
+//   - YMM_CACHE_SWR（**默认开启**，§12.2：只有显式写 0/false/no/off 才关闭）。
 //
 // 单独成函数而不是内联进 Build：`ymm doctor` 要打印与 serve **完全同源**的生效值，
-// 而 doctor 在库连不上时也要能跑，不该为了读六个数字去组装整个 Runtime。
+// 而 doctor 在库连不上时也要能跑，不该为了读几个数字去组装整个 Runtime。
 func CacheConfig() app.Config {
 	cfg := app.DefaultConfig()
 	cfg.CacheDisabled = envFlag("YMM_CACHE_DISABLED")
@@ -224,6 +239,10 @@ func CacheConfig() app.Config {
 	if v := envBytes("YMM_ID_SNAPSHOT_MAX_BYTES"); v > 0 {
 		cfg.IdSnapshotMaxBytes = v
 	}
+	// SWR 是**默认开启**的开关，所以判"显式关"而不是判"显式开"：envFlag 把"未设置"
+	// 与"设成 0"都读成 false，用它会让人以为配了 YMM_CACHE_SWR=1 才生效——正好反了。
+	// 这里只有 0/false/no/off 才关闭；其它任何值（含未设置）都保持默认的开启。
+	cfg.CacheSWRDisabled = !envFlagDefaultOn("YMM_CACHE_SWR")
 	return cfg
 }
 
@@ -346,14 +365,16 @@ func Build(opts Options) (*Runtime, error) {
 			PackageMaxBytes: firstPositive(opts.PackageMaxBytes, envBytes("YMM_PACKAGE_MAX_BYTES")),
 			// 临时 zip 的落脚点；app 侧若拿到空串会回落到系统临时目录（仅测试路径会走到）。
 			PackageTempDir: packageTempDir,
-			// 检索缓存（分面/总数 §10、代表 id 快照 §11）：全部旋钮由 CacheConfig 统一解释，
-			// 默认值来自 app.DefaultConfig()，环境变量只做覆盖。
+			// 检索缓存（分面/总数 §10、代表 id 快照 §11、SWR §12）：全部旋钮由 CacheConfig
+			// 统一解释，默认值来自 app.DefaultConfig()，环境变量只做覆盖。
 			CacheDisabled:      cacheCfg.CacheDisabled,
 			CacheTTL:           cacheCfg.CacheTTL,
 			CacheSize:          cacheCfg.CacheSize,
 			CacheMaxBytes:      cacheCfg.CacheMaxBytes,
 			IdSnapshotSize:     cacheCfg.IdSnapshotSize,
 			IdSnapshotMaxBytes: cacheCfg.IdSnapshotMaxBytes,
+			CacheSWRDisabled:   cacheCfg.CacheSWRDisabled,
+			StaleMaxFactor:     cacheCfg.StaleMaxFactor,
 		},
 	})
 	if err != nil {
