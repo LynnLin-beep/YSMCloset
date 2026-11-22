@@ -222,7 +222,10 @@ describe('DetailPage 下载', () => {
     await heading('模型 1.10');
 
     fireEvent.click(screen.getByRole('button', { name: '下载源包' }));
-    expect(screen.getByRole('button', { name: '准备下载…' })).toBeTruthy();
+    // 必须异步等：`准备下载…` 是点击引发的第二轮渲染，并发渲染下不保证在 fireEvent 返回前
+    // flush（机器有负载、多个 worker 抢 CPU 时更容易错过）。断言内容一点没放宽——仍要求按钮
+    // 就是"准备下载…"，只是给它一拍时间；放宽成"可能出现"会把真正的在途标记丢失也放过。
+    await screen.findByRole('button', { name: '准备下载…' });
 
     switchTo('1.9');
     await heading('模型 1.9');
