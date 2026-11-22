@@ -72,7 +72,7 @@ func LoadMeta(ctx context.Context, dsn string) (*Meta, error) {
 	prows.Close()
 
 	var (
-		models, revisions, tags, terms int
+		models, revisions, tags, terms, groups, grouped int
 	)
 	counts := []struct {
 		query string
@@ -82,6 +82,10 @@ func LoadMeta(ctx context.Context, dsn string) (*Meta, error) {
 		{`SELECT COUNT(*) FROM model_revisions`, &revisions},
 		{`SELECT COUNT(*) FROM model_tags`, &tags},
 		{`SELECT COUNT(*) FROM model_terms`, &terms},
+		// 「有组库 vs 无组库」必须在 run 的输出里就能看出来：否则同一份报告里
+		// 两组数字可能来自不同形状的库而读者无从分辨。
+		{`SELECT COUNT(*) FROM model_groups`, &groups},
+		{`SELECT COUNT(*) FROM models WHERE group_id IS NOT NULL`, &grouped},
 	}
 	for _, c := range counts {
 		if err := db.QueryRowContext(ctx, c.query).Scan(c.dst); err != nil {
@@ -89,6 +93,7 @@ func LoadMeta(ctx context.Context, dsn string) (*Meta, error) {
 		}
 	}
 	meta.Models, meta.Revisions, meta.ModelTags, meta.ModelTerms = models, revisions, tags, terms
+	meta.Groups, meta.GroupedModels = groups, grouped
 	meta.Config = Config{Models: models, Seed: 42}.WithDefaults()
 	meta.Config.Models = models
 	return meta, nil
@@ -116,7 +121,10 @@ type Trace struct {
 // `?` 的文本，无法直接 EXPLAIN。因此诊断这一段单独用 interpolateParams=true 的连接
 // 重跑一遍（同一份 SQL 文本、同一组参数值，只是把参数内联成字面量），再 EXPLAIN。
 // 这只影响诊断，不影响报告里的延迟数字。
-func ExplainSlowQueries(ctx context.Context, adminDSN, dsn string, db *mariadb.DB, meta *Meta) ([]Trace, error) {
+//
+// ungrouped 为 true 时采样 `?grouped=false`（逐版本）的语句：收敛与逐版本在 50k 上的
+// 瓶颈不同（一个多一次 DISTINCT 组键聚合，一个多一次 50k 行排序），诊断要能分别看。
+func ExplainSlowQueries(ctx context.Context, adminDSN, dsn string, db *mariadb.DB, meta *Meta, ungrouped bool) ([]Trace, error) {
 	if adminDSN == "" {
 		return nil, fmt.Errorf("explain 需要 -admin-dsn / YMM_DB_ADMIN_DSN（slow_log 是 mysql 库的表）")
 	}
@@ -151,7 +159,7 @@ func ExplainSlowQueries(ctx context.Context, adminDSN, dsn string, db *mariadb.D
 		return nil, err
 	}
 	defer traceDB.Close()
-	runner := &Runner{DB: traceDB, Meta: meta}
+	runner := &Runner{DB: traceDB, Meta: meta, Ungrouped: ungrouped}
 
 	// EXPLAIN 走原来的 DSN（二进制协议连接照样能执行 EXPLAIN）。
 	plain, err := sql.Open("mysql", dsn)

@@ -169,6 +169,11 @@ type Runner struct {
 	DB       *mariadb.DB
 	Meta     *Meta
 	PageSize int
+	// Ungrouped 为 true 时按 `?grouped=false` 跑（逐版本，不做组收敛）。
+	//
+	// 为什么用反向布尔：零值必须是「默认收敛」，否则任何忘记赋值的构造点都会静默
+	// 退化成逐版本（与 domain.SearchSpec.Ungrouped 同一个理由，见该字段注释）。
+	Ungrouped bool
 	// Warn 允许调用方注入日志（CLI 打进度、测试打 t.Log）。
 	Warn func(format string, args ...any)
 }
@@ -191,10 +196,13 @@ func (r *Runner) pageSize() int {
 }
 
 // prepare 把 Case 解析成 target（调用真实解析器，保证负载与线上词法一致）。
+//
+// 组收敛开关也经解析器进入 SearchSpec（domain.WithUngrouped），而不是解析完再改
+// spec：那会让"列表条数/分面/游标"各自推导一遍收敛语义。
 func (r *Runner) prepare(c Case) (target, error) {
 	req := c.Build(r.Meta)
 	parser := search.NewParser()
-	spec, err := parser.Parse(req.Query, req.Filters, req.Limit)
+	spec, err := parser.Parse(req.Query, req.Filters, req.Limit, domain.WithUngrouped(r.Ungrouped))
 	if err != nil {
 		return target{}, fmt.Errorf("perf: parse %q: %w", req.Query, err)
 	}
@@ -428,14 +436,20 @@ func (r *Runner) runOnce(ctx context.Context, c Case) error {
 // VisibleTotal 返回「空关键词、空筛选」一页检索里的 TotalEstimate，即当前主体的
 // 全可见集大小。它走的是与线上一致的 countVisible 路径，因此不会与检索口径漂移。
 func VisibleTotal(ctx context.Context, db *mariadb.DB, meta *Meta) (int, error) {
+	return VisibleTotalMode(ctx, db, meta, false)
+}
+
+// VisibleTotalMode 同 VisibleTotal，但可以指定逐版本口径（ungrouped=true 等价于
+// `?grouped=false`）。有组库上「收敛后总数」与「逐版本总数」的比值就是收敛倍数，
+// 报告里用它证明"分组真的生效了"，而不是只信 gen 打印的组数。
+func VisibleTotalMode(ctx context.Context, db *mariadb.DB, meta *Meta, ungrouped bool) (int, error) {
 	var total int
 	err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-		r := &Runner{DB: db, Meta: meta}
-		vis, err := r.vis(ctx, tx)
+		vis, err := (&Runner{Meta: meta}).vis(ctx, tx)
 		if err != nil {
 			return err
 		}
-		res, err := tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 1})
+		res, err := tx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 1, Ungrouped: ungrouped})
 		if err != nil {
 			return err
 		}

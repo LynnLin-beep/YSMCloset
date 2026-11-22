@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysm-model-manager/ymm/internal/modelversion"
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
 
@@ -48,6 +50,33 @@ type Config struct {
 	RootPath      string    // roots.path
 	WithRevisions bool      // 是否为每个模型建一个已发布 revision（更贴近真实目录）
 	BaseTime      time.Time // updated_at 的锚点（最新的模型）
+	// GroupSize > 0 时把模型按 GroupSize 个一组写入版本组（model_groups +
+	// models.group_id/version_label/version_sort）；0 = 不分组（历史行为）。
+	//
+	// 为什么需要它：组收敛（同组只出一行）在 2k/20k 上有实测，但 50k 从没测过，
+	// 而收敛成本是「全扫可见集 + 分组」，规模翻 2.5 倍可能越 §10 预算。没有可复现
+	// 的「有组库」就测不了这件事。
+	GroupSize int
+	// NoAnalyze 关闭生成后的 ANALYZE TABLE。
+	//
+	// 默认 false（= 刷新统计）。只有"想测统计缺失时的坏计划"才置 true：
+	// 见 AnalyzeTables 的注释（2k 有组库 393 ms → 29 ms 就是统计造成的）。
+	NoAnalyze bool
+}
+
+// GroupRule 用一句话说明分组规则（报告里要写清楚，否则数字不可复现）。
+func (c Config) GroupRule() string {
+	if c.GroupSize <= 0 {
+		return "未分组（models.group_id 全 NULL）"
+	}
+	groups := ExpectedGroupCount(c.Models, c.GroupSize)
+	labels := "1.0"
+	if c.GroupSize > 1 {
+		labels = fmt.Sprintf("1.0…1.%d（每个成员 +1）", c.GroupSize-1)
+	}
+	return fmt.Sprintf("每 %d 个模型一组 → %d 组；组内版本号 %s，"+
+		"version_sort = modelversion.SortKey([1,k])；列表里的代表版本是 version_sort 最大的成员",
+		c.GroupSize, groups, labels)
 }
 
 // WithDefaults 填充零值字段，保证命令行与测试传同样规模时行为一致。
@@ -67,7 +96,68 @@ func (c Config) WithDefaults() Config {
 	if c.BaseTime.IsZero() {
 		c.BaseTime = time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	}
+	// 负数没有任何语义：当成"不分组"，而不是让 `i/GroupSize` 变成除零 panic。
+	if c.GroupSize < 0 {
+		c.GroupSize = 0
+	}
 	return c
+}
+
+// ExpectedGroupCount 返回分组模式下应落库的组数（未分组时为 0）。
+//
+// 组是按写入顺序的连续区间：组 g 收 [g*GroupSize, (g+1)*GroupSize) 的模型，
+// 末尾不足一组也自成一组建出来（真实目录里最后一个模型也可能是独立的一组）。
+func ExpectedGroupCount(models, groupSize int) int {
+	if groupSize <= 0 || models <= 0 {
+		return 0
+	}
+	return (models + groupSize - 1) / groupSize
+}
+
+// GroupAssign 是第 i 个模型应写入的组归属四元组（与 ingest 传给 AssignGroup 的相同）。
+type GroupAssign struct {
+	Key   string // 归一后的组键
+	Title string // 组标题（原文写法）
+	Label string // 版本号原文，如 "1.2"
+	Sort  int64  // 数值排序键
+}
+
+// GroupTitle 返回第 g 组的标题（取组内第一个成员的模型名）。
+func GroupTitle(cfg Config, g int) string {
+	return ModelName(cfg, g*cfg.GroupSize)
+}
+
+// GroupRelPath 返回第 i 个模型的来源相对路径。
+//
+// 分组模式下路径里必须**带版本词元**：生产的组归属是从文件名解析出来的
+// （internal/ingest.groupAssignment → modelversion.Parse），所以"造一份有组数据"的
+// 正确做法是造出真实会被这样解析的文件名，再让生产解析器算出四元组；在生成器里
+// 手写组键/版本号等于绕过 ingest 的规则（归一、版本词法、SortKey 都会各写一遍）。
+func GroupRelPath(cfg Config, i int) string {
+	if cfg.GroupSize <= 0 {
+		return fmt.Sprintf("models/%s.ysm", ModelID(i))
+	}
+	// 同组成员共享标题，靠版本后缀区分：组 0 的 3 个成员是 _1.0/_1.1/_1.2.ysm。
+	return fmt.Sprintf("models/%s_1.%d.ysm", GroupTitle(cfg, i/cfg.GroupSize), i%cfg.GroupSize)
+}
+
+// GroupAssignmentOf 用**生产解析器**算出第 i 个模型的组归属。
+//
+// ok=false 表示合成出来的文件名没被识别出版本词元——那说明分组规则与生产解析器
+// 脱钩了，调用方必须把它当成错误（否则会静默生成一批没分组的"有组库"）。
+func GroupAssignmentOf(cfg Config, i int) (GroupAssign, bool) {
+	rel := GroupRelPath(cfg, i)
+	base := rel[strings.LastIndex(rel, "/")+1:]
+	parsed := modelversion.Parse(modelversion.DefaultPolicy(), base)
+	if !parsed.HasVersion {
+		return GroupAssign{}, false
+	}
+	return GroupAssign{
+		Key:   parsed.GroupKey,
+		Title: parsed.Title,
+		Label: parsed.VersionLabel,
+		Sort:  parsed.VersionSort,
+	}, true
 }
 
 // TagSpec 是一个待写入的标签。
@@ -90,12 +180,15 @@ type Meta struct {
 	PrimaryUser domain.UserID
 	GroupID     domain.GroupID
 
-	Models       int   // 实际写入模型数
-	Sources      int   // 实际写入来源数
-	ModelTags    int   // 实际写入标签关联数
-	ModelTerms   int   // 实际写入词元数
-	Revisions    int   // 实际写入 revision 数
-	GenerationMS int64 // 生成耗时（毫秒）
+	Models        int   // 实际写入模型数
+	Sources       int   // 实际写入来源数
+	ModelTags     int   // 实际写入标签关联数
+	ModelTerms    int   // 实际写入词元数
+	Revisions     int   // 实际写入 revision 数
+	Groups        int   // model_groups 行数（COUNT(*)；未分组时为 0）
+	GroupedModels int   // models.group_id IS NOT NULL 的行数
+	Analyzed      bool  // 生成后是否刷新过优化器统计（ANALYZE TABLE）
+	GenerationMS  int64 // 生成耗时（毫秒）
 }
 
 // Owner 是被测主体：一个普通浏览者，属于 GroupTrusted。

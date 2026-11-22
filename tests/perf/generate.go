@@ -40,12 +40,27 @@ func Generate(ctx context.Context, db *mariadb.DB, dsn string, cfg Config, progr
 		return nil, err
 	}
 
+	// 分组时把事务边界对齐到组边界：否则跨分片的组会被两个事务并发 Ensure 同一个
+	// 组键（INSERT ... ON DUPLICATE KEY 撞 insert-intention 锁 → 1213 死锁），
+	// 而生产 ingest 是逐个来源串行处理，不会出现这种并发。对齐后每个组只归属一个事务。
+	if cfg.GroupSize > 0 && cfg.ChunkSize%cfg.GroupSize != 0 {
+		cfg.ChunkSize = (cfg.ChunkSize + cfg.GroupSize - 1) / cfg.GroupSize * cfg.GroupSize
+	}
+
 	chunks := (cfg.Models + cfg.ChunkSize - 1) / cfg.ChunkSize
 	var (
 		done     atomic.Int64
-		firstErr atomic.Value
+		errMu    sync.Mutex
+		firstErr error
 		wg       sync.WaitGroup
 	)
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
 	work := make(chan int)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -69,7 +84,10 @@ func Generate(ctx context.Context, db *mariadb.DB, dsn string, cfg Config, progr
 					to = cfg.Models
 				}
 				if err := writeChunk(ctx, db, cfg, from, to); err != nil {
-					firstErr.CompareAndSwap(nil, err)
+					// 不能用 atomic.Value 存错误：它要求每次存入同一个具体类型，
+					// 两个分片同时失败（一个 *mysql.MySQLError、一个 fmt 包装错误）
+					// 会直接 panic，把一个可诊断的写失败变成进程崩溃。
+					setErr(err)
 					cancel()
 					return
 				}
@@ -91,7 +109,10 @@ func Generate(ctx context.Context, db *mariadb.DB, dsn string, cfg Config, progr
 	}
 	close(work)
 	wg.Wait()
-	if err, ok := firstErr.Load().(error); ok && err != nil {
+	errMu.Lock()
+	err := firstErr
+	errMu.Unlock()
+	if err != nil {
 		return nil, fmt.Errorf("gen: 写入失败（库处于半成品状态，请重跑并重建库）: %w", err)
 	}
 
@@ -109,6 +130,43 @@ func Generate(ctx context.Context, db *mariadb.DB, dsn string, cfg Config, progr
 	}
 	if n, err := Count(ctx, dsn, "model_revisions"); err == nil {
 		meta.Revisions = int(n)
+	}
+	if cfg.GroupSize > 0 {
+		groups, err := Count(ctx, dsn, "model_groups")
+		if err != nil {
+			return nil, fmt.Errorf("gen: 统计 model_groups: %w", err)
+		}
+		grouped, err := CountQuery(ctx, dsn, "SELECT COUNT(*) FROM models WHERE group_id IS NOT NULL")
+		if err != nil {
+			return nil, fmt.Errorf("gen: 统计已分组模型: %w", err)
+		}
+		meta.Groups, meta.GroupedModels = int(groups), int(grouped)
+		// 「有组库」的证据必须是库里的行数，而不是生成器的意图：组数或成员数不符
+		// 就说明有模型没走上分组路径，后面的收敛数字测的会是另一个形状的库。
+		if want := ExpectedGroupCount(cfg.Models, cfg.GroupSize); int(groups) != want {
+			return nil, fmt.Errorf("gen: model_groups = %d 行，预期 %d 行（分组写入未按预期生效）",
+				groups, want)
+		}
+		if int(grouped) != cfg.Models {
+			return nil, fmt.Errorf("gen: 已分组模型 = %d，预期 %d（有模型没写 group_id）",
+				grouped, cfg.Models)
+		}
+	}
+
+	// 统计信息必须与刚灌进去的数据一致，否则测到的是「优化器缺统计」而不是算法成本
+	// （见 AnalyzeTables 注释里的实测对比）。放在最后：ANALYZE 要在全部写入之后。
+	if !cfg.NoAnalyze {
+		if progress != nil {
+			fmt.Fprintf(progress, "gen: ANALYZE TABLE（刷新优化器统计）\n")
+		}
+		tables := []string{"models", "sources", "model_tags", "model_terms", "model_revisions"}
+		if cfg.GroupSize > 0 {
+			tables = append(tables, "model_groups")
+		}
+		if err := AnalyzeTables(ctx, dsn, tables...); err != nil {
+			return nil, err
+		}
+		meta.Analyzed = true
 	}
 	return meta, nil
 }
@@ -200,7 +258,7 @@ func writeChunkOnce(ctx context.Context, db *mariadb.DB, cfg Config, from, to in
 			src, err := tx.Sources().Upsert(ctx, domain.Source{
 				ID:       shape.SourceID,
 				RootID:   RootID,
-				RelPath:  fmt.Sprintf("models/%s.ysm", shape.ID),
+				RelPath:  GroupRelPath(cfg, i),
 				FileKind: domain.FileDir,
 				Status:   domain.SourceActive,
 				// 来源代次与扫描代次来自同一轮对账，写 1 表示「本轮见过」。
@@ -226,6 +284,21 @@ func writeChunkOnce(ctx context.Context, db *mariadb.DB, cfg Config, from, to in
 			if _, err := tx.Models().PatchMetadata(ctx, shape.ID, 1,
 				domain.MetadataPatch{AddTags: shape.TagIDs()}, shape.UpdatedAt); err != nil {
 				return err
+			}
+			if cfg.GroupSize > 0 {
+				// 组归属只经 Models.AssignGroup 写入（与 ingest 的 syncGroup 同一个端口、
+				// 同一条路径：它内部会 Ensure 建组并写 group_id/version_label/version_sort）。
+				// 直接 INSERT model_groups 会绕过 group_key_hash 的唯一约束与 ID 派生，
+				// 造出一个生产里不可能出现的库形状。
+				assign, ok := GroupAssignmentOf(cfg, i)
+				if !ok {
+					return fmt.Errorf("gen: 模型 %s 的合成文件名未被版本解析器识别（group-size=%d）",
+						shape.ID, cfg.GroupSize)
+				}
+				if err := tx.Models().AssignGroup(ctx, shape.ID,
+					assign.Key, assign.Title, assign.Label, assign.Sort, shape.UpdatedAt); err != nil {
+					return err
+				}
 			}
 			if cfg.WithRevisions {
 				rev := domain.ModelRevision{

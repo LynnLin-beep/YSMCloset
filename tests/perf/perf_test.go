@@ -92,6 +92,64 @@ func hasCJK(s string) bool {
 	return false
 }
 
+// TestGroupAssignmentFollowsIngestRules 钉住「有组库」的生成规则。
+//
+// 分组不是生成器自己编的：文件名带版本词元，再交给生产的 modelversion.Parse 解析。
+// 这条用例断言三件事，任何一条漂了，报告里的「有组库」就不再是那个形状：
+//   - 同组成员共享组键与标题（否则每组只有 1 个成员，收敛变成恒等映射）；
+//   - 版本号是 1.0/1.1/…（报告里写的就是这个规则）；
+//   - version_sort 随版本号严格递增（代表版本 = 最大 sort 的那行）。
+func TestGroupAssignmentFollowsIngestRules(t *testing.T) {
+	for _, size := range []int{2, 3, 10} {
+		cfg := perf.Config{Models: 100, Seed: 42, GroupSize: size}.WithDefaults()
+		wantGroups := perf.ExpectedGroupCount(100, size)
+		if wantGroups != (100+size-1)/size {
+			t.Fatalf("size=%d: ExpectedGroupCount = %d", size, wantGroups)
+		}
+		for g := 0; g < wantGroups; g++ {
+			first, ok := perf.GroupAssignmentOf(cfg, g*size)
+			if !ok {
+				t.Fatalf("size=%d 组 %d：首个成员未被版本解析器识别", size, g)
+			}
+			if first.Key == "" || first.Title == "" {
+				t.Fatalf("size=%d 组 %d：组键/标题为空（%+v）", size, g, first)
+			}
+			var prevSort int64 = -1
+			for k := 0; k < size; k++ {
+				i := g*size + k
+				if i >= 100 {
+					break
+				}
+				a, ok := perf.GroupAssignmentOf(cfg, i)
+				if !ok {
+					t.Fatalf("size=%d 模型 %d：未被版本解析器识别", size, i)
+				}
+				if a.Key != first.Key || a.Title != first.Title {
+					t.Fatalf("size=%d 模型 %d 组键/标题与组首不一致：%+v vs %+v", size, i, a, first)
+				}
+				wantLabel := fmt.Sprintf("1.%d", k)
+				if a.Label != wantLabel {
+					t.Fatalf("size=%d 模型 %d 版本号 = %q, want %q", size, i, a.Label, wantLabel)
+				}
+				if a.Sort <= prevSort {
+					t.Fatalf("size=%d 模型 %d version_sort=%d 未严格递增（前一个 %d）",
+						size, i, a.Sort, prevSort)
+				}
+				prevSort = a.Sort
+			}
+		}
+	}
+
+	// 未分组时不应有任何组归属（GroupRelPath 退回旧的 models/<id>.ysm）。
+	plain := perf.Config{Models: 10, Seed: 42}.WithDefaults()
+	if n := perf.ExpectedGroupCount(plain.Models, plain.GroupSize); n != 0 {
+		t.Fatalf("未分组时预期组数 = %d, want 0", n)
+	}
+	if got := perf.GroupRelPath(plain, 3); got != "models/model-0000003.ysm" {
+		t.Fatalf("未分组时的相对路径 = %q（不应带版本后缀）", got)
+	}
+}
+
 // ---- 数据集规模与检索延迟（需要 MariaDB）--------------------------------
 
 // testDSN 建一个独立基准库并返回 (dsn, meta)。
@@ -99,13 +157,23 @@ func hasCJK(s string) bool {
 // 库名带 pid，避免与本机并行的 ymm-bench 用同一库互相踩。
 func testDSN(t *testing.T, ctx context.Context, models int) (string, *mariadb.DB, *perf.Meta) {
 	t.Helper()
+	// 单写入者：并发写会在 sources 的间隙锁上互相死锁（见 docs/compat/perf-baseline.md §8），
+	// 而每个模型都要递增 settings.catalog_epoch，多写入者本来也在这行上串行。
+	// WithRevisions 与基准报告保持一致：让 LEFT JOIN model_revisions 真的被测试到。
+	cfg := perf.Config{Models: models, Seed: 42, Workers: 1, ChunkSize: 100, WithRevisions: true}
+	return testDSNConfig(t, ctx, "", cfg)
+}
+
+// testDSNConfig 用给定 Config 建库灌数据；suffix 用于同一次 go test 里跑多份数据集。
+func testDSNConfig(t *testing.T, ctx context.Context, suffix string, cfg perf.Config) (string, *mariadb.DB, *perf.Meta) {
+	t.Helper()
 	base := strings.TrimSpace(os.Getenv("YMM_DB_DSN"))
 	admin := strings.TrimSpace(os.Getenv("YMM_DB_ADMIN_DSN"))
 	if base == "" || admin == "" {
 		t.Fatalf("需要 MariaDB：先 `scripts/mariadb.sh start && scripts/mariadb.sh initdb`，" +
 			"再 `. scripts/ci-local-mariadb.sh`（设置 YMM_DB_DSN / YMM_DB_ADMIN_DSN）")
 	}
-	name := fmt.Sprintf("ymm_bench_test_%d", os.Getpid())
+	name := fmt.Sprintf("ymm_bench_test_%d%s", os.Getpid(), suffix)
 	dsn, err := perf.Provision(ctx, admin, base, name)
 	if err != nil {
 		t.Fatalf("建库: %v", err)
@@ -121,10 +189,6 @@ func testDSN(t *testing.T, ctx context.Context, models int) (string, *mariadb.DB
 		}
 	})
 
-	// 单写入者：并发写会在 sources 的间隙锁上互相死锁（见 docs/compat/perf-baseline.md §8），
-	// 而每个模型都要递增 settings.catalog_epoch，多写入者本来也在这行上串行。
-	// WithRevisions 与基准报告保持一致：让 LEFT JOIN model_revisions 真的被测试到。
-	cfg := perf.Config{Models: models, Seed: 42, Workers: 1, ChunkSize: 100, WithRevisions: true}
 	meta, err := perf.Generate(ctx, db, dsn, cfg, nil)
 	if err != nil {
 		t.Fatalf("生成数据集: %v", err)
@@ -209,4 +273,52 @@ func TestVisibilityActuallyFilters(t *testing.T) {
 		t.Fatalf("可见模型 %d 过少（全部 %d），隐藏比例与数据集规则不符", visible, meta.Models)
 	}
 	t.Logf("可见 %d / 全部 %d（受限标签过滤生效）", visible, meta.Models)
+}
+
+// TestGenerateGroupedDataset 是「有组库」的可执行规格。
+//
+// 性能报告里 50k 有组的结论完全依赖这条路径真的写入了组归属：本用例断言库里的
+// model_groups 行数、已分组成员数，以及检索侧的收敛倍数（收敛总数 < 逐版本总数）。
+// 只信生成器打印的组数是不够的——那只是意图，不是库里的行。
+func TestGenerateGroupedDataset(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	const (
+		models    = 300
+		groupSize = 3
+	)
+	cfg := perf.Config{
+		Models: models, Seed: 42, Workers: 1, ChunkSize: 100,
+		WithRevisions: true, GroupSize: groupSize,
+	}
+	_, db, meta := testDSNConfig(t, ctx, "_g3", cfg)
+
+	if want := perf.ExpectedGroupCount(models, groupSize); meta.Groups != want {
+		t.Fatalf("model_groups = %d 行, want %d", meta.Groups, want)
+	}
+	if meta.GroupedModels != models {
+		t.Fatalf("已分组模型 = %d, want %d", meta.GroupedModels, models)
+	}
+
+	visible, err := perf.VisibleTotalMode(ctx, db, meta, true)
+	if err != nil {
+		t.Fatalf("统计逐版本可见集: %v", err)
+	}
+	collapsed, err := perf.VisibleTotalMode(ctx, db, meta, false)
+	if err != nil {
+		t.Fatalf("统计收敛可见集: %v", err)
+	}
+	if collapsed >= visible {
+		t.Fatalf("收敛总数 %d 不小于逐版本总数 %d：收敛没有生效", collapsed, visible)
+	}
+	// 收敛后每行代表一整组：可见版本数 / 行数 ≤ groupSize，行数不超过组数。
+	// 上界的收紧（每组至少 1 个可见成员）不写成断言：整组都被 ACL 挡掉是合法的，
+	// 只是概率极低（3% 的模型隐藏，3 个一组全命中约 2.7e-5）。
+	lo, hi := (visible+groupSize-1)/groupSize, meta.Groups
+	if collapsed < lo || collapsed > hi {
+		t.Fatalf("收敛总数 %d 不在 [%d,%d]（visible=%d, group-size=%d）",
+			collapsed, lo, hi, visible, groupSize)
+	}
+	t.Logf("可见 %d → 收敛 %d（组 %d，每 %d 个一组）", visible, collapsed, meta.Groups, groupSize)
 }

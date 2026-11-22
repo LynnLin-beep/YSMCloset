@@ -150,6 +150,11 @@ func TableStats(ctx context.Context, dsn string, tables []string) ([]TableStat, 
 
 // Count 返回单表精确行数（information_schema 对 InnoDB 是估算值）。
 func Count(ctx context.Context, dsn, table string) (int64, error) {
+	return CountQuery(ctx, dsn, "SELECT COUNT(*) FROM `"+table+"`")
+}
+
+// CountQuery 执行一条返回单个整数的查询（COUNT(*) 口径的证据都用它取）。
+func CountQuery(ctx context.Context, dsn, query string) (int64, error) {
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return 0, fmt.Errorf("perf: open: %w", err)
@@ -158,8 +163,33 @@ func Count(ctx context.Context, dsn, table string) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var n int64
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM `"+table+"`").Scan(&n); err != nil {
-		return 0, fmt.Errorf("perf: count %s: %w", table, err)
+	if err := db.QueryRowContext(ctx, query).Scan(&n); err != nil {
+		return 0, fmt.Errorf("perf: %s: %w", query, err)
 	}
 	return n, nil
+}
+
+// AnalyzeTables 刷新表的优化器统计信息（ANALYZE TABLE）。
+//
+// 为什么基准工具必须做这件事：优化器的连接顺序完全由索引统计决定，而 InnoDB 的
+// 持久化统计只按"变更超过 10%"自动重算。刚灌完 5 万行的库因此可能带着**灌数过程中**
+// 的旧统计跑测量，实测表现是收敛查询被选成「按标签扫 model_tags + BNL 撞分组派生表」
+// 的坏计划（2k 有组库：393 ms → ANALYZE 后 29 ms，同一份数据、同一条 SQL）。
+// 那测到的是统计缺失，不是算法成本——两者要分开，否则报告会给出错误的瓶颈。
+//
+// 生产同样需要这一步（批量导入后 ANALYZE），所以它不是"对基准库的特殊照顾"。
+func AnalyzeTables(ctx context.Context, dsn string, tables ...string) error {
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("perf: open: %w", err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	for _, t := range tables {
+		if _, err := db.ExecContext(ctx, "ANALYZE TABLE `"+t+"`"); err != nil {
+			return fmt.Errorf("perf: ANALYZE TABLE %s: %w", t, err)
+		}
+	}
+	return nil
 }

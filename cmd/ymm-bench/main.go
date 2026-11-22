@@ -74,9 +74,13 @@ func usage() {
 
 gen 额外参数：
   -models 50000 -seed 42 -chunk 200 -workers 4 -revisions=true -root /library
+  -group-size 0   每 N 个模型一组（经生产路径写 model_groups + models.group_id/
+                  version_label/version_sort）；0 = 不分组（历史行为）
+  -analyze=true  生成后 ANALYZE TABLE 刷新优化器统计（关掉只用于复现统计缺失）
 
 run 额外参数：
   -concurrency 1 -iterations 100 -warmup 50 -json out.json -case 正则
+  -grouped=true   false = 逐版本（等价于 HTTP 的 ?grouped=false，不做组收敛）
 `)
 }
 
@@ -91,6 +95,8 @@ func runGen(ctx context.Context, args []string) error {
 	workers := fs.Int("workers", 4, "并行写入事务数")
 	revisions := fs.Bool("revisions", true, "为每个模型建已发布 revision")
 	root := fs.String("root", "/library", "roots.path")
+	groupSize := fs.Int("group-size", 0, "每 N 个模型一组（0 = 不分组）")
+	analyze := fs.Bool("analyze", true, "生成后 ANALYZE TABLE 刷新优化器统计")
 	fs.Parse(args)
 
 	db, dsn, err := openProvisioned(ctx, o, true)
@@ -101,7 +107,8 @@ func runGen(ctx context.Context, args []string) error {
 
 	cfg := perf.Config{
 		Models: *models, Seed: *seed, ChunkSize: *chunk, Workers: *workers,
-		RootPath: *root, WithRevisions: *revisions,
+		RootPath: *root, WithRevisions: *revisions, GroupSize: *groupSize,
+		NoAnalyze: !*analyze,
 	}
 	meta, err := perf.Generate(ctx, db, dsn, cfg, os.Stdout)
 	if err != nil {
@@ -123,6 +130,7 @@ func runMeasure(ctx context.Context, args []string) error {
 	iterations := fs.Int("iterations", 100, "每个用例的样本数")
 	warmup := fs.Int("warmup", 50, "预热轮数（丢弃）")
 	mode := fs.String("only", "", "只跑名字匹配的用例（逗号分隔子串）")
+	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本（?grouped=false）")
 	fs.Parse(args)
 
 	db, dsn, err := openExisting(ctx, o)
@@ -135,9 +143,11 @@ func runMeasure(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	runner := &perf.Runner{DB: db, Meta: meta, Warn: func(f string, a ...any) {
+	runner := &perf.Runner{DB: db, Meta: meta, Ungrouped: !*grouped, Warn: func(f string, a ...any) {
 		fmt.Fprintf(os.Stderr, f+"\n", a...)
 	}}
+	fmt.Printf("库=%s 数据集：模型 %d，分组 %d 组/%d 个已分组模型；模式=%s\n",
+		o.dbName, meta.Models, meta.Groups, meta.GroupedModels, modeLabel(*grouped))
 	if *warmup > 0 {
 		fmt.Printf("warmup: %d 轮混合请求（丢弃）\n", *warmup)
 		if err := runner.Warmup(ctx, *warmup); err != nil {
@@ -169,6 +179,10 @@ func runMeasure(ctx context.Context, args []string) error {
 		return writeJSON(o.out, map[string]any{
 			"machine":     perf.ProbeMachine(ctx, dsn, o.dataPath),
 			"server":      mustSettings(ctx, dsn),
+			"dataset":     meta,
+			"grouped":     *grouped,
+			"mode":        modeLabel(*grouped),
+			"db":          o.dbName,
 			"concurrency": *conc,
 			"iterations":  *iterations,
 			"summaries":   summaries,
@@ -176,6 +190,14 @@ func runMeasure(ctx context.Context, args []string) error {
 		})
 	}
 	return nil
+}
+
+// modeLabel 是报告里用的模式名：默认收敛 vs 逐版本（?grouped=false）。
+func modeLabel(grouped bool) string {
+	if grouped {
+		return "默认（组收敛）"
+	}
+	return "逐版本（grouped=false）"
 }
 
 // ---- all ------------------------------------------------------------------
@@ -188,6 +210,8 @@ func runAll(ctx context.Context, args []string) error {
 	chunk := fs.Int("chunk", 200, "每事务写入的模型数")
 	workers := fs.Int("workers", 4, "并行写入事务数")
 	revisions := fs.Bool("revisions", true, "为每个模型建已发布 revision")
+	groupSize := fs.Int("group-size", 0, "每 N 个模型一组（0 = 不分组）")
+	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本")
 	iterations := fs.Int("iterations", 100, "单并发每用例样本数")
 	concIterations := fs.Int("concat-iterations", 500, "10 并发每用例样本数")
 	warmup := fs.Int("warmup", 50, "预热轮数")
@@ -200,14 +224,17 @@ func runAll(ctx context.Context, args []string) error {
 	}
 	defer db.Close()
 
-	cfg := perf.Config{Models: *models, Seed: *seed, ChunkSize: *chunk, Workers: *workers, WithRevisions: *revisions}
+	cfg := perf.Config{
+		Models: *models, Seed: *seed, ChunkSize: *chunk, Workers: *workers,
+		WithRevisions: *revisions, GroupSize: *groupSize,
+	}
 	meta, err := perf.Generate(ctx, db, dsn, cfg, os.Stdout)
 	if err != nil {
 		return err
 	}
 	printMeta(os.Stdout, meta)
 
-	runner := &perf.Runner{DB: db, Meta: meta}
+	runner := &perf.Runner{DB: db, Meta: meta, Ungrouped: !*grouped}
 	fmt.Printf("\nwarmup: %d 轮混合请求（丢弃）\n", *warmup)
 	if err := runner.Warmup(ctx, *warmup); err != nil {
 		return err
@@ -217,6 +244,8 @@ func runAll(ctx context.Context, args []string) error {
 		"machine": perf.ProbeMachine(ctx, dsn, o.dataPath),
 		"server":  mustSettings(ctx, dsn),
 		"dataset": meta,
+		"grouped": *grouped,
+		"mode":    modeLabel(*grouped),
 	}
 	for _, cfg := range []struct {
 		conc, iters int
@@ -254,6 +283,7 @@ func runAll(ctx context.Context, args []string) error {
 func runExplain(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("explain", flag.ExitOnError)
 	o := commonFlags(fs)
+	grouped := fs.Bool("grouped", true, "true = 采样收敛模式的语句；false = 逐版本（?grouped=false）")
 	fs.Parse(args)
 
 	db, dsn, err := openExisting(ctx, o)
@@ -266,7 +296,7 @@ func runExplain(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	traces, err := perf.ExplainSlowQueries(ctx, o.adminDSN, dsn, db, meta)
+	traces, err := perf.ExplainSlowQueries(ctx, o.adminDSN, dsn, db, meta, !*grouped)
 	if err != nil {
 		return err
 	}
@@ -390,6 +420,8 @@ func printTable(w *os.File, summaries []perf.Summary) {
 func printMeta(w *os.File, m *perf.Meta) {
 	fmt.Fprintf(w, "\n数据集：模型 %d，model_tags %d，model_terms %d，revision %d，生成耗时 %.1fs\n",
 		m.Models, m.ModelTags, m.ModelTerms, m.Revisions, float64(m.GenerationMS)/1000)
+	fmt.Fprintf(w, "分组：model_groups %d 行，已分组模型 %d（%s）\n",
+		m.Groups, m.GroupedModels, m.Config.GroupRule())
 }
 
 func mustSettings(ctx context.Context, dsn string) map[string]string {

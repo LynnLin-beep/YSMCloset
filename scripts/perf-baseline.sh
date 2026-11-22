@@ -8,6 +8,13 @@
 #                                            # 已有的 50,000 数据集覆盖成 2,000（--skip-gen 不会）
 #   scripts/perf-baseline.sh --skip-gen      # 复用已有 ymm_bench 库（只重跑测量）
 #   scripts/perf-baseline.sh --models 10000  # 自定义规模
+#   scripts/perf-baseline.sh --group-size 3  # 生成「有组库」：每 3 个模型一组
+#                                            # （经 modelversion.Parse + Models.AssignGroup
+#                                            #  写 model_groups / group_id / version_label；
+#                                            #  0 = 不分组，默认）
+#   scripts/perf-baseline.sh --no-analyze    # 生成后不跑 ANALYZE TABLE（只用于复现
+#                                            # 「统计信息缺失 → 收敛查询走 BNL 坏计划」）
+#   scripts/perf-baseline.sh --grouped=false --skip-gen   # 逐版本（不做组收敛）
 #
 # 产物：
 #   .data/perf/gen.json                 数据集摘要 + 本机规格
@@ -34,6 +41,9 @@ CONCURRENCY=10
 WARMUP=50
 SKIP_GEN=0
 DB=ymm_bench
+GROUP_SIZE=0
+ANALYZE=1
+GROUPED=1
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,8 +54,11 @@ while [ $# -gt 0 ]; do
     --workers) WORKERS="$2"; shift 2 ;;
     --db) DB="$2"; shift 2 ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
+    --group-size) GROUP_SIZE="$2"; shift 2 ;;
+    --no-analyze) ANALYZE=0; shift ;;
+    --grouped) GROUPED="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,20p' "$0" | sed 's|^# \?||'
+      sed -n '2,24p' "$0" | sed 's|^# \?||'
       exit 0 ;;
     *) echo "perf-baseline: 未知参数 $1" >&2; exit 2 ;;
   esac
@@ -81,20 +94,22 @@ echo "ok: $BIN"
 COMMON=(-db "$DB")
 
 echo
-echo "== 3/5 生成数据集（模型=$MODELS seed=$SEED workers=$WORKERS）=="
+echo "== 3/5 生成数据集（模型=$MODELS seed=$SEED workers=$WORKERS group-size=$GROUP_SIZE analyze=$ANALYZE）=="
 if [ "$SKIP_GEN" = "1" ]; then
   echo "跳过（--skip-gen）：复用现有库 $DB"
 else
+  GEN_EXTRA=()
+  [ "$ANALYZE" = "1" ] || GEN_EXTRA+=(-analyze=false)
   "$BIN" gen "${COMMON[@]}" -models "$MODELS" -seed "$SEED" -workers "$WORKERS" \
-    -chunk "$CHUNK" -json "$OUT/gen.json"
+    -chunk "$CHUNK" -group-size "$GROUP_SIZE" "${GEN_EXTRA[@]}" -json "$OUT/gen.json"
 fi
 
 echo
 echo "== 4/5 压测（预热 $WARMUP 轮 → 单并发 → $CONCURRENCY 并发）=="
-"$BIN" run "${COMMON[@]}" -concurrency 1 -iterations "$ITERATIONS" -warmup "$WARMUP" \
+"$BIN" run "${COMMON[@]}" -grouped="$GROUPED" -concurrency 1 -iterations "$ITERATIONS" -warmup "$WARMUP" \
   -json "$OUT/serial.json" | tee "$OUT/serial.md"
 echo
-"$BIN" run "${COMMON[@]}" -concurrency "$CONCURRENCY" -iterations "$CONC_ITERATIONS" \
+"$BIN" run "${COMMON[@]}" -grouped="$GROUPED" -concurrency "$CONCURRENCY" -iterations "$CONC_ITERATIONS" \
   -warmup 0 -json "$OUT/concurrent.json" | tee "$OUT/concurrent.md"
 
 echo
