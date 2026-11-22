@@ -99,7 +99,29 @@ type Config struct {
 	// 一个 512 MiB 的包会直接把内存挤爆；组合根因此传 <data-dir>/tmp。
 	// 空串回落系统临时目录，只为让未走 wire 的嵌入方/测试仍能工作。
 	PackageTempDir string
+
+	// CacheDisabled 关闭检索的「分面 + 总数」缓存（设计稿 §10，`YMM_CACHE_DISABLED`）。
+	//
+	// 为什么存**反向**布尔而不是 CacheEnabled bool：缓存的默认值是**开启**，而布尔
+	// 零值是 false。若字段正向，`Config{}`（忘了配、新加的构造点、嵌入方的最小配置）
+	// 会被读成"显式关闭"，于是"忘了配"与"刻意关掉"再也分不清，默认值只能靠每个
+	// 构造点各自记得填 true——这正是本文件其它默认值被抽进 normalized() 的理由。
+	// 反向布尔的零值就是期望的默认行为，与 domain.SearchSpec.Ungrouped 同一取舍。
+	// 对外的正向语义由 Config.CacheEnabled() 给出（名字与设计稿一致）。
+	CacheDisabled bool
+	// CacheTTL 是分面/总数快照的有效期（默认 30 s，§10.3 的兜底失效）。
+	CacheTTL time.Duration
+	// CacheSize 是 LRU 条数上限（默认 512）。
+	CacheSize int
+	// CacheMaxBytes 是 LRU 字节预算（默认 32 MiB）。
+	CacheMaxBytes int64
 }
+
+// CacheEnabled 报告检索缓存是否生效（默认生效，见 Config.CacheDisabled 的说明）。
+//
+// 单独给一个方法而不是让调用方写 `!cfg.CacheDisabled`：正向语义只在这里出现一次，
+// 免得每个读配置的地方各写一遍取反（漏一个就变成"配置反着理解"）。
+func (c Config) CacheEnabled() bool { return !c.CacheDisabled }
 
 // defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6，`YMM_PACKAGE_MAX_BYTES`）。
 //
@@ -124,6 +146,20 @@ func (c Config) normalized() Config {
 		c.PackageMaxBytes = defaultPackageMaxBytes
 	}
 	// AllowPackageDownload 不做归一：零值 false 就是"关闭"，正是期望的 fail-closed 语义。
+	//
+	// 检索缓存的三支同理（<=0 一律回落）：TTL<=0 会让缓存"立刻过期"（等于每请求回源，
+	// 白付锁与哈希）；CacheSize<=0 会让 LRU 一条都不存；CacheMaxBytes<=0 会让所有快照
+	// 被判超预算。三者都是"配错就静默退化成关闭"，必须回落到默认值。
+	// CacheDisabled 不做归一：零值 false = 开着，正是期望的默认行为。
+	if c.CacheTTL <= 0 {
+		c.CacheTTL = defaultCacheTTL
+	}
+	if c.CacheSize <= 0 {
+		c.CacheSize = defaultCacheEntries
+	}
+	if c.CacheMaxBytes <= 0 {
+		c.CacheMaxBytes = defaultCacheMaxBytes
+	}
 	return c
 }
 
@@ -180,6 +216,8 @@ type App struct {
 	queue        JobQueue
 	cfg          Config
 	log          *slog.Logger
+	// cache 是分面/总数缓存（设计稿 §10）；按配置为 nil 时整条缓存路径关闭。
+	cache *searchCache
 }
 
 // 编译期断言：App 必须实现 Service。
@@ -216,6 +254,12 @@ func New(d Deps) (*App, error) {
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
+	// 缓存默认开启（见 Config.CacheDisabled 的反向布尔取舍）；关掉时整条路径不存在，
+	// 而不是"存在但不用"——nil 缓存让读路径只有一条（全量查询），不留双分支。
+	var cache *searchCache
+	if d.Config.CacheEnabled() {
+		cache = newSearchCache(d.Config)
+	}
 	return &App{
 		store:        d.Store,
 		clock:        d.Clock,
@@ -233,7 +277,22 @@ func New(d Deps) (*App, error) {
 		queue:        d.Queue,
 		cfg:          d.Config,
 		log:          d.Logger,
+		cache:        cache,
 	}, nil
+}
+
+// CacheStats 返回分面/总数缓存的累计计数：hits / misses / evictions / 占用字节。
+//
+// 为什么需要它（设计稿 §10.6 的可观测项）：缓存的收益完全体现在"命中率"上，
+// 而命中率在功能上**不可见**——命中与未命中返回同一份 JSON。没有这两个数字，
+// "缓存到底有没有生效"只能靠猜；`ymm doctor` 与 serve 启动日志各打一行。
+//
+// 缓存被关闭时返回全零（不是错误）：调用方（doctor）不该为一个可选加速手段报错。
+func (a *App) CacheStats() (hits, misses, evictions, bytes int64) {
+	if a.cache == nil {
+		return 0, 0, 0, 0
+	}
+	return a.cache.stats()
 }
 
 // Clock 暴露注入时钟供测试断言。

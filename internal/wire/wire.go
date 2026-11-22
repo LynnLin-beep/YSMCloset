@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/catalog"
@@ -158,6 +159,66 @@ func firstPositive(values ...int64) int64 {
 	return 0
 }
 
+// envDuration 解析时长型环境变量：接受 Go 时长写法（"30s"、"1m"）与纯秒数（"45"）。
+//
+// 未设置、非法、非正一律返回 0（由 app.Config 归一回落到默认值）。与 envBytes 同一
+// 裁决：缓存是加速手段，一个手误不该让服务起不来，也不该把缓存悄悄关掉。
+func envDuration(name string) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	// 纯数字按秒解释：运维文档写 "45" 与 "45s" 的意图相同，不该只认后者。
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+// envCount 解析正整数型环境变量（条数、条数上限这类）；未设置/非法/非正返回 0。
+func envCount(name string) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+// CacheConfig 返回**检索缓存相关字段已按环境变量覆盖**的用例层配置（设计稿 §10）。
+//
+// 默认值来自 app.DefaultConfig()（默认值只有那一处来源），这里只做覆盖：
+//   - YMM_CACHE_DISABLED（1/true/yes/on）关闭缓存；
+//   - YMM_CACHE_TTL（"30s" 或纯秒数）；
+//   - YMM_CACHE_SIZE（LRU 条数）；
+//   - YMM_CACHE_MAX_BYTES（字节预算）。
+//
+// 单独成函数而不是内联进 Build：`ymm doctor` 要打印与 serve **完全同源**的生效值，
+// 而 doctor 在库连不上时也要能跑，不该为了读四个数字去组装整个 Runtime。
+func CacheConfig() app.Config {
+	cfg := app.DefaultConfig()
+	cfg.CacheDisabled = envFlag("YMM_CACHE_DISABLED")
+	if v := envDuration("YMM_CACHE_TTL"); v > 0 {
+		cfg.CacheTTL = v
+	}
+	if v := envCount("YMM_CACHE_SIZE"); v > 0 {
+		cfg.CacheSize = v
+	}
+	if v := envBytes("YMM_CACHE_MAX_BYTES"); v > 0 {
+		cfg.CacheMaxBytes = v
+	}
+	return cfg
+}
+
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
 	if opts.Backend() == "" {
@@ -252,6 +313,9 @@ func Build(opts Options) (*Runtime, error) {
 
 	cat := catalog.New(catalog.Deps{Clock: clock, Visibility: catalogVisibility{eval: evaluator}})
 
+	// 缓存配置只解释一次（doctor 也读同一个函数，两条路径不会分叉）。
+	cacheCfg := CacheConfig()
+
 	application, err := app.New(app.Deps{
 		Store:        store,
 		Clock:        clock,
@@ -274,6 +338,12 @@ func Build(opts Options) (*Runtime, error) {
 			PackageMaxBytes: firstPositive(opts.PackageMaxBytes, envBytes("YMM_PACKAGE_MAX_BYTES")),
 			// 临时 zip 的落脚点；app 侧若拿到空串会回落到系统临时目录（仅测试路径会走到）。
 			PackageTempDir: packageTempDir,
+			// 检索缓存（分面/总数，设计稿 §10）：四个旋钮全部由 CacheConfig 统一解释，
+			// 默认值来自 app.DefaultConfig()，环境变量只做覆盖。
+			CacheDisabled: cacheCfg.CacheDisabled,
+			CacheTTL:      cacheCfg.CacheTTL,
+			CacheSize:     cacheCfg.CacheSize,
+			CacheMaxBytes: cacheCfg.CacheMaxBytes,
 		},
 	})
 	if err != nil {

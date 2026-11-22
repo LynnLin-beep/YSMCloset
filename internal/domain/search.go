@@ -24,6 +24,26 @@ type SearchSpec struct {
 	// 任何忘记赋值的构造点（测试、内部调用、新加的用例）都会静默退化成逐版本，
 	// 让列表条数与分面、游标语义一起漂移——这是 fail-open 方向的默认值，不可接受。
 	Ungrouped bool
+
+	// SkipFacets 让持久层**不计算分面**（不发明细分面查询），Facets 返回零值。
+	//
+	// 为什么它不在这里带 JSON tag、也不由 HTTP 查询参数赋值：它是
+	// **分面/总数缓存**（设计稿 §10）的读路径产物，由缓存层在"命中"时置真，
+	// 不是请求参数。加到 SearchSpec 而不是另开一个方法，是为了让"跳过什么"
+	// 与可见集、筛选、收敛模式走**同一份解析产物**——另开签名会让适配器多一份
+	// 与 SearchSpec 平行、必然漂移的条件集合。
+	//
+	// 零值 false = 照常计算，任何漏改的调用点（测试、tools、未来新用例）都退回
+	// 完整检索，不会静默少算分面（fail-closed 方向）。
+	SkipFacets bool
+	// SkipTotal 让持久层**不计算总数**（不发 COUNT 查询，也不用 COUNT(*) OVER ()
+	// 的窗口列），TotalEstimate 返回零值。
+	//
+	// 与 SkipFacets 同一裁决（缓存读路径产物、无 JSON tag、零值 = 照常计算）。
+	// 两者分开而不是合成一个 SkipCounts：命中路径确实同时置真（见 app/searchcache.go），
+	// 但分面与总数在适配器里是**两条**不同的 SQL（五条分面查询 + 一次计数/一个窗口列），
+	// 分开声明才能用 SQL 形状断言分别钉住"那一条确实没发"。
+	SkipTotal bool
 }
 
 // SearchOption 是解析检索请求时的可选调整项（只由 QueryPlanner.Parse 消费）。

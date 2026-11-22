@@ -110,3 +110,67 @@ func TestSessionTTLAndBulkTagLimitFallBack(t *testing.T) {
 		t.Fatalf("显式 BulkTagLimit = %d, want 7", got.BulkTagLimit)
 	}
 }
+
+// TestSearchCacheConfigDefaults 钉住分面/总数缓存的默认值与回落（设计稿 §10.3）。
+//
+// 三支数值默认值都是"配错就静默退化成关闭"的类型：
+//   - CacheTTL<=0 → 快照立刻过期，等于每请求回源（白付锁与哈希，还看不出坏）；
+//   - CacheSize<=0 → LRU 一条都不存；
+//   - CacheMaxBytes<=0 → 所有快照被判超预算。
+//
+// 默认值以 DefaultConfig() 为唯一来源（复核时不抄字面量，避免两处分叉时这里假绿）。
+func TestSearchCacheConfigDefaults(t *testing.T) {
+	defaults := DefaultConfig()
+	// 默认必须**开着**：缓存是 §10 的性能手段，默认关就等于没做；
+	// 反向布尔 CacheDisabled 的零值即"开"，所以零值 Config 也必须是开。
+	if !defaults.CacheEnabled() {
+		t.Fatalf("默认配置关闭了检索缓存：默认必须是开启")
+	}
+	if defaults.CacheTTL != 30*time.Second {
+		t.Fatalf("CacheTTL = %v, want 30s（设计稿 §10.3）", defaults.CacheTTL)
+	}
+	if defaults.CacheSize != 512 {
+		t.Fatalf("CacheSize = %d, want 512（设计稿 §10.3）", defaults.CacheSize)
+	}
+	if defaults.CacheMaxBytes != 32<<20 {
+		t.Fatalf("CacheMaxBytes = %d, want 32 MiB（设计稿 §10.3）", defaults.CacheMaxBytes)
+	}
+
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"零值 Config", Config{}},
+		{"显式零", Config{CacheTTL: 0, CacheSize: 0, CacheMaxBytes: 0}},
+		{"负值", Config{CacheTTL: -time.Second, CacheSize: -1, CacheMaxBytes: -1}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := c.cfg.normalized()
+			if got.CacheTTL != defaults.CacheTTL {
+				t.Fatalf("normalized().CacheTTL = %v, want %v（<=0 必须回落）", got.CacheTTL, defaults.CacheTTL)
+			}
+			if got.CacheSize != defaults.CacheSize {
+				t.Fatalf("normalized().CacheSize = %d, want %d（<=0 必须回落）", got.CacheSize, defaults.CacheSize)
+			}
+			if got.CacheMaxBytes != defaults.CacheMaxBytes {
+				t.Fatalf("normalized().CacheMaxBytes = %d, want %d（<=0 必须回落）",
+					got.CacheMaxBytes, defaults.CacheMaxBytes)
+			}
+			if !got.CacheEnabled() {
+				t.Fatalf("零值/负值配置把缓存关掉了：默认必须是开启")
+			}
+		})
+	}
+
+	// 显式正值原样生效：回落分支不能顺手覆盖合法配置。
+	got := (Config{CacheTTL: 5 * time.Second, CacheSize: 7, CacheMaxBytes: 1 << 20}).normalized()
+	if got.CacheTTL != 5*time.Second || got.CacheSize != 7 || got.CacheMaxBytes != 1<<20 {
+		t.Fatalf("显式缓存配置被覆盖: %+v", got)
+	}
+
+	// 关闭开关不做归一：true 必须原样保留（否则"排障时临时关缓存"会静默失效）。
+	if (Config{CacheDisabled: true}).normalized().CacheEnabled() {
+		t.Fatalf("CacheDisabled=true 被归一成了开启")
+	}
+}

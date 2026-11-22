@@ -181,6 +181,9 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 //   - 库里一个组都没有时**不收敛**（探测见 hasAnyGroup）：那是恒等变换，白付三次聚合。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
+//   - spec.SkipFacets / spec.SkipTotal 是分面/总数缓存命中路径的产物（设计稿 §10.5）：
+//     置真时**根本不发**对应的查询（分面查询 / 计数），Facets 与 TotalEstimate 返回零值，
+//     只返回 Items。形状用例 TestSearchSkipFlagsIssueOnlyListQuery 钉住这一点。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
 	// 探测只在"本来要收敛"时才做：spec.Ungrouped 已经为真（?grouped=false）时不需要
 	// 知道库里有没有组——那本来就是逐版本路径。与 MariaDB 版同形：两个原因，一是省掉
@@ -210,7 +213,10 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 	// 逐版本路径（空组库 / grouped=false）不合并：那条路径靠 `ORDER BY updated_at LIMIT`
 	// 提前停止，套上窗口就会整表物化。
 	// 游标与排序都作用在收敛后的行上（v 是收敛集，不是 models 表）。
-	merged := !spec.Ungrouped
+	//
+	// SkipTotal 时同样不合并：窗口列本身就是一次计数（COUNT(*) OVER () 要物化整份
+	// 派生表），缓存命中路径（设计稿 §10）要求连这条计数都不付。
+	merged := !spec.Ungrouped && !spec.SkipTotal
 	prefix := "v"
 	var query string
 	if merged {
@@ -294,12 +300,18 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		items = append(items, summary)
 	}
 
-	facets, err := r.facets(ctx, vis, spec)
-	if err != nil {
-		return nil, err
+	// SkipFacets 是缓存命中路径（设计稿 §10.5）：分面由缓存层回填，所以这里
+	// **一条分面查询都不发**——不是"发了不用"，而是根本不发（SQL 形状断言钉住）。
+	// 五条分面各自要重扫一遍可见集，正是 §10 要砍掉的那部分。
+	var facets domain.Facets
+	if !spec.SkipFacets {
+		facets, err = r.facets(ctx, vis, spec)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	if !hasTotal {
+	if !hasTotal && !spec.SkipTotal {
 		// 合并路径没有行（空结果或游标已越过末页）：窗口列带不出 total，补一次计数。
 		total, err = r.countVisible(ctx, vis, spec)
 		if err != nil {

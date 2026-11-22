@@ -69,7 +69,7 @@ func (a *App) Search(ctx context.Context, p domain.Principal, req SearchRequest)
 			}
 			spec.After = &pos
 		}
-		res, err := tx.Models().SearchVisible(ctx, vis, spec)
+		res, err := a.searchWithCache(ctx, tx, vis, spec)
 		if err != nil {
 			return err
 		}

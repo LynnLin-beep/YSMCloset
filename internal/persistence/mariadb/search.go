@@ -168,6 +168,9 @@ func (r *modelRepo) hasGroupedModels(ctx context.Context) (bool, error) {
 //   - 默认按组收敛（同组只出代表版本，见 visibleSetSQL）；spec.Ungrouped 时逐版本。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
+//   - spec.SkipFacets / spec.SkipTotal 是分面/总数缓存命中路径的产物（设计稿 §10.5）：
+//     置真时**根本不发**对应的查询（分面聚合 / 计数），Facets 与 TotalEstimate 返回零值，
+//     只返回 Items。形状用例 TestSearchSkipFlagsIssueOnlyListQuery 钉住这一点。
 //
 // 库还没回填（`models.group_id` 全为 NULL）时跳过收敛：此时每行自成一组，收敛是**恒等映射**，
 // 而分组派生表要在一条请求里算三次（列表/分面/总数），在刚升级的库上是纯粹的浪费
@@ -193,7 +196,10 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 	// 必须整份物化，窗口函数在它上面算 COUNT(*) 是顺手的事——省掉第二次全量扫描。
 	// 逐版本路径（空组库 / grouped=false）不合并：那条路径靠 `ORDER BY updated_at LIMIT`
 	// 提前停止，套上窗口就会整表物化（深翻页实测见报告）。
-	merged := !spec.Ungrouped
+	//
+	// SkipTotal 时同样不合并：窗口列本身就是一次计数（COUNT(*) OVER () 要物化整份
+	// 派生表），缓存命中路径（设计稿 §10）要求连这条计数都不付。
+	merged := !spec.Ungrouped && !spec.SkipTotal
 	prefix := "v"
 	var query string
 	if merged {
@@ -277,12 +283,17 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		items = append(items, summary)
 	}
 
-	facets, err := r.facets(ctx, vis, spec)
-	if err != nil {
-		return nil, err
+	// SkipFacets 是缓存命中路径（设计稿 §10.5）：分面由缓存层回填，所以这里
+	// **一条分面聚合都不发**——不是"发了不用"，而是根本不发（SQL 形状断言钉住）。
+	var facets domain.Facets
+	if !spec.SkipFacets {
+		facets, err = r.facets(ctx, vis, spec)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	if !hasTotal {
+	if !hasTotal && !spec.SkipTotal {
 		// 合并路径没有行（空结果或游标已越过末页）：窗口列带不出 total，补一次计数。
 		total, err = r.countVisible(ctx, vis, spec)
 		if err != nil {

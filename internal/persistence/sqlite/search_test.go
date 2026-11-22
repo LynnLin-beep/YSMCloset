@@ -935,3 +935,140 @@ func TestSearchListAndTotalMerged(t *testing.T) {
 		t.Fatalf("逐页合计 %d 行, want %d（有缺口）", len(seen), wantTotal)
 	}
 }
+
+// TestSearchSkipFlagsIssueOnlyListQuery 用 **SQL 形状**钉住分面/总数缓存的读路径
+// （设计稿 §10.5、§10.6 的验收项「命中时不发分面/计数查询」）。
+//
+// 为什么必须是形状断言：跳过与否**结果上分不出来**——缓存层会用快照把 Facets 与
+// TotalEstimate 填回去，返回的 JSON 一模一样，只有"这条 SQL 到底发没发"能区分。
+// 若把适配器里的 `if !spec.SkipFacets` 去掉（变异自检），本用例立刻红。
+//
+// 四个子用例覆盖"两个标志各自独立生效"：只跳分面时总数仍必须准确，只跳总数时
+// 分面仍必须完整——把两个标志合成一个布尔会让其中一半静默失效。
+func TestSearchSkipFlagsIssueOnlyListQuery(t *testing.T) {
+	const (
+		// sqlite 的分面是「每个类型一条查询」，每条都带这个聚合（见 facetCounts）。
+		facetMarker = `COUNT(DISTINCT mt.model_id)`
+		// 合并路径的总数窗口列：SkipTotal 时连它都不许出现。
+		windowMarker = `COUNT(*) OVER ()`
+		// 独立计数查询（合并路径没有行时才会发）：SkipTotal 时一条都不许发。
+		countMarker = `SELECT COUNT(*) FROM (`
+		// 列表查询的唯一特征（只有 summary 形态的派生表才回表取 capabilities）。
+		listMarker = `COALESCE(pr.capabilities`
+		// 组探测：与三个标志无关，仍在每次请求里各做一次。
+		probeMarker = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
+
+		// facetTypes 是 domain.FacetTypes 的条数（sqlite 每类型一条分面查询）。
+		facetTypes = 5
+	)
+
+	type shape struct {
+		facetMarker, windowMarker, countMarker, listMarker, probeMarker int
+	}
+	run := func(t *testing.T, extra func(*domain.SearchSpec)) (*domain.SearchResult, shape) {
+		t.Helper()
+		f := newSuggestGroupFixture(t)
+		rec := &recordingQuerier{}
+		var res *domain.SearchResult
+		if err := f.db.WithTx(context.Background(), func(ctx context.Context, atx app.Tx) error {
+			sqltx, ok := atx.(*tx)
+			if !ok {
+				t.Fatalf("unexpected Tx implementation %T", atx)
+			}
+			rec.querier = sqltx.q
+			spec := domain.SearchSpec{Limit: 3}
+			if extra != nil {
+				extra(&spec)
+			}
+			var err error
+			res, err = (&modelRepo{q: rec}).SearchVisible(ctx, f.vis(), spec)
+			return err
+		}); err != nil {
+			t.Fatalf("SearchVisible: %v", err)
+		}
+		return res, shape{
+			facetMarker:  rec.countMatching(facetMarker),
+			windowMarker: rec.countMatching(windowMarker),
+			countMarker:  rec.countMatching(countMarker),
+			listMarker:   rec.countMatching(listMarker),
+			probeMarker:  rec.countMatching(probeMarker),
+		}
+	}
+
+	baseline, baseShape := run(t, nil)
+	// 基线自检：先证明这组 label 确实指向"完整检索"，否则后面的 0 断言毫无意义
+	// （一个永远为 0 的 marker 会让"跳过"用例假绿）。
+	if baseShape.facetMarker != facetTypes || baseShape.windowMarker != 1 || baseShape.listMarker != 1 {
+		t.Fatalf("基线形状 = %+v, want facets=%d window=1 list=1", baseShape, facetTypes)
+	}
+	if baseline.TotalEstimate <= 0 || len(baseline.Items) == 0 {
+		t.Fatalf("基线结果为空（total=%d, items=%d）：用例需要非空数据集", baseline.TotalEstimate, len(baseline.Items))
+	}
+
+	t.Run("两个都跳过：只剩列表", func(t *testing.T) {
+		res, got := run(t, func(s *domain.SearchSpec) {
+			s.SkipFacets = true
+			s.SkipTotal = true
+		})
+		if got.facetMarker != 0 {
+			t.Fatalf("分面查询发了 %d 条, want 0（SkipFacets 必须一条都不发）", got.facetMarker)
+		}
+		if got.windowMarker != 0 {
+			t.Fatalf("窗口计数列出现 %d 次, want 0（SkipTotal 不许用 COUNT(*) OVER ()）", got.windowMarker)
+		}
+		if got.countMarker != 0 {
+			t.Fatalf("独立计数查询发了 %d 条, want 0", got.countMarker)
+		}
+		if got.listMarker != 1 {
+			t.Fatalf("列表查询 = %d 条, want 1（跳过计数不等于跳过列表）", got.listMarker)
+		}
+		if got.probeMarker != 1 {
+			t.Fatalf("组探测 = %d 次, want 1（收敛模式与缓存开关无关）", got.probeMarker)
+		}
+		// SkipTotal 时 rows.Next() 扫出来的行里没有 total 列，落到零值即可：
+		// 命中路径由缓存层回填（见 app/searchcache.go），适配器不假装知道。
+		if res.TotalEstimate != 0 {
+			t.Fatalf("TotalEstimate = %d, want 0（跳过计数就必须是零值，不能编一个）", res.TotalEstimate)
+		}
+		if len(res.Facets.Author)+len(res.Facets.Work)+len(res.Facets.Character)+
+			len(res.Facets.Rating)+len(res.Facets.Custom) != 0 {
+			t.Fatalf("Facets 非空：%+v", res.Facets)
+		}
+		if !reflect.DeepEqual(summaryIDs(res.Items), summaryIDs(baseline.Items)) {
+			t.Fatalf("Items = %v, want %v（跳过计数/分面不得改变列表本身）",
+				summaryIDs(res.Items), summaryIDs(baseline.Items))
+		}
+	})
+
+	t.Run("只跳分面", func(t *testing.T) {
+		res, got := run(t, func(s *domain.SearchSpec) { s.SkipFacets = true })
+		if got.facetMarker != 0 {
+			t.Fatalf("分面查询发了 %d 条, want 0", got.facetMarker)
+		}
+		if got.windowMarker != 1 {
+			t.Fatalf("窗口计数列出现 %d 次, want 1（只跳分面时总数仍要准确）", got.windowMarker)
+		}
+		if res.TotalEstimate != baseline.TotalEstimate {
+			t.Fatalf("TotalEstimate = %d, want %d", res.TotalEstimate, baseline.TotalEstimate)
+		}
+	})
+
+	t.Run("只跳总数", func(t *testing.T) {
+		res, got := run(t, func(s *domain.SearchSpec) { s.SkipTotal = true })
+		if got.facetMarker != facetTypes {
+			t.Fatalf("分面查询发了 %d 条, want %d（只跳总数时五类分面仍要完整）", got.facetMarker, facetTypes)
+		}
+		if got.windowMarker != 0 {
+			t.Fatalf("窗口计数列出现 %d 次, want 0", got.windowMarker)
+		}
+		if got.countMarker != 0 {
+			t.Fatalf("独立计数查询发了 %d 条, want 0", got.countMarker)
+		}
+		if res.TotalEstimate != 0 {
+			t.Fatalf("TotalEstimate = %d, want 0", res.TotalEstimate)
+		}
+		if !reflect.DeepEqual(res.Facets, baseline.Facets) {
+			t.Fatalf("Facets 与基线不一致：跳过总数不得影响分面")
+		}
+	})
+}

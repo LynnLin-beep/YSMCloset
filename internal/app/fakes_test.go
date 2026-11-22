@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,6 +135,48 @@ type fakeModels struct {
 	// nilGet 里的 ID 让 Get 返回 (nil, nil)：用来覆盖用例层对"端口违约"的防御
 	// （真实适配器不会这么干，但用例层不该因此解引用崩溃成 500）。
 	nilGet map[domain.ModelID]bool
+
+	// 检索桩：分面/总数缓存（设计稿 §10）的用例要能数"回源了几次"、看到"这次带没带
+	// 跳过标志"、以及按 spec 造不同结果（含"两次调用返回不同内容"）。
+	//
+	// 为什么要加锁：单飞用例会并发调 SearchVisible。锁只保护下面的计数与指针，
+	// **不包住 hook/结果构造函数**——否则并发用例就没有重叠窗口可等了。
+	mu          sync.Mutex
+	searchCalls int
+	searchSpecs []domain.SearchSpec
+	searchHook  func(spec domain.SearchSpec)
+	searchMake  func(spec domain.SearchSpec) *domain.SearchResult
+}
+
+// searchCallCount 返回 SearchVisible 被调用的次数（= 回源次数）。
+func (f *fakeModels) searchCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.searchCalls
+}
+
+// searchSpecAt 返回第 i 次调用看到的 spec（0 基）。
+func (f *fakeModels) searchSpecAt(i int) (domain.SearchSpec, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i < 0 || i >= len(f.searchSpecs) {
+		return domain.SearchSpec{}, false
+	}
+	return f.searchSpecs[i], true
+}
+
+// setSearchHook 设置"每次进入 SearchVisible 时"的回调（不持锁调用）。
+func (f *fakeModels) setSearchHook(fn func(domain.SearchSpec)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.searchHook = fn
+}
+
+// setSearchMake 设置结果构造器；未设置时返回空结果（既有用例的口径）。
+func (f *fakeModels) setSearchMake(fn func(domain.SearchSpec) *domain.SearchResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.searchMake = fn
 }
 
 // add 登记一个版本行；groupID 为空表示它就是自己一组。
@@ -261,9 +304,32 @@ func (f *fakeModels) UpdateSearchKey(ctx context.Context, id domain.ModelID, sea
 }
 
 func (f *fakeModels) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
+	f.mu.Lock()
 	got := spec
 	f.lastSpec = &got
-	return &domain.SearchResult{}, nil
+	f.searchCalls++
+	f.searchSpecs = append(f.searchSpecs, spec)
+	hook, make_ := f.searchHook, f.searchMake
+	f.mu.Unlock()
+	if hook != nil {
+		hook(spec)
+	}
+	var res *domain.SearchResult
+	if make_ != nil {
+		res = make_(spec)
+	}
+	if res == nil {
+		res = &domain.SearchResult{}
+	}
+	// 复刻适配器的端口契约（设计稿 §10.5）：跳过就不要这些聚合，返回零值。
+	// 假件必须照做，否则"命中时什么都不发"在用例层就永远测不出真假。
+	if spec.SkipFacets {
+		res.Facets = domain.Facets{}
+	}
+	if spec.SkipTotal {
+		res.TotalEstimate = 0
+	}
+	return res, nil
 }
 
 func (f *fakeModels) BySource(ctx context.Context, sourceID domain.SourceID) (*domain.Model, error) {
@@ -640,6 +706,13 @@ func newTestApp(t *testing.T) *testApp {
 // newTestAppWith 在装配前给授权假件留一个调整点（目前只有"故意分叉 Editable"用得上）。
 func newTestAppWith(t *testing.T, tweakAuthorizer func(*fakeAuthorizer)) *testApp {
 	t.Helper()
+	return newTestAppDeps(t, fixedClock{}, Config{}, tweakAuthorizer)
+}
+
+// newTestAppDeps 是可注入时钟与配置的装配入口（分面/总数缓存的 TTL 与开关用例要用：
+// 真的 sleep 30 s 不现实，关掉缓存也要能显式配）。
+func newTestAppDeps(t *testing.T, clock Clock, cfg Config, tweakAuthorizer func(*fakeAuthorizer)) *testApp {
+	t.Helper()
 	store := newFakeStore()
 	authorizer := fakeAuthorizer{models: store.tx.models}
 	tweakAuthorizer(&authorizer)
@@ -647,13 +720,14 @@ func newTestAppWith(t *testing.T, tweakAuthorizer func(*fakeAuthorizer)) *testAp
 	catalog := &fakeCatalog{}
 	application, err := New(Deps{
 		Store:      store,
-		Clock:      fixedClock{},
+		Clock:      clock,
 		IDs:        RandomIDGen{},
 		Auth:       fakeAuth{},
 		Authorizer: authorizer,
 		Catalog:    catalog,
 		Planner:    planner,
 		Hasher:     fakeHasher{},
+		Config:     cfg,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
