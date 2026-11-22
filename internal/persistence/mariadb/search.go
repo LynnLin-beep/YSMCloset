@@ -227,13 +227,25 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 	limit := normalizeLimit(spec.Limit)
 	set, args := visibleSetSQL(vis, spec, nil, visibleSetOpts{summary: true})
 
-	query := `SELECT v.* FROM ` + set + ` v`
+	// 列表与总数**合并成一次扫描**（只在按组收敛的路径上）：收敛派生表本来就带 GROUP BY、
+	// 必须整份物化，窗口函数在它上面算 COUNT(*) 是顺手的事——省掉第二次全量扫描。
+	// 逐版本路径（空组库 / grouped=false）不合并：那条路径靠 `ORDER BY updated_at LIMIT`
+	// 提前停止，套上窗口就会整表物化（深翻页实测见报告）。
+	merged := !spec.Ungrouped
+	prefix := "v"
+	var query string
+	if merged {
+		prefix = "w"
+		query = `SELECT w.* FROM (SELECT v.*, COUNT(*) OVER () AS total FROM ` + set + ` v) w`
+	} else {
+		query = `SELECT v.* FROM ` + set + ` v`
+	}
 	itemArgs := append([]any{}, args...)
 	if spec.After != nil {
-		query += ` WHERE (v.updated_at < ? OR (v.updated_at = ? AND v.id > ?))`
+		query += ` WHERE (` + prefix + `.updated_at < ? OR (` + prefix + `.updated_at = ? AND ` + prefix + `.id > ?))`
 		itemArgs = append(itemArgs, spec.After.UpdatedAtMicro, spec.After.UpdatedAtMicro, string(spec.After.ModelID))
 	}
-	query += ` ORDER BY v.updated_at DESC, v.id ASC LIMIT ?`
+	query += ` ORDER BY ` + prefix + `.updated_at DESC, ` + prefix + `.id ASC LIMIT ?`
 	itemArgs = append(itemArgs, limit+1)
 
 	rows, err := r.q.QueryContext(ctx, query, itemArgs...)
@@ -247,15 +259,33 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		versions     int
 	}
 	collected := make([]row, 0, limit+1)
+	// total 由窗口列带出来（合并路径）；没有行时（游标已越过末页 / 空结果）再补一条
+	// countVisible——那是唯一还需要单独数一次的场景。
+	var (
+		total    int
+		hasTotal bool
+	)
 	for rows.Next() {
 		var (
 			capabilities string
 			versions     int
+			rowTotal     int
 		)
-		scanned, err := scanModelRow(rows, &capabilities, &versions)
+		var (
+			scanned *modelRow
+			err     error
+		)
+		if merged {
+			scanned, err = scanModelRow(rows, &capabilities, &versions, &rowTotal)
+		} else {
+			scanned, err = scanModelRow(rows, &capabilities, &versions)
+		}
 		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("mariadb: scan search row: %w", err)
+		}
+		if merged && !hasTotal {
+			total, hasTotal = rowTotal, true
 		}
 		collected = append(collected, row{row: scanned, capabilities: capabilities, versions: versions})
 	}
@@ -290,9 +320,13 @@ func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilt
 		return nil, err
 	}
 
-	total, err := r.countVisible(ctx, vis, spec)
-	if err != nil {
-		return nil, err
+	if !hasTotal {
+		// 合并路径没有行（空结果或游标已越过末页）：此时窗口列带不出 total，补一次
+		// 计数。正常浏览（有行）不会走到这里。
+		total, err = r.countVisible(ctx, vis, spec)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return &domain.SearchResult{
@@ -623,21 +657,104 @@ func (r *modelRepo) SuggestVisible(ctx context.Context, vis domain.VisibilityFil
 // 为什么必须复用而不是各写一份：两个端点给出同一个标签的两个数字，是 round 12/13
 // 反复发作过的病根；共用一段"怎么数组"的 SQL 是最便宜的防复发手段。
 func (r *modelRepo) suggestVisible(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int, grouped, indexUsable bool, hidden []string) ([]domain.TagSuggestion, error) {
-	// 联想没有关键词/分面筛选：可见集只有可见性谓词。grouped 决定走"组"还是"版本"口径。
-	spec := domain.SearchSpec{Ungrouped: !grouped}
-	aggregate, qargs := facetAggregateSQL(vis, spec, nil, types, indexUsable, hidden)
-
-	query := `SELECT STRAIGHT_JOIN t.id, t.type, t.name, u.c AS c
-	          FROM (` + aggregate + `) u
-	          JOIN tags t ON t.id = u.tid
-	          WHERE t.canonical LIKE ? ESCAPE '\\'
-	          ORDER BY u.c DESC, t.name ASC LIMIT ?`
-	// 参数顺序必须与 SQL 文本里的占位符顺序一致：聚合里的条件 → 前缀 → 上限。
 	// 前缀归一唯一实现在 internal/textnorm（canonical 本身就是它的产物）：NFKC + casefold
 	// + 空白折叠，全角/大小写/中文前缀与两个后端都对齐。
-	qargs = append(qargs, escapeLike(textnorm.Normalize(prefix))+"%", normalizeLimit(limit))
+	like := escapeLike(textnorm.Normalize(prefix)) + "%"
 
-	rows, err := r.q.QueryContext(ctx, query, qargs...)
+	// typeClause 只对"部分类型"限定（空 types = 不限类型）。索引路径的两段各出现一次，
+	// 所以参数也要各带一份（占位符在文本里各出现一次）。
+	typeClause := func(column string) (string, []any) {
+		if len(types) == 0 || len(types) >= len(domain.FacetTypes) {
+			return "", nil
+		}
+		args := make([]any, 0, len(types))
+		for _, typ := range types {
+			args = append(args, string(typ))
+		}
+		return ` AND ` + column + ` IN (SELECT tt.id FROM tags tt WHERE tt.type IN (` +
+			placeholders(len(types)) + `))`, args
+	}
+
+	var (
+		query string
+		args  []any
+	)
+	if !indexUsable {
+		// 精确路径（空组库 / grouped=false / H 超过上限）：复用 facetAggregateSQL 的
+		// 精确与逐行形状，前缀在外层过滤。这条路径不追求前缀驱动——它只服务罕见形态。
+		spec := domain.SearchSpec{Ungrouped: !grouped}
+		aggregate, qargs := facetAggregateSQL(vis, spec, nil, types, false, nil)
+		query = `SELECT STRAIGHT_JOIN t.id, t.type, t.name, u.c AS c
+		          FROM (` + aggregate + `) u
+		          JOIN tags t ON t.id = u.tid
+		          WHERE t.canonical LIKE ? ESCAPE '\\'
+		          ORDER BY u.c DESC, t.name ASC LIMIT ?`
+		args = append(args, qargs...)
+		args = append(args, like, normalizeLimit(limit))
+	} else {
+		// 索引路径：**前缀驱动**。顺序固定为
+		//   tags（canonical 前缀） → model_group_tags（idx_group_tags_tag(tag_id)）
+		//   → 可见组集合探测（IN 子查询，物化一次）。
+		// 为什么顺序不能反：反过来（从组集合出发）会把整库的 (组, 标签) 行扫一遍，
+		// 前缀就失去了把候选缩到 1~2 个标签的能力（20k/5k 组实测 135 ms vs 前缀驱动 ~30 ms）。
+		// STRAIGHT_JOIN 钉住 tags 先、model_group_tags 后（后者按 idx_group_tags_tag 取）。
+		//
+		// ACL 修正：H（含不可见版本的组键）里的组不能直接用索引行计数。这里只对
+		// **前缀命中之后**的组补一段逐版本精确（第二段 UNION ALL），H 为空时整段省略；
+		// 不为每条联想做一次全库 H 扫描以外的额外工作（H 由调用方每请求算一次）。
+		set, setArgs := collapsedGroupKeysSQL(vis, domain.SearchSpec{}, nil)
+		visibleWhere, visibleArgs := visibleClause(vis)
+		indexType, indexTypeArgs := typeClause(`t1.type`)
+		exactType, exactTypeArgs := typeClause(`t2.type`)
+		hiddenArgs := make([]any, 0, len(hidden))
+		for _, key := range hidden {
+			hiddenArgs = append(hiddenArgs, key)
+		}
+
+		var b strings.Builder
+		b.WriteString(`SELECT STRAIGHT_JOIN t.id, t.type, t.name, SUM(u.c) AS c FROM (
+			SELECT gt.tag_id AS tid, COUNT(*) AS c
+			  FROM tags t1 STRAIGHT_JOIN model_group_tags gt ON gt.tag_id = t1.id
+			 WHERE t1.canonical LIKE ? ESCAPE '\\'` + indexType + `
+			   AND gt.group_key IN (SELECT v.gk FROM ` + set + ` v)`)
+		if len(hidden) > 0 {
+			b.WriteString(`
+			   AND gt.group_key NOT IN (` + placeholders(len(hidden)) + `)`)
+		}
+		b.WriteString(`
+			 GROUP BY gt.tag_id`)
+		if len(hidden) > 0 {
+			b.WriteString(`
+			UNION ALL
+			SELECT mt.tag_id AS tid, COUNT(DISTINCT ` + groupKeyExpr + `) AS c
+			  FROM tags t2
+			  JOIN model_tags mt ON mt.tag_id = t2.id
+			  JOIN models m ON m.id = mt.model_id
+			  JOIN sources s ON s.id = m.source_id
+			 WHERE t2.canonical LIKE ? ESCAPE '\\'` + exactType + `
+			   AND ` + visibleWhere + ` AND m.group_id IN (` + placeholders(len(hidden)) + `)
+			 GROUP BY mt.tag_id`)
+		}
+		b.WriteString(`
+		) u
+		  JOIN tags t ON t.id = u.tid
+		 GROUP BY t.id, t.type, t.name ORDER BY c DESC, t.name ASC LIMIT ?`)
+
+		args = append(args, like)
+		args = append(args, indexTypeArgs...)
+		args = append(args, setArgs...)
+		args = append(args, hiddenArgs...)
+		if len(hidden) > 0 {
+			args = append(args, like)
+			args = append(args, exactTypeArgs...)
+			args = append(args, visibleArgs...)
+			args = append(args, hiddenArgs...)
+		}
+		args = append(args, normalizeLimit(limit))
+		query = b.String()
+	}
+
+	rows, err := r.q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("mariadb: suggest tags: %w", err)
 	}

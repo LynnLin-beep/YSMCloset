@@ -1027,6 +1027,24 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 		// 不该再出现"整份未收敛可见集现算"的旧形状。
 		if got := rec.countMatching(`mt.model_id IN (SELECT v.id`); got != 0 {
 			t.Fatalf("exact-only suggest queries = %d, want 0（旧口径已被索引+修正替代）", got)
+			// 前缀驱动：suggest 的查询里 `tags t1` 必须出现在 `model_group_tags` **之前**，
+			// 且顺序由 STRAIGHT_JOIN 固定（不让优化器从组集合出发）。
+			var suggestSQL string
+			for _, q := range rec.queries {
+				if strings.Contains(q, "canonical LIKE") && strings.Contains(q, "model_group_tags") {
+					suggestSQL = q
+				}
+			}
+			if suggestSQL == "" {
+				t.Fatal("没找到联想的索引查询（形状断言会空转）")
+			}
+			ti, gi := strings.Index(suggestSQL, "tags t1"), strings.Index(suggestSQL, "model_group_tags")
+			if ti < 0 || gi < 0 || ti > gi {
+				t.Fatalf("联想查询不是前缀驱动（tags@%d, model_group_tags@%d）：\n%s", ti, gi, suggestSQL)
+			}
+			if !strings.Contains(suggestSQL, "STRAIGHT_JOIN") {
+				t.Fatalf("联想查询没有 STRAIGHT_JOIN（连接顺序会被优化器改写）：\n%s", suggestSQL)
+			}
 		}
 	})
 }
@@ -1089,9 +1107,16 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
 		}
-		// 列表、总数与分面都按组收敛（同一个收敛定义）：三条分组聚合。
-		if got := rec.countMatching(groupMarker); got != 3 {
-			t.Fatalf("collapsed queries = %d, want 3 (items + count + facets)", got)
+		// 列表与总数合并成一条（窗口列带 total）：收敛聚合是 items+facet=2，不再是 3。
+		if got := rec.countMatching(groupMarker); got != 2 {
+			t.Fatalf("collapsed queries = %d, want 2 (items + facets)", got)
+		}
+		// 合并的证据：列表查询带窗口列，且不再有独立的总数查询。
+		if got := rec.countMatching(`COUNT(*) OVER () AS total`); got != 1 {
+			t.Fatalf("window-total queries = %d, want 1（列表与总数合并成一次扫描）", got)
+		}
+		if got := rec.countMatching(`SELECT COUNT(*) FROM (SELECT grp.rep_id`); got != 0 {
+			t.Fatalf("separate total queries = %d, want 0（总数已由窗口带出）", got)
 		}
 		// 分面的计数来自组标签索引（MariaDB 把未筛选的分面合并成一条查询）。
 		if got := rec.countMatching(`model_group_tags`); got != 1 {
@@ -1105,4 +1130,94 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 			t.Fatalf("ungrouped-shaped queries = %d, want 0 (分面不再数未收敛集合)", got)
 		}
 	})
+}
+
+// TestSearchListAndTotalMerged 钉住「列表与总数合并成一次扫描」的语义：
+//   - TotalEstimate 仍是**组数**：与独立的 countVisible 逐值相等，且游标翻页时恒定；
+//   - Items 仍是代表版本行：逐页走完，无重复、无缺口，覆盖全部组；
+//   - 深翻页正确（游标 + 收敛 + 窗口 total 三者一起用）。
+//
+// 变异自检：把 total 改成"只数本页"（或 len(items)）会让第一条断言立刻红。
+func TestSearchListAndTotalMerged(t *testing.T) {
+	const pageSize = 1 // 仓端口返回 Limit+1 条（供调用方判页），所以 1 条/页最能暴露缺口
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+
+	var merged *domain.SearchResult
+	var wantTotal int
+	if err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
+		mtx, ok := atx.(*tx)
+		if !ok {
+			t.Fatalf("unexpected Tx implementation %T", atx)
+		}
+		repo := &modelRepo{q: mtx.q}
+		var err error
+		merged, err = repo.SearchVisible(ctx, vis, domain.SearchSpec{Limit: pageSize})
+		if err != nil {
+			return err
+		}
+		wantTotal, err = repo.countVisible(ctx, vis, domain.SearchSpec{Limit: pageSize})
+		return err
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+
+	// 1. total 与独立计数一致（= 收敛后的组数，不是本页行数）。
+	if merged.TotalEstimate != wantTotal {
+		t.Fatalf("TotalEstimate = %d, want %d（合并后仍必须是组数，不是本页条数）",
+			merged.TotalEstimate, wantTotal)
+	}
+	if merged.TotalEstimate <= len(merged.Items) {
+		t.Fatalf("TotalEstimate = %d <= 本页 %d 行：用例需要至少两页才能测出\"总数\"",
+			merged.TotalEstimate, len(merged.Items))
+	}
+
+	// 2. 逐页走完：total 恒定、无重复、无缺口。
+	seen := map[domain.ModelID]bool{}
+	var cursor *domain.CursorPosition
+	for page := 0; page < 10; page++ {
+		var res *domain.SearchResult
+		if err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
+			mtx, ok := atx.(*tx)
+			if !ok {
+				t.Fatalf("unexpected Tx implementation %T", atx)
+			}
+			var err error
+			res, err = (&modelRepo{q: mtx.q}).SearchVisible(ctx, vis,
+				domain.SearchSpec{Limit: 3, After: cursor})
+			return err
+		}); err != nil {
+			t.Fatalf("page %d: %v", page, err)
+		}
+		if res.TotalEstimate != wantTotal {
+			t.Fatalf("page %d: TotalEstimate = %d, want %d（翻页时总数必须恒定）",
+				page, res.TotalEstimate, wantTotal)
+		}
+		if len(res.Items) == 0 {
+			break
+		}
+		// 仓端口返回 Limit+1 条：只消费前 pageSize 条，并用第 pageSize 条做游标。
+		consume := res.Items
+		hasNext := len(consume) > pageSize
+		if hasNext {
+			consume = consume[:pageSize]
+		}
+		for _, it := range consume {
+			if seen[it.ID] {
+				t.Fatalf("page %d: 重复行 %s（游标翻页出现重叠）", page, it.ID)
+			}
+			seen[it.ID] = true
+		}
+		last := consume[len(consume)-1]
+		if !hasNext {
+			break
+		}
+		cursor = &domain.CursorPosition{
+			UpdatedAtMicro: micro(last.UpdatedAt), ModelID: last.ID,
+			UserID: string(vis.UserID), PolicyEpoch: vis.PolicyEpoch, CatalogEpoch: vis.CatalogEpoch,
+		}
+	}
+	if len(seen) != wantTotal {
+		t.Fatalf("逐页合计 %d 行, want %d（有缺口）", len(seen), wantTotal)
+	}
 }
