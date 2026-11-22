@@ -237,15 +237,6 @@ func (r *modelRepo) PatchMetadata(ctx context.Context, id domain.ModelID, expect
 			return 0, fmt.Errorf("mariadb: patch remove tag %s: %w", tagID, err)
 		}
 	}
-	// 标签变化 ⇒ 该模型所属组的标签集变化（组标签 = 组内所有版本的并集）。
-	// 与 model_tags 的写入在**同一事务**内：否则崩溃窗口会留下"版本有标签、组标签索引
-	// 没有"的中间态，而后续没有任何写入会修正它（维护只重算受影响的组）。
-	// 未被筛选的 PatchMetadata（只改显示名/备注）不碰索引：那是纯浪费。
-	if len(patch.AddTags) > 0 || len(patch.RemoveTags) > 0 {
-		if err := recomputeModelGroupTags(ctx, r.q, id); err != nil {
-			return 0, err
-		}
-	}
 	// 显示名变化会影响词元；标签当前不进索引（见 terms.go 顶部），这里一并重算是为了
 	// 「词元始终等于按当前行重算的结果」，代价只有一次删插。
 	if err := recomputeTerms(ctx, r.q, id); err != nil {
@@ -341,20 +332,11 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 // versionSort 必须 ≥ 0：负值会让收敛 SQL 的打包键（`INT64_MAX - version_sort`）溢出，
 // MariaDB 报 ERROR 1690 并使**整条检索**失败（不是单行）。校验放在任何写库与 Ensure 之前。
 //
-// **组标签索引只在归属真的变了时重算**（旧键 ≠ 新键）：索引是派生数据，分面/联想读它
-// 回答"加上这个筛选会得到多少个组"（见 group_tags.go 顶部）。锁定分支（归属不动）与
-// "旧键 == 新键"的重扫（ingest 反复扫同一目录）都不碰它，否则每次重扫都要白跑两条
-// 按组键的语句。
-//
 // 有意不动 row_version 与 updated_at：分组是派生信息，不是编辑。若这里递增 row_version，
 // 正在编辑该模型的客户端会莫名收到 412；若改 updated_at，"代表版本"竞选与游标排序会
 // 因为一次重扫而整体漂移（ADR 0003 §9：代表版本由版本号决定，与发布时间无关）。
 func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, groupKey, title, versionLabel string, versionSort int64, now time.Time) error {
-	// 先读 (组键, 锁定标记)：锁定标记决定后面每个分支的走法（锁定行绝不 Ensure），
-	// 旧组键则决定"归属有没有变"——只有变了才需要维护组标签索引（见各分支）。
-	// 两句并一句读，是因为 AssignGroup 在 ingest 里每个模型调一次，多一次往返就是
-	// 每个模型一次多余的点查；而"缺行 ⇒ ErrNotFound"也顺带提到最前面。
-	oldKey, locked, err := r.groupState(ctx, modelID)
+	locked, err := r.groupLocked(ctx, modelID)
 	if err != nil {
 		return err
 	}
@@ -368,16 +350,10 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 		if locked {
 			return nil
 		}
-		if err := r.detachGroup(ctx, modelID); err != nil {
-			return err
-		}
-		// detach 之后 group_id 一定是 NULL ⇒ 新键是 model:<id>。旧键可能在某个组里
-		// （那一组已经少了这个成员），必须重算；新键在"本来就没组"时是空操作。
-		return recomputeGroupTagsAfterGroupChange(ctx, r.q, oldKey, ungroupedKey(modelID))
+		return r.detachGroup(ctx, modelID)
 	}
 	if locked {
 		// 人工归属：只跟版本号，且**不 Ensure**（不给锁定模型造 0 成员的自动组）。
-		// 归属不动 ⇒ 组键不变 ⇒ 组标签索引也不需要动（标签没变、成员没变）。
 		res, err := r.q.ExecContext(ctx,
 			`UPDATE models SET version_label = ?, version_sort = ? WHERE id = ?`,
 			versionLabel, versionSort, modelID)
@@ -412,35 +388,19 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound
 	}
-	// 归属写入后**读回**真实组键，而不是拿参数推算：
-	//   - Ensure 会 TrimSpace(groupKey)，参数与落库值可能差空白；
-	//   - 上面那句 CASE 是并发防御，归属可能根本没变（刚被人工锁定）。
-	// 两种情况都会让"按参数推算的新键"与索引里的键不一致，而漂移没有任何报错。
-	newKey, err := groupTagModelKey(ctx, r.q, modelID)
-	if err != nil {
-		return err
-	}
-	return recomputeGroupTagsAfterGroupChange(ctx, r.q, oldKey, newKey)
+	return nil
 }
 
-// groupState 读该行的 (组键, 是否人工锁定)；行不存在返回 domain.ErrNotFound。
-//
-// 组键与锁定标记在同一次点查里读出：前者决定"要不要维护组标签索引"，后者决定
-// "要不要 Ensure / 写归属"。回填是分批的（每批 500），一次主键点查远小于一次多余的组插入。
-func (r *modelRepo) groupState(ctx context.Context, modelID domain.ModelID) (string, bool, error) {
-	var (
-		key    string
-		locked int
-	)
-	if err := r.q.QueryRowContext(ctx,
-		`SELECT `+groupKeySQL("gm")+`, gm.group_locked FROM models gm WHERE gm.id = ?`,
-		modelID).Scan(&key, &locked); err != nil {
+// groupLocked 读取该行的 `group_locked` 标记；缺行返回 domain.ErrNotFound。
+func (r *modelRepo) groupLocked(ctx context.Context, modelID domain.ModelID) (bool, error) {
+	var locked int
+	if err := r.q.QueryRowContext(ctx, `SELECT group_locked FROM models WHERE id = ?`, modelID).Scan(&locked); err != nil {
 		if errNotFound(err) {
-			return "", false, domain.ErrNotFound
+			return false, domain.ErrNotFound
 		}
-		return "", false, fmt.Errorf("mariadb: read group state of %s: %w", modelID, err)
+		return false, fmt.Errorf("mariadb: read group lock of %s: %w", modelID, err)
 	}
-	return key, locked != 0, nil
+	return locked != 0, nil
 }
 
 // detachGroup 把模型退回"未分组"并清空版本号；**group_locked=1 的行完全不动**。

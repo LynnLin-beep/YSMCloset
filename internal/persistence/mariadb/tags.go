@@ -204,20 +204,6 @@ func (r *tagRepo) Merge(ctx context.Context, from, into domain.TagID) error {
 	if _, err := r.q.ExecContext(ctx, `DELETE FROM model_tags WHERE tag_id = ?`, from); err != nil {
 		return fmt.Errorf("mariadb: merge drop model tags: %w", err)
 	}
-	// 组标签索引跟着合并（model_group_tags 是 model_tags 的派生数据）。
-	// 与上面两条语句一一对应、在同一个事务里：合并只影响"曾经持有 from 的那些组"，
-	// 它们的标签集在合并后确定地多了 into——所以把 from 的组键整份搬到 into 再删掉 from 即可，
-	// 不需要按组重算（重算要逐组跑两条语句，而组数可能上千）。
-	// ON DUPLICATE KEY UPDATE 与 model_tags 的那条同形：已存在的 (组键, into) 保持原样。
-	if _, err := r.q.ExecContext(ctx,
-		`INSERT INTO model_group_tags (group_key, tag_id)
-		 SELECT DISTINCT src.group_key, ? FROM model_group_tags src WHERE src.tag_id = ?
-		 ON DUPLICATE KEY UPDATE tag_id = model_group_tags.tag_id`, into, from); err != nil {
-		return fmt.Errorf("mariadb: merge group tags: %w", err)
-	}
-	if _, err := r.q.ExecContext(ctx, `DELETE FROM model_group_tags WHERE tag_id = ?`, from); err != nil {
-		return fmt.Errorf("mariadb: merge drop group tags: %w", err)
-	}
 	if _, err := r.q.ExecContext(ctx,
 		`UPDATE tag_aliases SET tag_id = ?, canonical = ? WHERE tag_id = ?`,
 		into, dst.Canonical, from); err != nil {
@@ -296,12 +282,6 @@ func (r *tagRepo) Delete(ctx context.Context, id domain.TagID) error {
 	if policyRows > 0 && references > 0 {
 		// 设计稿 §4.2：禁止删除仍被模型引用的受限标签（冲突语义，交由上层提示先改策略）。
 		return domain.ErrPreconditionFailed
-	}
-	// 组标签索引里该标签的行也是派生数据：标签删除后 model_tags 由外键级联清空，
-	// 这里必须同步清掉索引，否则 model_group_tags 会留下指向不存在标签的孤儿行
-	// （读路径 JOIN tags 会把它过滤掉，但集合不变量已经破了——下一次很难查）。
-	if _, err := r.q.ExecContext(ctx, `DELETE FROM model_group_tags WHERE tag_id = ?`, id); err != nil {
-		return fmt.Errorf("mariadb: delete tag group rows: %w", err)
 	}
 	res, err := r.q.ExecContext(ctx, `DELETE FROM tags WHERE id = ?`, id)
 	if err != nil {
