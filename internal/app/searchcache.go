@@ -165,6 +165,12 @@ type cacheEntry[V cacheValue] struct {
 	key  searchCacheKey
 	val  V
 	size int64
+	// refreshing 标记"这一份**条目**的后台刷新已经有归属"（§12.2 的去重）。
+	//
+	// 为什么记在条目上而不是外部 map：它描述的正是"这个代际的这份条目"，
+	// 条目被重建（store 换新节点）/淘汰/删除时标记自动消失，不会留下随筛选组合增长的键表。
+	// 也正因为"换了新节点就等于新一代际"，一次成功的刷新天然解锁下一次到期后的刷新。
+	refreshing bool
 }
 
 // newLRU 构造一份空缓存（调用方传入**已归一**的容量参数）。
@@ -316,6 +322,30 @@ func (c *lruCache[V]) remove(key searchCacheKey) {
 	if el, ok := c.entries[key]; ok {
 		c.removeElement(el)
 	}
+}
+
+// claimStaleRefresh 尝试为"这份陈旧条目"登记一次后台刷新；返回 true 表示本次请求负责刷新。
+//
+// 为什么需要它（而不只是靠单飞）：单飞只保证"同一时刻只有一个重建在跑"，管不住
+// **刷新结束之后**这条边界——刷新失败、或刷新成功但这一份没有被写回（例如快照超出预算），
+// 条目仍然是同一个代际、仍然过期，于是每个后续请求都会再起一次重建。TTL=30 s 时
+// 一次后台失败会变成"每个请求 443 ms 的重建循环"，比不做 SWR 还糟。
+//
+// 语义按 §12.2 的字面口径：**同一代际只刷新一次**；失败之后继续用旧快照服务，
+// 直到超过陈旧上限由下一次请求同步重建（那时条目被换掉，标记自然清空）。
+func (c *lruCache[V]) claimStaleRefresh(key searchCacheKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	entry := el.Value.(*cacheEntry[V])
+	if entry.refreshing {
+		return false
+	}
+	entry.refreshing = true
+	return true
 }
 
 // removeElement 摘掉一个节点并更新索引与字节账（调用方必须持有 mu）。
@@ -489,9 +519,34 @@ type searchFlight struct {
 	calls map[searchCacheKey]*flightCall
 
 	// §12.3 的可观测项。
-	staleServed         int64 // 用陈旧快照出页的响应数
-	backgroundRefreshes int64 // 真正起来的后台重建次数
-	backgroundErrors    int64 // 后台重建失败次数
+	swr swrCounters
+}
+
+// swrTrigger 是"哪一份缓存条目触发了这次后台重建"（§12.3 的诊断维度）。
+//
+// 为什么需要这一维：一次到期到底该产生 1 次还是 2 次后台重建，是 SWR 唯一容易做错的
+// 计数口径（分面缓存与 id 快照是两份独立 LRU，各自都能判过期）。把触发方拆开之后
+// `facetRefreshes + snapshotRefreshes == refreshes` 就是可断言的不变式：
+// 恒等式成立说明"一次到期只触发一次"，不成立就说明有重复触发。
+type swrTrigger int
+
+const (
+	// triggerFacet 表示这次重建由**分面条目**过期触发（两份条目同时过期时的常态：
+	// 分面缓存先被查）。合并刷新会同时重建两份，所以 id 快照不会因此再触发一次。
+	triggerFacet swrTrigger = iota
+	// triggerSnapshot 表示这次重建由**id 快照条目**过期触发（只在"分面新鲜、快照过期"
+	// 的失配窗口出现，例如上一次刷新只写回了分面）。
+	triggerSnapshot
+)
+
+// swrCounters 是 §12.3 的累计计数。
+type swrCounters struct {
+	staleServed int64
+	refreshes   int64
+	// 下面两个按**触发方**拆分，恒有 facetRefreshes + snapshotRefreshes == refreshes。
+	facetRefreshes    int64
+	snapshotRefreshes int64
+	errors            int64
 }
 
 func newSearchFlight() *searchFlight {
@@ -501,33 +556,38 @@ func newSearchFlight() *searchFlight {
 // recordStaleServed 记一次"用陈旧快照出页"（§12.3）。
 func (f *searchFlight) recordStaleServed() {
 	f.mu.Lock()
-	f.staleServed++
+	f.swr.staleServed++
 	f.mu.Unlock()
 }
 
-// recordBackgroundRefresh 记一次"后台重建起来了"。
+// recordBackgroundRefresh 记一次"后台重建起来了"，并按触发方计入一侧。
 //
-// 记在 goroutine 里（而不是发起处）是有意的：它必须与 backgroundErrors 互斥地解释——
+// 记在 goroutine 里（而不是发起处）是有意的：它必须与 errors 互斥地解释——
 // 只有"起来了但没成功"才算错误，若在发起处计数，"登记后立刻发现 ctx 已取消"这类
 // 情况会让 refreshes 与 errors 都是 1，读数字的人分不清是"没起来"还是"起来了但失败"。
-func (f *searchFlight) recordBackgroundRefresh() {
+func (f *searchFlight) recordBackgroundRefresh(trigger swrTrigger) {
 	f.mu.Lock()
-	f.backgroundRefreshes++
+	f.swr.refreshes++
+	if trigger == triggerSnapshot {
+		f.swr.snapshotRefreshes++
+	} else {
+		f.swr.facetRefreshes++
+	}
 	f.mu.Unlock()
 }
 
 // recordBackgroundError 记一次后台重建失败。
 func (f *searchFlight) recordBackgroundError() {
 	f.mu.Lock()
-	f.backgroundErrors++
+	f.swr.errors++
 	f.mu.Unlock()
 }
 
-// swrStats 返回三个累计计数（调用方：App.CacheSWRStats）。
-func (f *searchFlight) swrStats() (staleServed, backgroundRefreshes, backgroundErrors int64) {
+// swrStats 返回累计计数（调用方：App.SWRStats / App.CacheSWRStats）。
+func (f *searchFlight) swrStats() swrCounters {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.staleServed, f.backgroundRefreshes, f.backgroundErrors
+	return f.swr
 }
 
 // begin 登记"同键回源中"。返回登记项与"自己是不是领头者"。
@@ -615,8 +675,8 @@ func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityF
 		if hit {
 			if facState == cacheStale || snapState == cacheStale {
 				// §12.2：同键过期 → 这一页照样立刻返回（上面已经出好了），
-				// 同时记一次 staleServed 并**异步**重建一次（单飞，失败只记账）。
-				a.serveStaleAndRefresh(key, vis, spec)
+				// 同时记一次 staleServed，并**至多一次**地发起后台重建。
+				a.serveStaleAndRefresh(key, vis, spec, facState == cacheStale, snapState == cacheStale)
 			}
 			return out, nil
 		}
@@ -673,13 +733,50 @@ func (a *App) cacheUsable(s cacheLookupState) bool {
 }
 
 // serveStaleAndRefresh 在"已经用陈旧快照出好页"之后调用：记账一次 staleServed，
-// 并尝试起一次后台重建（§12.2）。
+// 并在**这一代际还没有人认领**时发起一次后台重建（§12.2）。
 //
-// 先记账、后起 goroutine：记账必须在响应写回之前完成，否则调用方观测到的会是
+// 先记账、后认领/起 goroutine：记账必须在响应写回之前完成，否则调用方观测到的会是
 // "响应回来了，但 staleServed 没动"。
-func (a *App) serveStaleAndRefresh(key searchCacheKey, vis domain.VisibilityFilter, spec domain.SearchSpec) {
+//
+// facStale / snapStale 是刚刚查到的三态（用于决定认领哪一份条目、以及触发方统计）：
+// 两份条目通常同时过期，分面缓存先被查，所以常态是认领分面条目——
+// 一次到期因此只产生 **1** 次后台重建（合并刷新会同时重建两份）。
+func (a *App) serveStaleAndRefresh(key searchCacheKey, vis domain.VisibilityFilter, spec domain.SearchSpec,
+	facStale, snapStale bool) {
 	a.flight.recordStaleServed()
-	a.refreshInBackground(key, vis, spec)
+	trigger, claimed := a.claimStaleRefresh(key, facStale, snapStale)
+	if !claimed {
+		// 这一代际已经有人负责刷新（正在跑、刚失败、或刷新只写回了一半）：按 §12.2
+		// 继续用旧快照服务，直到超过陈旧上限由下一次请求同步重建。
+		return
+	}
+	a.refreshInBackground(key, vis, spec, trigger)
+}
+
+// claimStaleRefresh 在**过期的条目本身**登记"这一代际的后台刷新已有归属"。
+//
+// 两份条目是同一个代际（buildCaches/storeCaches 一起写），所以两侧都要认领：
+// 只认领一侧的话，"刷新只写回了一半"（例如快照超出预算、分面写回成功）会让下一次请求
+// 从**另一侧**再触发一次刷新——同一代际就出现了第二次。两侧一起认领之后，不变式变成
+// "一个过期代际至多一次后台重建"（比"每份缓存各自一次"更强的口径）。
+//
+// 触发方按"分面优先"记账：两侧同时过期时先被查到的就是分面，合并刷新会把两份一起重建，
+// 因此 `facetRefreshes + snapshotRefreshes == refreshes` 恒成立（§12.3 的断言口径）。
+func (a *App) claimStaleRefresh(key searchCacheKey, facStale, snapStale bool) (swrTrigger, bool) {
+	claimed := false
+	if facStale && a.cache.claimStaleRefresh(key) {
+		claimed = true
+	}
+	if snapStale && a.snapshots.claimStaleRefresh(key) {
+		claimed = true
+	}
+	if !claimed {
+		return triggerFacet, false
+	}
+	if facStale {
+		return triggerFacet, true
+	}
+	return triggerSnapshot, true
 }
 
 // refreshInBackground 异步重建同键的两份缓存（设计稿 §12.2）。
@@ -692,14 +789,18 @@ func (a *App) serveStaleAndRefresh(key searchCacheKey, vis domain.VisibilityFilt
 //  2. **单飞、不排队**：与同步重建共用 a.flight 的同一个按键登记。已经不是领头者
 //     （同步重建或另一次后台刷新在跑）就**直接返回**——本条请求已经用旧快照出完页了，
 //     既不必等，也不会被塞进队列（§12.2）。
+//     调用方（serveStaleAndRefresh）还先做了**按条目代际**的认领（claimStaleRefresh），
+//     所以除了"同时只有一个在跑"，还保证了"同一代际至多刷新一次"。
 //  3. **失败不上抛**：只记 backgroundErrors 与一条 Warn 日志；旧快照继续服务到陈旧上限，
-//     超过上限由下一次请求同步重建（§12.1）。
+//     超过上限由下一次请求同步重建（§12.1）。认领标记不因失败而清除，正是为了不把
+//     "一次 DB 抖动"放大成"每个请求都重试一次重建"。
 //
 // goroutine 的生命周期（App 没有 Close 钩子，所以写在这里）：Add 在请求线程上、
 // Done 在 goroutine 退出时，二者之间最多 swrRefreshTimeout。组合根关闭时（关掉 store
 // 的连接池）它的查询会失败 → 计入 backgroundErrors 后退出，既不持有请求资源，
 // 也不会漏出错误结果，更不会阻塞进程退出。测试用 App.swrRefreshing.Wait() 确定性地等。
-func (a *App) refreshInBackground(key searchCacheKey, vis domain.VisibilityFilter, spec domain.SearchSpec) {
+func (a *App) refreshInBackground(key searchCacheKey, vis domain.VisibilityFilter, spec domain.SearchSpec,
+	trigger swrTrigger) {
 	if a.flight == nil || !a.cfg.SWREnabled() {
 		return
 	}
@@ -740,7 +841,7 @@ func (a *App) refreshInBackground(key searchCacheKey, vis domain.VisibilityFilte
 
 		ctx, cancel := context.WithTimeout(context.Background(), swrRefreshTimeout)
 		defer cancel()
-		a.flight.recordBackgroundRefresh()
+		a.flight.recordBackgroundRefresh(trigger)
 
 		err = a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 			now := a.clock.Now()

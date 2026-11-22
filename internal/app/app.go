@@ -389,13 +389,49 @@ func (a *App) SnapshotStats() (hits, misses, evictions, bytes int64) {
 	return a.snapshots.stats()
 }
 
-// CacheSWRStats 返回 stale-while-revalidate（设计稿 §12.3）的累计计数。
+// SWRStats 是 stale-while-revalidate 的累计计数（设计稿 §12.3）。
 //
-// 为什么单独一个方法而不是往 CacheStats 的返回值里加三项：CacheStats 的四元组是
-// bench（tests/perf）与验收用例解构使用的既有形状，加一项就会把所有调用点的 `_, _, _, _`
-// 全部变成编译错误；而 SWR 的三个数字在语义上也**不属于**某一份缓存——staleServed 是
-// "这次响应用了旧快照"，background* 是"重建这个动作"的成败，两者跨两份缓存与单飞登记。
-// 因此计数挂在单飞登记（App 里唯一跨请求共享的协调点）上，由这里统一读出。
+// 为什么用结构体而不是更长的一串返回值：这些数字是运维/bench 读的**报表**，
+// 加一维不该让所有调用点重排列解构；而 `CacheSWRStats()` 那 3 元组被 bench
+// （tests/perf）与验收用例解构使用（不在本轮的写作用域），保留成兼容视图。
+type SWRStats struct {
+	// StaleServed 是用陈旧快照出页的响应数（§12.3）。
+	StaleServed int64
+	// Refreshes 是真正起来的后台重建次数。按条目代际去重：同一代际至多一次（§12.2）。
+	Refreshes int64
+	// FacetRefreshes / SnapshotRefreshes 按**触发方**拆分 Refreshes，
+	// 恒有 FacetRefreshes+SnapshotRefreshes == Refreshes。
+	//
+	// 用途：一次到期到底产生 1 次还是 2 次后台重建，是 SWR 唯一容易做错的计数口径
+	// （分面缓存与 id 快照是两份独立 LRU，各自都能判过期）。合并刷新把两份一起重建，
+	// 所以常态是"1 次到期 → 1 次重建，触发方是分面"；SnapshotRefreshes 只在
+	// "分面新鲜、快照过期"的失配窗口出现。
+	FacetRefreshes    int64
+	SnapshotRefreshes int64
+	// Errors 是后台重建失败次数（含 panic 被兜住的那一类）。
+	Errors int64
+}
+
+// SWRStats 返回 stale-while-revalidate 的完整累计计数（含按触发方拆分的维度）。
+func (a *App) SWRStats() SWRStats {
+	if a.flight == nil {
+		return SWRStats{}
+	}
+	c := a.flight.swrStats()
+	return SWRStats{
+		StaleServed:       c.staleServed,
+		Refreshes:         c.refreshes,
+		FacetRefreshes:    c.facetRefreshes,
+		SnapshotRefreshes: c.snapshotRefreshes,
+		Errors:            c.errors,
+	}
+}
+
+// CacheSWRStats 返回 stale-while-revalidate（设计稿 §12.3）的 3 元组视图。
+//
+// 为什么保留这个形状：`tests/perf/apprunner.go`（bench 的 `-via-app` 上报）与
+// `cmd/ymm-bench` 解构的是三个返回值，而它们在写作用域之外；改成结构体会让那边编译失败。
+// 新代码请用 SWRStats()（多一个"按触发方拆分"的维度）。
 //
 // 缓存关闭时返回全零（不是错误）：与 CacheStats 同一条裁决——可选的加速手段不该让
 // 调用方（doctor / 监控）为一个"没开"的功能报错。
@@ -403,7 +439,8 @@ func (a *App) CacheSWRStats() (staleServed, backgroundRefreshes, backgroundError
 	if a.flight == nil {
 		return 0, 0, 0
 	}
-	return a.flight.swrStats()
+	c := a.flight.swrStats()
+	return c.staleServed, c.refreshes, c.errors
 }
 
 // Clock 暴露注入时钟供测试断言。
