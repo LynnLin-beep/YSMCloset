@@ -140,6 +140,7 @@ func runMeasure(ctx context.Context, args []string) error {
 	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本（?grouped=false）")
 	viaApp := fs.Bool("via-app", false, "经 app.App.Search/Suggest 执行（会经过检索缓存；默认走仓储，不含缓存）")
 	dumpSamples := fs.Bool("dump-samples", false, "在 -json 里附每个样本的延迟（毫秒），用于看首次未命中与跨 TTL 尖峰")
+	interval := fs.Duration("interval", 0, "样本间隔（只对并发 1 有意义；TTL/SWR 实验用来跨过到期点）")
 	fs.Parse(args)
 
 	db, dsn, err := openExisting(ctx, o)
@@ -156,7 +157,7 @@ func runMeasure(ctx context.Context, args []string) error {
 	runner := &perf.Runner{DB: db, Meta: meta, Ungrouped: !*grouped, Warn: warn}
 	var appRunner *perf.AppRunner
 	if *viaApp {
-		appRunner, err = openAppRunner(dsn, meta, !*grouped, warn)
+		appRunner, err = openAppRunner(dsn, meta, !*grouped, *interval, warn)
 		if err != nil {
 			return err
 		}
@@ -166,6 +167,8 @@ func runMeasure(ctx context.Context, args []string) error {
 	if *viaApp {
 		sh, sm, se, sb := appRunner.SnapshotStats()
 		fmt.Printf("快照缓存（app 层，代表 id）：起始 hits=%d misses=%d evictions=%d bytes=%d\n", sh, sm, se, sb)
+		st, rb, re := appRunner.SWRStats()
+		fmt.Printf("SWR（§12）：起始 staleServed=%d backgroundRefreshes=%d backgroundErrors=%d\n", st, rb, re)
 	}
 	if *viaApp {
 		hits, misses, evictions, bytes := appRunner.CacheStats()
@@ -265,6 +268,8 @@ func runMeasure(ctx context.Context, args []string) error {
 			sh, sm, se, sb := appRunner.SnapshotStats()
 			report["snapshot"] = map[string]int64{"hits": sh, "misses": sm, "evictions": se, "bytes": sb}
 			report["snapshotPerCase"] = snapDeltas
+			st, rb, re := appRunner.SWRStats()
+			report["swr"] = map[string]int64{"staleServed": st, "backgroundRefreshes": rb, "backgroundErrors": re}
 		}
 		if *dumpSamples {
 			report["samples"] = samples
@@ -279,7 +284,7 @@ func runMeasure(ctx context.Context, args []string) error {
 // 为什么走 wire 而不是手搭 Deps：块 3 的被测对象就是"部署时的那条装配"——
 // 缓存的配置（YMM_CACHE_* 环境变量）、authorizer、planner 都来自同一处；
 // 手搭一份会让"测的缓存"与"线上缓存"可能是两套参数。
-func openAppRunner(dsn string, meta *perf.Meta, ungrouped bool, warn func(string, ...any)) (*perf.AppRunner, error) {
+func openAppRunner(dsn string, meta *perf.Meta, ungrouped bool, interval time.Duration, warn func(string, ...any)) (*perf.AppRunner, error) {
 	dataDir := filepath.Join(os.Getenv("YMM_TMP"), "bench-data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
@@ -293,6 +298,7 @@ func openAppRunner(dsn string, meta *perf.Meta, ungrouped bool, warn func(string
 		Store:     rt.DB,
 		Meta:      meta,
 		Principal: perf.AppPrincipal(meta),
+		Interval:  interval,
 		Ungrouped: ungrouped,
 		Warn:      warn,
 	}, nil
@@ -366,7 +372,7 @@ func runCacheWatch(ctx context.Context, args []string) error {
 		return fmt.Errorf("基准库没有 author 标签")
 	}
 	warn := func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
-	runner, err := openAppRunner(dsn, meta, !*grouped, warn)
+	runner, err := openAppRunner(dsn, meta, !*grouped, 0, warn)
 	if err != nil {
 		return err
 	}

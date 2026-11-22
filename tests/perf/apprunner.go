@@ -28,6 +28,9 @@ type AppRunner struct {
 	PageSize  int
 	// Ungrouped 为 true 时按 `?grouped=false` 跑（逐版本）。
 	Ungrouped bool
+	// Interval 是两个样本之间的间隔（只对并发 1 有意义）：TTL/SWR 实验要在测量窗口里
+	// 真正跨过 TTL 到期点，而命中只要几毫秒——不拉开间隔就永远测不到到期。
+	Interval time.Duration
 	// Warn 允许调用方注入日志。
 	Warn func(format string, args ...any)
 }
@@ -152,10 +155,14 @@ func (r *AppRunner) Run(ctx context.Context, c Case, concurrency, iterations int
 				d := time.Since(t0)
 				if err != nil {
 					localErrs++
-					continue
+				} else {
+					local = append(local, d)
+					localOrder = append(localOrder, float64(d.Microseconds())/1000.0)
 				}
-				local = append(local, d)
-				localOrder = append(localOrder, float64(d.Microseconds())/1000.0)
+				// 间隔在计时之外：TTL/SWR 实验要跨过到期点，但不能把 sleep 算进延迟。
+				if r.Interval > 0 && int(next.Load()) < iterations {
+					time.Sleep(r.Interval)
+				}
 			}
 			mu.Lock()
 			lats = append(lats, local...)
@@ -269,4 +276,12 @@ func (r *AppRunner) SnapshotStats() (hits, misses, evictions, bytes int64) {
 		return 0, 0, 0, 0
 	}
 	return r.App.SnapshotStats()
+}
+
+// SWRStats 透出 stale-while-revalidate 的三个计数（设计稿 §12.3，与两份缓存计数分开）。
+func (r *AppRunner) SWRStats() (staleServed, backgroundRefreshes, backgroundErrors int64) {
+	if r.App == nil {
+		return 0, 0, 0
+	}
+	return r.App.CacheSWRStats()
 }
