@@ -61,6 +61,14 @@ type visibleSetOpts struct {
 	// materialize 为 true 时给派生表加物化提示（逐版本路径的分面聚合需要，
 	// 见 materializeHint）。收敛路径的分组聚合本身就无法被合并，不需要它。
 	materialize bool
+	// groupKey 为 true 时在 id-only 投影里多带一列 gk（组键，表达式见 groupKeyExpr）。
+	//
+	// 谁需要：按**组**计数的分面——它的统计输入是未收敛的可见集（spec.Ungrouped），
+	// 组数必须由 SQL 自己去重，见 facetGroupCounts。
+	// 谁不需要：列表/总数（收敛派生表里 rep_id 已经是一组一行）；空组库上的分面
+	// （每行自成一组，"组数"就是"行数"，多算一列是纯浪费）；联想（它按 `IN (子查询)`
+	// 取可见集，组键由外层 `JOIN models` 现算，见 suggestVisible）。
+	groupKey bool
 }
 
 // collapsedGroupsSQL 返回「按组收敛」的聚合派生表：每组一行（代表版本 id + 可见版本数）。
@@ -94,7 +102,10 @@ func collapsedGroupsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, ski
 // 收敛语义（ADR 0003 §3、设计稿 §4.1）：
 //   - 可见性过滤先于收敛（见 collapsedGroupsSQL）；
 //   - 游标、排序、LIMIT 都在这个派生表**之外**由调用方施加，因此分页按收敛后的行计算；
-//   - 分面与总数复用同一份收敛集，列表条数与分面计数不会互相矛盾。
+//   - 总数复用同一份收敛集，列表条数与总数不会互相矛盾；分面复用同一份**可见集**，
+//     但取未收敛形态并 `COUNT(DISTINCT 组键)`（round 13 的口径：分面数的是"加上这个
+//     筛选会得到多少个组"，而筛选在收敛之前生效，见 facetGroupCounts）。
+//     两种形态用的是同一个 searchWhere 与同一个 groupKeyExpr，所以组数与列表条数一致。
 //
 // 两种形态：
 //   - summary：收敛 → 按 rep_id 主键回表取整行（STRAIGHT_JOIN 固定"先聚合后回表"的顺序）；
@@ -112,6 +123,11 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 			b.WriteString(modelRowColumns + `, COALESCE(pr.capabilities, '{}') AS capabilities`)
 		} else {
 			b.WriteString(`m.id`)
+			if opts.groupKey {
+				// 组键与收敛用的**同一个**表达式（groupKeyExpr）：分面/联想数出来的
+				// 组数必须与列表收敛出的行数逐条相等，复制一份改写就是两处漂移的开始。
+				b.WriteString(`, ` + groupKeyExpr + ` AS gk`)
+			}
 		}
 		b.WriteString(`, 1 AS version_count` + visibleFrom)
 		if opts.summary {
@@ -164,15 +180,17 @@ func (r *modelRepo) hasGroupedModels(ctx context.Context) (bool, error) {
 // 语义（设计稿 §4.1；与 sqlite 版逐条一致）：
 //   - 关键词 = 词元表前缀匹配（PrefixTerms）+ 字面二元组包含（CJKLiterals），两组之间 AND。
 //   - 分面筛选：同一类型多选为 OR，类型之间为 AND。
-//   - 分面计数忽略自身分面的筛选，保留关键词与其他分面，且只统计可见集合。
+//   - 分面计数忽略自身分面的筛选，保留关键词与其他分面，且只统计可见集合；
+//     计数口径是"加上这个筛选会得到多少个组"（未收敛集合上按组键去重，见 facetGroupCounts）。
 //   - 默认按组收敛（同组只出代表版本，见 visibleSetSQL）；spec.Ungrouped 时逐版本。
 //   - 排序固定 updated_at DESC, model_id ASC；返回 Limit+1 条供调用方判页
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
 //
 // 库还没回填（`models.group_id` 全为 NULL）时跳过收敛：此时每行自成一组，收敛是**恒等映射**，
-// 而分组派生表要在一条请求里算三次（列表/分面/总数），在刚升级的库上是纯粹的浪费
-// （实测 20k 无组库 p95 从 920 ms 降到与 `grouped=false` 同档，见报告 Fix round 6）。
-// 探测**每条请求只做一次**，三个查询共用同一个决定；`spec` 是值拷贝，调用方不受影响。
+// 而分组派生表要在一条请求里算多次（列表/总数；分面在无组时也不再去重组键），
+// 在刚升级的库上是纯粹的浪费（实测 20k 无组库 p95 从 920 ms 降到与 `grouped=false` 同档，
+// 见报告 Fix round 6）。探测**每条请求只做一次**，三条查询共用同一个决定；
+// `spec` 是值拷贝，调用方不受影响。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
 	if !spec.Ungrouped {
 		grouped, err := r.hasGroupedModels(ctx)
@@ -341,6 +359,21 @@ func facetGroups(f domain.Filters) []facetGroup {
 
 // facetGroupCounts 用一个分组计算若干分面的计数。
 //
+// 计数口径（round 13 的裁决，取代 round 12 的"只数代表版本"）：
+//
+//	分面徽标 = 「加上这个筛选会得到多少个组」
+//	         = 未收敛可见集（可见集 ∩ 关键词 ∩ 其它分面）里挂了该标签的不同组键数。
+//
+// 为什么不能用收敛后的集合：筛选在收敛**之前**生效（见 facetClause），所以
+// "点下去能筛出的组数"是未收敛集合上的组数；只数代表版本行会把"仅挂在非代表版本上"
+// 的标签压成 0，而点下去却能筛出 1 个模型——徽标与结果的数字互相矛盾。
+// 这也是"联想计数 == 分面计数"的来源：两者数同一批行、用同一个组键表达式。
+//
+// 两种形态（省掉空组库上的无谓代价）：
+//   - 有组（grouped，即列表会收敛）：未收敛集合 + COUNT(DISTINCT v.gk)；
+//   - 无组/逐版本：每行自成一组、组键唯一，COUNT(DISTINCT gk) ≡ COUNT(*)，
+//     继续用旧形状（不投影组键列，也不做 DISTINCT）。
+//
 // SQL 形状（三处都是为了把「每个关联一行」变成「每个标签一行」）：
 //  1. 可见集写成**派生表 v 并 JOIN**，而不是 `mt.model_id IN (子查询)`。
 //     这是整条查询快慢的分水岭：IN 子查询会被逐行重算（实测 'mik' 前缀的分面
@@ -350,12 +383,24 @@ func facetGroups(f domain.Filters) []facetGroup {
 //  3. 用 ROW_NUMBER() 按类型排名并截断到 facetLimit，保持「每类型最多 200 条、
 //     按 COUNT 降序、同数按 name 升序」的原语义。
 //
-// 计数用 COUNT(*) 而不是 COUNT(DISTINCT mt.model_id)：model_tags 的主键是
-// (model_id, tag_id)，同一 tag_id 下 model_id 天然唯一，两者等价而前者省掉去重开销。
+// 计数用 COUNT(*)/COUNT(DISTINCT v.gk) 而不是 COUNT(DISTINCT mt.model_id)：
+// model_tags 的主键是 (model_id, tag_id)，同一 tag_id 下 model_id 天然唯一，
+// 按行计数时两者等价而前者省掉去重开销；按组计数时 gk 才是要去重的那一维。
 func (r *modelRepo) facetGroupCounts(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, group facetGroup) ([]domain.FacetCount, error) {
-	// 可见集与列表同源（含默认的按组收敛）：分面因此按"组"计数，而不是按版本，
-	// 否则列表 1 条、分面却数出 3 个（ADR 0003 §3）。
-	set, args := visibleSetSQL(vis, spec, group.skip, visibleSetOpts{materialize: true})
+	// 口径跟随列表：spec 已经由 SearchVisible 规整过（探测到无组时会被置成 Ungrouped），
+	// 所以 "!spec.Ungrouped" 恰好就是"这次请求的列表会按组收敛"。
+	grouped := !spec.Ungrouped
+	countExpr := `COUNT(*)`
+	setSpec := spec
+	opts := visibleSetOpts{materialize: true}
+	if grouped {
+		// 统计输入必须是未收敛集合，否则又回到"只数代表版本"。
+		setSpec.Ungrouped = true
+		opts.groupKey = true
+		countExpr = `COUNT(DISTINCT v.gk)`
+	}
+	// 可见集与列表同源（同一个 searchWhere + 同一个组键表达式）。
+	set, args := visibleSetSQL(vis, setSpec, group.skip, opts)
 
 	// 占位符顺序 = 派生表里的可见集条件 → 类型限定 → 每类型条数上限。
 	qargs := make([]any, 0, len(args)+len(group.types)+1)
@@ -365,7 +410,7 @@ func (r *modelRepo) facetGroupCounts(ctx context.Context, vis domain.VisibilityF
 	b.WriteString(`SELECT y.type, y.id, y.name, y.c FROM (
 		SELECT t.type AS type, t.id AS id, t.name AS name, g.c AS c,
 		       ROW_NUMBER() OVER (PARTITION BY t.type ORDER BY g.c DESC, t.name ASC) AS rn
-		  FROM (SELECT mt.tag_id AS tid, COUNT(*) AS c
+		  FROM (SELECT mt.tag_id AS tid, ` + countExpr + ` AS c
 		          FROM model_tags mt
 		          JOIN ` + set + ` v
 		            ON v.id = mt.model_id`)
@@ -423,25 +468,33 @@ func (r *modelRepo) SuggestVisible(ctx context.Context, vis domain.VisibilityFil
 
 // suggestVisible 是 SuggestVisible 的实现，grouped 决定**计数口径**（候选集不跟着变）。
 //
-// 口径（round 12 的裁决，取代 T3 的"保留现状并写进文档"）：
-//   - grouped：可见集 = visibleSetSQL 的 id-only 形态，即"每组一行（rep_id）"，
-//     与 facets / countVisible 是同一份派生表 ⇒ 同一个标签在联想里的数字与分面
-//     徽标必然相等（按组计数）；
-//   - !grouped（?grouped=false 或库里还没有任何组）：同一份 visibleSetSQL 的逐版本
-//     形态，一行一个版本 ⇒ 计数回到按版本。
+// 口径（round 13 的裁决，取代 round 12 的"只数代表版本"）：与分面**逐条相同**——
+//
+//	计数 = 未收敛可见集里挂了该标签的不同组键数
+//	     = 「加上这个筛选会得到多少个组」。
+//
+// 于是：`无关键词无筛选` 时联想计数与分面徽标恒等；只挂在旧版本上的标签重新可被发现
+// （round 12 为了消除"联想 1 / 分面 0"把联想也改成只数代表版本，代价正是这类标签
+// 在联想里彻底消失——病灶没除，只是换了个地方）。列表/总数的语义没有跟着变：
+// 筛选仍命中任意版本，代表版本仍在命中集合里选（见 facetGroupCounts 的说明）。
+//
+//   - grouped（库里有组，也就是默认检索会收敛）：可见集 = visibleSetSQL 的**未收敛**
+//     形态（只投影 id），组键由外层 `JOIN models m` 现算并去重成组数；
+//   - !grouped（库里还没有任何组）：同一份未收敛可见集（此时它本来就是逐版本），
+//     组键唯一 ⇒ 计数回到按行/按版本，且不必算组键列。
 //
 // 候选集语义不变：仍然是"canonical 前缀命中 + 至少一个可见命中 + 类型过滤"，排序
-// 与截断也不变（计数降序、name 升序、LIMIT）。随口径变化的只有"可见命中"指哪批行：
-// 收敛模式下是代表版本，于是**只挂在非代表版本上的标签不再出现**——这与分面一致
-// （分面本来就不列它：分面只数代表版本）。这正是"同口径"的必然结果，而不是副作用；
-// 反过来若为了保住这类标签而保留它们，数字又会变回按版本（1 vs 0），病灶原样留下。
+// 与截断也不变（计数降序、name 升序、LIMIT）。
 //
-// 形状与 facets 同源（同一份 visibleSetSQL），但用 `IN (子查询)` 而不是 `JOIN 派生表`：
-// 派生表（收敛后的 rep_id 集合）没有索引，JOIN 进来会被优化器当成"无键派生表 + BNL join"
-// 在 mt 的每一行上重扫——实测 5,000 模型 / 100 组 / 200 标签：JOIN 形状 59 ms，
-// IN 子查询形状 10.7 ms（结果逐字节相同）。IN 让可见集只物化（MATERIALIZED）一次再逐行
-// 探测，tags → model_tags 的前缀顺序则由 STRAIGHT_JOIN 固定（EXPLAIN 中 mt 是
-// `type=ref key=idx_model_tags_tag ref=t.id`），联想仍由前缀驱动，没有退化成全表收敛。
+// 形状与 facets 同源（同一份 visibleSetSQL），但这里用 `IN (子查询)` 而不是 `JOIN 派生表`：
+// 派生表（按组键去重用的未收敛可见集）没有索引，JOIN 进来会被
+// 优化器当成"无键派生表 + BNL join"在 mt 的每一行上重扫——实测 5,000 模型 / 100 组 /
+// 200 标签：JOIN 形状 59 ms，IN 子查询形状 10.7 ms（结果逐字节相同）。IN 让可见集只物化
+// （MATERIALIZED）一次再逐行探测，tags → model_tags 的前缀顺序则由 STRAIGHT_JOIN 固定
+// （EXPLAIN 中 mt 是 `type=ref key=idx_model_tags_tag ref=t.id`），联想仍由前缀驱动，
+// 没有退化成全表收敛。
+// 组键因此不是从可见集里取，而是由外层 `JOIN models m` 现算——用的是**同一个**
+// groupKeyExpr，所以去重结果与收敛用的组键逐字节一致。
 // 为什么必须固定顺序：tags 上的前缀过滤通常只剩 1~2 个标签，先按 tag_id 取到这些标签的
 // 关联行（远小于全表），再逐行探测可见集；反过来让优化器自由选择时，它会从 model_tags
 // 全表出发、对每行探测可见集，实测 340 ms → 10 ms。
@@ -449,12 +502,22 @@ func (r *modelRepo) suggestVisible(ctx context.Context, vis domain.VisibilityFil
 	// 复用 visibleSetSQL 而不是自己拼可见性条件：联想与分面/总数必须是同一份派生表，
 	// 否则"同一个标签两个数字"的病根会重新长回来。materialize 与 facets 一致。
 	// spec 只带 Ungrouped：联想没有关键词/分面筛选，前缀是 tags.canonical 上的条件。
-	set, setArgs := visibleSetSQL(vis, domain.SearchSpec{Ungrouped: !grouped}, nil,
+	// 这里**不**要组键列：组键由下面的 `JOIN models m` 现算（同一个 groupKeyExpr），
+	// 派生表只投影 id 更省事——多带一列却不用，只会让下一次改动判不清哪份是准的。
+	set, setArgs := visibleSetSQL(vis, domain.SearchSpec{Ungrouped: true}, nil,
 		visibleSetOpts{materialize: true})
 
-	query := `SELECT STRAIGHT_JOIN t.id, t.type, t.name, COUNT(*) AS c
+	// 组键由外层 JOIN models 现算（表达式与收敛同一份）；按行计数时连这次 JOIN 都省掉。
+	countExpr := `COUNT(*)`
+	modelJoin := ``
+	if grouped {
+		countExpr = `COUNT(DISTINCT ` + groupKeyExpr + `)`
+		modelJoin = ` JOIN models m ON m.id = mt.model_id`
+	}
+
+	query := `SELECT STRAIGHT_JOIN t.id, t.type, t.name, ` + countExpr + ` AS c
 	          FROM tags t
-	          JOIN model_tags mt ON mt.tag_id = t.id
+	          JOIN model_tags mt ON mt.tag_id = t.id` + modelJoin + `
 	          WHERE t.canonical LIKE ? ESCAPE '\\'`
 	// 参数顺序必须与 SQL 文本里的占位符顺序一致：前缀 → 类型 → 可见集（子查询在 WHERE 里）。
 	args := make([]any, 0, len(setArgs)+1+len(types)+1)
@@ -469,8 +532,9 @@ func (r *modelRepo) suggestVisible(ctx context.Context, vis domain.VisibilityFil
 	}
 	query += ` AND mt.model_id IN (SELECT v.id FROM ` + set + ` v)`
 	args = append(args, setArgs...)
-	// COUNT(*) 与原来的 COUNT(DISTINCT mt.model_id) 等价：结果按 t.id 分组，而
-	// (model_id, tag_id) 是 model_tags 的主键，同一标签下 model_id 不会重复。
+	// COUNT(*)（或 COUNT(DISTINCT 组键)）与原来的 COUNT(DISTINCT mt.model_id) 在按行计数时
+	// 等价：结果按 t.id 分组，而 (model_id, tag_id) 是 model_tags 的主键，同一标签下
+	// model_id 不会重复；按组计数时要去重的是组键，不是行。
 	query += ` GROUP BY t.id, t.type, t.name ORDER BY c DESC, t.name ASC LIMIT ?`
 	args = append(args, normalizeLimit(limit))
 

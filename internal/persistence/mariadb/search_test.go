@@ -371,7 +371,7 @@ func TestSuggestVisible(t *testing.T) {
 	}
 }
 
-// suggestGroupFixture 是「联想与分面同口径」（round 12）的专用数据集：
+// suggestGroupFixture 是「联想与分面同口径」的专用数据集：
 //
 //	组 A：A_1.0 / A_1.9 / A_1.10（代表版本 = 版本号最大的 A_1.10）
 //	组 B：B_1.0 / B_2.0（代表版本 = B_2.0）
@@ -379,32 +379,40 @@ func TestSuggestVisible(t *testing.T) {
 //
 // 标签与它挂在哪：
 //
-//	multi    A 三版本 + B 两版本 + solo ⇒ 版本数 6、组数 3（分面也数 3）
-//	oldonly  只挂 A_1.0 与 A_1.9（都不是代表版本）⇒ 版本数 2、组数 0（分面里没有它）
-//	miku     只挂 solo（canonical = "miku"，全半角/大小写前缀归一用例）
-//	初音未来  只挂 solo（CJK 前缀用例）
+//	multi        A 三版本 + B 两版本 + solo ⇒ 版本数 6、组数 3（分面也数 3）
+//	oldonly      只挂 A_1.0 与 A_1.9（都不是代表版本）⇒ 版本数 2、组数 1
+//	allversions  挂 A 的三个版本（含代表版本）⇒ 版本数 3、组数 1
+//	miku         只挂 solo（canonical = "miku"，全半角/大小写前缀归一用例）
+//	初音未来      只挂 solo（CJK 前缀用例）
 //
-// oldonly 是这一组断言的关键：只有"按组计数"才能与分面一致，按版本计数会得到 2，
-// 而分面里那个标签根本不存在（0）。
+// 这三个标签合起来是计数口径的完整判据（round 13 的裁决：
+// 「加上这个筛选会得到多少个组」）：
+//   - oldonly 区分"按组但只数代表版本"（0）与"按组"（1）；
+//   - allversions 区分"按组"（1）与"按版本"（3）；
+//   - multi 区分"按组"（3）与"按版本"（6）。
+//
+// 只有同时钉住这三条，某一种口径被换掉时才不会"恰好也一样"。
 type suggestGroupFixture struct {
 	db *DB
 
-	multi, oldOnly, miku, cjk domain.TagID
+	multi, oldOnly, allVersions, miku, cjk domain.TagID
 }
 
 func newSuggestGroupFixture(t *testing.T) *suggestGroupFixture {
 	t.Helper()
 	f := &suggestGroupFixture{
-		db:      openTestDB(t),
-		multi:   "tag-multi",
-		oldOnly: "tag-oldonly",
-		miku:    "tag-miku",
-		cjk:     "tag-cjk",
+		db:          openTestDB(t),
+		multi:       "tag-multi",
+		oldOnly:     "tag-oldonly",
+		allVersions: "tag-allversions",
+		miku:        "tag-miku",
+		cjk:         "tag-cjk",
 	}
 	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
 		for _, tg := range []domain.Tag{
 			{ID: f.multi, Type: domain.TagCustom, Name: "Multi", Canonical: "multi"},
 			{ID: f.oldOnly, Type: domain.TagCustom, Name: "Old Only", Canonical: "oldonly"},
+			{ID: f.allVersions, Type: domain.TagCustom, Name: "All Versions", Canonical: "allversions"},
 			{ID: f.miku, Type: domain.TagCustom, Name: "Miku", Canonical: "miku"},
 			{ID: f.cjk, Type: domain.TagCustom, Name: "初音未来", Canonical: "初音未来"},
 		} {
@@ -425,9 +433,9 @@ func newSuggestGroupFixture(t *testing.T) *suggestGroupFixture {
 			stamp int
 		}
 		seeds := []seed{
-			{"a-1.0", "Group A_1.0", "suggest-a", "1.0", 1_000_000, []domain.TagID{f.multi, f.oldOnly}, 0},
-			{"a-1.9", "Group A_1.9", "suggest-a", "1.9", 1_900_000, []domain.TagID{f.multi, f.oldOnly}, 1},
-			{"a-1.10", "Group A_1.10", "suggest-a", "1.10", 10_100_000, []domain.TagID{f.multi}, 2},
+			{"a-1.0", "Group A_1.0", "suggest-a", "1.0", 1_000_000, []domain.TagID{f.multi, f.oldOnly, f.allVersions}, 0},
+			{"a-1.9", "Group A_1.9", "suggest-a", "1.9", 1_900_000, []domain.TagID{f.multi, f.oldOnly, f.allVersions}, 1},
+			{"a-1.10", "Group A_1.10", "suggest-a", "1.10", 10_100_000, []domain.TagID{f.multi, f.allVersions}, 2},
 			{"b-1.0", "Group B_1.0", "suggest-b", "1.0", 1_000_000, []domain.TagID{f.multi}, 3},
 			{"b-2.0", "Group B_2.0", "suggest-b", "2.0", 2_000_000, []domain.TagID{f.multi}, 4},
 			// 未分组：不调 AssignGroup，行保持 group_id NULL。
@@ -518,53 +526,192 @@ func (f *suggestGroupFixture) suggestMode(t *testing.T, prefix string, grouped b
 	return out
 }
 
-// facet 返回默认检索下某个自定义分面的计数（分面里没有这个标签时返回 0）。
-func (f *suggestGroupFixture) facet(t *testing.T, tagID domain.TagID) int {
+// search 走端口上的 SearchVisible（默认模式：库里有组 ⇒ 收敛）。
+func (f *suggestGroupFixture) search(t *testing.T, spec domain.SearchSpec) *domain.SearchResult {
 	t.Helper()
 	var res *domain.SearchResult
 	err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
 		var err error
-		res, err = tx.Models().SearchVisible(ctx, f.vis(), domain.SearchSpec{Limit: 10})
+		res, err = tx.Models().SearchVisible(ctx, f.vis(), spec)
 		return err
 	})
 	if err != nil {
 		t.Fatalf("SearchVisible: %v", err)
 	}
-	return facetCount(res.Facets.Custom, tagID)
+	return res
 }
 
-// TestSuggestVisibleCountsGroupsLikeFacets 钉住「联想与分面同口径」（round 12 的裁决）：
+// facet 返回默认检索下某个自定义分面的计数（分面里没有这个标签时返回 0）。
+func (f *suggestGroupFixture) facet(t *testing.T, tagID domain.TagID) int {
+	t.Helper()
+	return facetCount(f.search(t, domain.SearchSpec{Limit: 10}).Facets.Custom, tagID)
+}
+
+// TestFacetAndSuggestCountDistinctGroups 钉住"多组 ⇒ 按组计数"以及"联想与分面恒等"：
+// multi 挂在 6 个版本、3 个组上，两边都必须是 3（按版本会是 6）。
 //
-// 收敛模式（库里有组、spec.Ungrouped=false）下，联想按**组**计数，与分面用同一份
-// visibleSetSQL（rep_id 集合）。所以：
-//   - multi（挂 6 个版本、3 个组）在联想里是 3，不是 6，且等于分面的 3；
-//   - oldonly（只挂非代表版本）在联想里与分面一致地"不存在"（0），而不是版本的 2；
-//   - 逐版本模式（Ungrouped=true 会走的那条分支）恢复按版本计数：multi = 6。
-//
-// 变异自检：把按组计数改回按版本计数，第一条断言立刻红（3 → 6）。
-func TestSuggestVisibleCountsGroupsLikeFacets(t *testing.T) {
+// 为什么单独一条：这是"无关键词无筛选时联想计数与分面计数恒等"的最小断言，
+// 两个实现（分面 / 联想）各自拼 SQL，任何一侧漏掉组键去重都会从这里露出来。
+func TestFacetAndSuggestCountDistinctGroups(t *testing.T) {
 	f := newSuggestGroupFixture(t)
 
-	got := f.suggest(t, "mul")
-	if len(got) != 1 || got[0].TagID != f.multi {
-		t.Fatalf("suggestions = %+v, want exactly the multi tag", got)
+	sugs := f.suggest(t, "mul")
+	if len(sugs) != 1 || sugs[0].TagID != f.multi {
+		t.Fatalf("suggestions = %+v, want exactly the multi tag", sugs)
 	}
-	if got[0].Count != 3 {
-		t.Fatalf("multi count = %d, want 3 groups (库里有组 ⇒ 收敛口径)", got[0].Count)
+	if sugs[0].Count != 3 {
+		t.Fatalf("multi suggest count = %d, want 3 groups（按版本会是 6）", sugs[0].Count)
 	}
-	if want := f.facet(t, f.multi); got[0].Count != want {
-		t.Fatalf("multi: suggest count %d != facet count %d (必须同口径)", got[0].Count, want)
+	if facet := f.facet(t, f.multi); facet != sugs[0].Count {
+		t.Fatalf("multi: facet = %d != suggest %d（无关键词无筛选时必须恒等）", facet, sugs[0].Count)
+	}
+}
+
+// TestFacetCountsTagOnNonRepresentativeVersion 钉住 round 13 的计数口径：
+// **分面计数 = 「加上这个筛选会得到多少个组」**，统计对象是**未收敛**的可见集。
+//
+// 旧口径（round 12）数的是收敛后的代表版本行：oldonly 只挂在 A_1.0 / A_1.9 上，
+// 而 A 的代表版本是 A_1.10 ⇒ 分面 0、联想里也彻底消失。可是点下去筛选能命中 1 个模型
+// （筛选在收敛之前生效，命中集合 = {A_1.0, A_1.9}，收敛成 1 组）——「徽标 0 却筛出 1 行」。
+//
+// 新口径下同一个问题的两个问法必须同答案：分面 1、联想 1、筛选结果 1 组。
+//
+// 变异自检：把 COUNT(DISTINCT 组键) 改回"数代表版本行"，这里立刻红（1 → 0）。
+func TestFacetCountsTagOnNonRepresentativeVersion(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+
+	// 分面徽标：1（不是 0，也不是版本数 2）。
+	if got := f.facet(t, f.oldOnly); got != 1 {
+		t.Fatalf("oldonly facet = %d, want 1（按组计数：该标签挂在 1 个组的非代表版本上）", got)
 	}
 
-	// 只挂在非代表版本上的标签：分面里没有它，联想里也不该有（口径一致）。
-	if old := f.suggest(t, "old"); len(old) != 0 {
-		t.Fatalf("oldonly suggestions = %+v, want none (非代表版本的标签与分面同口径地不出现)", old)
+	// 联想：这个标签必须能被发现，且计数与分面相等。
+	sugs := f.suggest(t, "old")
+	if len(sugs) != 1 || sugs[0].TagID != f.oldOnly {
+		t.Fatalf("oldonly suggestions = %+v, want exactly the oldonly tag", sugs)
 	}
-	if want := f.facet(t, f.oldOnly); want != 0 {
-		t.Fatalf("oldonly facet = %d, want 0 (分面只数代表版本)", want)
+	if sugs[0].Count != 1 {
+		t.Fatalf("oldonly suggest count = %d, want 1（与分面同一个口径）", sugs[0].Count)
+	}
+}
+
+// TestSearchFilterByNonRepresentativeTagKeepsHitVersion 钉住「列表/代表版本的语义不变」：
+// 分面计数改了，筛选语义没有改——按 oldonly 筛选仍然**命中任意版本**，
+// 代表版本在命中的版本之间选（A_1.0 / A_1.9 ⇒ 1.9），而不是组的全局代表 A_1.10。
+//
+// 这条与 TestFacetCountsTagOnNonRepresentativeVersion 合起来才是完整的口径：
+// 分面说"1"，筛选就必须给出 1 组、1 条 TotalEstimate，且那一条正是带这个标签的版本。
+func TestSearchFilterByNonRepresentativeTagKeepsHitVersion(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+
+	res := f.search(t, domain.SearchSpec{
+		Filters: domain.Filters{Custom: []domain.TagID{f.oldOnly}},
+		Limit:   10,
+	})
+	if len(res.Items) != 1 {
+		t.Fatalf("items = %v, want exactly 1 collapsed row", summaryIDs(res.Items))
+	}
+	item := res.Items[0]
+	// 代表版本必须是**命中集合里**版本号最大的那个，而不是组的全局代表 1.10（它没这个标签）。
+	if item.ID != "a-1.9" || item.VersionLabel != "1.9" {
+		t.Fatalf("representative = %s/%q, want a-1.9/\"1.9\"（命中集合里的代表版本）",
+			item.ID, item.VersionLabel)
+	}
+	// versionCount 仍是"筛选后可见的版本数"，与 grep 到的命中版本数一致。
+	if item.VersionCount != 2 {
+		t.Fatalf("versionCount = %d, want 2（A_1.0 与 A_1.9 都带这个标签）", item.VersionCount)
+	}
+	// TotalEstimate（组数）必须等于分面徽标：这正是本轮要统一的那个等式。
+	if res.TotalEstimate != 1 {
+		t.Fatalf("total = %d, want 1", res.TotalEstimate)
+	}
+	if got := facetCount(res.Facets.Custom, f.oldOnly); got != res.TotalEstimate {
+		t.Fatalf("facet(oldonly) = %d != total %d（分面计数必须等于筛选后的组数）",
+			got, res.TotalEstimate)
+	}
+}
+
+// TestFacetCountsGroupsNotVersions 钉住"按组而不是按版本"：
+// allversions 挂在 A 的全部三个版本上，按版本数会得到 3，按组数只有 1。
+//
+// 变异自检：把 COUNT(DISTINCT 组键) 换成 COUNT(*)，这里立刻红（1 → 3）。
+func TestFacetCountsGroupsNotVersions(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+
+	if got := f.facet(t, f.allVersions); got != 1 {
+		t.Fatalf("allversions facet = %d, want 1（同一个组挂了 3 个版本 ⇒ 1 组）", got)
 	}
 
-	// 逐版本模式（Ungrouped=true 走的同一条分支）：恢复按版本计数。
+	// 联想同口径。
+	sugs := f.suggest(t, "allver")
+	if len(sugs) != 1 || sugs[0].TagID != f.allVersions || sugs[0].Count != 1 {
+		t.Fatalf("allversions suggestions = %+v, want count 1 (per group)", sugs)
+	}
+
+	// 筛选后的组数同样是 1，且代表版本回到组内版本号最大的 A_1.10（三个版本全都命中）。
+	res := f.search(t, domain.SearchSpec{
+		Filters: domain.Filters{Custom: []domain.TagID{f.allVersions}},
+		Limit:   10,
+	})
+	if len(res.Items) != 1 || res.Items[0].ID != "a-1.10" || res.Items[0].VersionCount != 3 {
+		t.Fatalf("filtered items = %v, want a-1.10 with versionCount 3", summaryIDs(res.Items))
+	}
+	if res.TotalEstimate != 1 {
+		t.Fatalf("total = %d, want 1 (groups, not versions)", res.TotalEstimate)
+	}
+}
+
+// TestFacetCountsWithoutGroupsStayPerRow 是空组库的回归：库里一个组都没有时，
+// "未收敛集合"与"收敛集合"是同一批行（每行自成一组），所以：
+//   - 默认（收敛）模式必须与 grouped=false 逐字段一致；
+//   - 计数退化成"每行 1"，与按行统计的另一条路径（CountVisibleWithTag）相等。
+//
+// 这条同时守住"不要多付代价"：空组库上若还去算组键列/DISTINCT，数字不会变，
+// 但每次分面都会白扫一遍——那种回退只有 SQL 形状能看出，见
+// TestSearchProbesGroupsOncePerRequest（断言空组库上分面查询里没有 DISTINCT 组键）。
+func TestFacetCountsWithoutGroupsStayPerRow(t *testing.T) {
+	f := newSearchFixture(t) // 该 fixture 从不调 AssignGroup：整个库没有组
+	vis := f.vis()
+
+	def := f.search(t, vis, domain.SearchSpec{Limit: 10})
+	ung := f.search(t, vis, domain.SearchSpec{Limit: 10, Ungrouped: true})
+
+	if !reflect.DeepEqual(def.Facets, ung.Facets) {
+		t.Fatalf("facets differ:\n default   = %+v\n grouped=false = %+v", def.Facets, ung.Facets)
+	}
+	if len(def.Items) == 0 {
+		t.Fatal("fixture returned no items; the assertion below would be vacuous")
+	}
+
+	// 与按行统计的独立路径对齐：无组时"组数"就是"行数"。
+	// 直接用库连接（不借事务里的 querier）：那条路径只读，事务结束即可用。
+	repo := &modelRepo{q: f.db.sql}
+	for _, tc := range []struct {
+		name  string
+		tag   domain.TagID
+		facet []domain.FacetCount
+	}{
+		{"author X", f.authorX, def.Facets.Author},
+		{"work W1", f.work1, def.Facets.Work},
+	} {
+		rows, err := repo.CountVisibleWithTag(context.Background(), vis, tc.tag)
+		if err != nil {
+			t.Fatalf("CountVisibleWithTag(%s): %v", tc.name, err)
+		}
+		if got := facetCount(tc.facet, tc.tag); got != rows {
+			t.Fatalf("%s: facet = %d, want %d（无组库上组数 == 行数）", tc.name, got, rows)
+		}
+	}
+}
+
+// TestSuggestUngroupedModeCountsVersions 钉住"逐版本模式"那条分支（端口签名里没有
+// spec.Ungrouped，只能直接打内部实现）：`grouped=false` 时一行一个版本，计数回到按版本。
+//
+// 为什么保留这条：本轮改的是"有组时数哪些行"，而逐版本模式本来就该数版本——
+// 它是同一段代码里另一条分支，改错方向（把 DISTINCT 组键也塞进逐版本路径）会在这里红。
+func TestSuggestUngroupedModeCountsVersions(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+
 	if ug := f.suggestMode(t, "mul", false); len(ug) != 1 || ug[0].Count != 6 {
 		t.Fatalf("ungrouped suggestions = %+v, want multi with count 6 versions", ug)
 	}
@@ -806,15 +953,18 @@ func (q *recordingQuerier) countMatching(fragment string) int {
 // TestSuggestSkipsCollapseWithoutGroups 是**行为**断言（结果断言不够：无组库上
 // "按组计数"与"按版本计数"逐字节相同，只有 SQL 形状能区分）：
 //
-//   - 无组库：联想不收敛（探测 1 次 → 直接走逐版本可见集），不白付一次全量聚合；
-//   - 有组库：联想收敛（一次分组聚合），与分面同一份派生表。
+//   - 无组库：联想不做任何分组聚合（探测 1 次 → 逐版本可见集 + COUNT(*)），
+//     不白付一次全量聚合；
+//   - 有组库：联想按**组键**去重（COUNT(DISTINCT gk)），且**不需要**收敛派生表
+//     ——统计对象是未收敛的可见集（round 13 的口径，见 suggestVisible 的注释）。
 //
 // 与 SQLite 侧同名用例同形：两个后端的联想必须用同一口径、同一份探测结论。
 func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 	const (
-		probeMarker  = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
-		groupMarker  = `GROUP BY v.gk`
-		suggestShape = `tags t`
+		probeMarker    = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
+		groupMarker    = `GROUP BY v.gk`
+		distinctMarker = `COUNT(DISTINCT COALESCE(m.group_id`
+		suggestShape   = `tags t`
 	)
 
 	run := func(t *testing.T, db *DB, prefix string) *recordingQuerier {
@@ -835,7 +985,7 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 		return rec
 	}
 
-	t.Run("无组库：不收敛", func(t *testing.T) {
+	t.Run("无组库：不收敛也不去重", func(t *testing.T) {
 		f := newSearchFixture(t) // 该 fixture 不写 group_id
 		rec := run(t, f.db, "x")
 		if got := rec.countMatching(probeMarker); got != 1 {
@@ -847,24 +997,33 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 		if got := rec.countMatching(groupMarker); got != 0 {
 			t.Fatalf("collapsed suggest queries = %d, want 0 on an un-grouped db", got)
 		}
+		if got := rec.countMatching(distinctMarker); got != 0 {
+			t.Fatalf("distinct-group suggest queries = %d, want 0 on an un-grouped db", got)
+		}
 	})
 
-	t.Run("有组库：收敛", func(t *testing.T) {
+	t.Run("有组库：按组键去重", func(t *testing.T) {
 		f := newSuggestGroupFixture(t)
 		rec := run(t, f.db, "mul")
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1", got)
 		}
-		if got := rec.countMatching(groupMarker); got != 1 {
-			t.Fatalf("collapsed suggest queries = %d, want 1 (按组计数)", got)
+		if got := rec.countMatching(distinctMarker); got != 1 {
+			t.Fatalf("distinct-group suggest queries = %d, want 1 (按组计数)", got)
+		}
+		// 统计对象是未收敛集合：联想**不该**再收敛一遍（多付一次全量聚合）。
+		if got := rec.countMatching(groupMarker); got != 0 {
+			t.Fatalf("collapsed suggest queries = %d, want 0 (统计输入是未收敛集合)", got)
 		}
 	})
 }
 
 // TestSearchProbesGroupsOncePerRequest 是 fix round 6 的**行为**断言（等价性断言不够：
 // 无组库上"收敛"与"恒等收敛"结果一样，只有 SQL 形状能区分）：
-//   - 无组库 → 探测恰好 1 次，且列表/分面/总数三条查询都**不含**分组聚合（跳过收敛）；
-//   - 有组库 → 探测仍恰好 1 次，且三条查询都含分组聚合（照旧收敛）。
+//   - 无组库 → 探测恰好 1 次，且三条查询（列表/分面/总数）都**不含**分组聚合、
+//     也不含 DISTINCT 组键（收敛与按组去重都被跳过：此时"组数"就是"行数"）；
+//   - 有组库 → 探测仍恰好 1 次：列表与总数照旧收敛（两条分组聚合），
+//     分面改成在未收敛集合上 `COUNT(DISTINCT 组键)` 一条（round 13 的口径）。
 func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 	const (
 		probeMarker = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
@@ -901,20 +1060,32 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 		if got := rec.countMatching(groupMarker); got != 0 {
 			t.Fatalf("collapsed queries = %d, want 0 on an un-grouped db (收敛应当被跳过)", got)
 		}
+		if got := rec.countMatching(`COUNT(DISTINCT v.gk)`); got != 0 {
+			t.Fatalf("group-key queries = %d, want 0 on an un-grouped db (去重也应当被跳过)", got)
+		}
 		if got := rec.countMatching(`1 AS version_count`); got != 3 {
 			t.Fatalf("ungrouped-shaped queries = %d, want 3 (items + facets + count)", got)
 		}
 	})
 
-	t.Run("有组库：探测一次且照旧收敛", func(t *testing.T) {
+	t.Run("有组库：探测一次且列表/总数照旧收敛", func(t *testing.T) {
 		f := newVersionGroupFixture(t)
 		rec := run(t, f.db, f.vis())
 
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
 		}
-		if got := rec.countMatching(groupMarker); got != 3 {
-			t.Fatalf("collapsed queries = %d, want 3 (items + facets + count)", got)
+		// 列表与总数仍按组收敛（口径不变）：各一条分组聚合。
+		if got := rec.countMatching(groupMarker); got != 2 {
+			t.Fatalf("collapsed queries = %d, want 2 (items + count)", got)
+		}
+		// 分面改成在**未收敛**集合上按组键去重（round 13）：一条查询、一个 DISTINCT 组键。
+		if got := rec.countMatching(`COUNT(DISTINCT v.gk)`); got != 1 {
+			t.Fatalf("group-key facet queries = %d, want 1 (分面按组键计数)", got)
+		}
+		// 分面的输入是未收敛集合：它的派生表形状带 `1 AS version_count`。
+		if got := rec.countMatching(`1 AS version_count`); got != 1 {
+			t.Fatalf("ungrouped-shaped queries = %d, want 1 (分面的统计输入)", got)
 		}
 	})
 }

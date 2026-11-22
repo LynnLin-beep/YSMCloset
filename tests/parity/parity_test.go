@@ -1110,14 +1110,17 @@ func TestScenarioHasExpectedSemantics(t *testing.T) {
 	if rows := rowsWithPrefix(s.Rows["vis-b-all"], "mdl_restrict_v30"); len(rows) != 0 {
 		t.Fatalf("vis-b-all: 受限版本 3.0 不应对组 b 出现，got %v", rows)
 	}
-	// 分面只统计代表版本上的标签（设计稿 §4.4 第 2 条）：
-	//  - 组 a+b：restrict 2.0 被收敛掉 → 它的 Luka 标签不进分面（只剩 Luka 自己 = 1）；
-	//  - 只有组 b：2.0 成了代表版本 → Luka 计数变 2。
-	if got := s.Facets["all"]["author"]["tag_author_luka"]; got != 1 {
-		t.Fatalf("facet(author=luka) in collapsed all = %d, want 1（只数代表版本）", got)
+	// 分面计数口径（round 13）：**「加上这个筛选会得到多少个组」**——
+	// 统计对象是未收敛的可见集，按组键去重（筛选在收敛之前生效，见 facetCounts）。
+	//  - 组 a+b：restrict 2.0 不是代表版本，但它挂着 Luka；按口径它算 1 个组
+	//    （restricted_set），加上 mdl_luka 自己 = 2。旧口径（只数代表版本）会给 1，
+	//    可点下去筛 Luka 明明能筛出 2 行——徽标与结果自相矛盾。
+	//  - 只有组 b：2.0 成了代表版本，但结论不变：mdl_luka + restricted_set = 2。
+	if got := s.Facets["all"]["author"]["tag_author_luka"]; got != 2 {
+		t.Fatalf("facet(author=luka) in collapsed all = %d, want 2（按组计数：luka + restricted_set）", got)
 	}
 	if got := s.Facets["vis-b-all"]["author"]["tag_author_luka"]; got != 2 {
-		t.Fatalf("facet(author=luka) for group-b viewer = %d, want 2（2.0 是代表版本）", got)
+		t.Fatalf("facet(author=luka) for group-b viewer = %d, want 2（luka + restricted_set）", got)
 	}
 	// 年龄分级分面：3.0 挂着 18+（代表版本）→ 计数 1；对组 b 主体 3.0 不可见 → 空。
 	if got := s.Facets["all"]["rating"]["tag_rating_strict"]; got != 1 {
@@ -1410,8 +1413,8 @@ func TestSuggestSharesFacetCaliber(t *testing.T) {
 			t.Fatalf("缺少后端 %s 的结果", name)
 		}
 
-		// 1) 同口径：联想里出现的每个标签，计数必须与该次检索的分面计数相等
-		//    （分面里没有它 ⇒ 0，收窄的正是"只挂在非代表版本上"的标签）。
+		// 1) 同口径：联想里出现的每个标签，计数必须与该次检索的分面计数**逐字相等**
+		//    （两者数的都是"未收敛可见集里挂了该标签的不同组键数"，见 round 13 的裁决）。
 		for key, counts := range c.Counts {
 			view, prefix, ok := strings.Cut(key, "/")
 			if !ok {
@@ -1428,17 +1431,20 @@ func TestSuggestSharesFacetCaliber(t *testing.T) {
 			}
 		}
 
-		// 2) 非代表版本上的标签：默认模式下按组计 1（分面也是 1）；
-		//    只有组 b 的主体看到 restrict_v20 当代表版本，那里才是 2。
-		//    按版本计数会得到 2 —— 那正是 round 12 之前的错值。
-		if got := c.Counts["a+b/luka"]["tag_author_luka"]; got != 1 {
-			t.Fatalf("%s: 组 a+b 的 luka 联想计数 = %d, want 1（按组计，不是按版本计 2）", name, got)
+		// 2) 非代表版本上的标签：计数是"用这个标签筛选会得到多少个组"，所以
+		//    Luka（挂在 restrict 2.0，一个**非**代表版本上）在两个可见性下都是 2
+		//    （mdl_luka 自己 + restricted_set 这一组），分面与联想逐字相等。
+		//    旧口径（只数代表版本）在 a+b 下给 1、甚至 0（若该标签只挂在旧版本上），
+		//    而点下去筛选能筛出对应的组数——那正是 round 13 要消除的矛盾。
+		//    按**版本**计数会给 3（luka + restrict 1.0/2.0 上各一次）——那是另一种错值。
+		if got := c.Counts["a+b/luka"]["tag_author_luka"]; got != 2 {
+			t.Fatalf("%s: 组 a+b 的 luka 联想计数 = %d, want 2（按组计，不是按版本计 3）", name, got)
 		}
-		if got := c.Facets["a+b"]["author"]["tag_author_luka"]; got != 1 {
-			t.Fatalf("%s: 组 a+b 的 luka 分面计数 = %d, want 1", name, got)
+		if got := c.Facets["a+b"]["author"]["tag_author_luka"]; got != 2 {
+			t.Fatalf("%s: 组 a+b 的 luka 分面计数 = %d, want 2", name, got)
 		}
 		if got := c.Counts["b/luka"]["tag_author_luka"]; got != 2 {
-			t.Fatalf("%s: 组 b 的 luka 联想计数 = %d, want 2（代表版本 2.0 上就有它）", name, got)
+			t.Fatalf("%s: 组 b 的 luka 联想计数 = %d, want 2（luka + restricted_set）", name, got)
 		}
 
 		// 3) 前缀归一：mik / MIKU / ＭＩＫＵ 三个写法必须给出同一份联想。
@@ -1467,6 +1473,328 @@ func TestSuggestSharesFacetCaliber(t *testing.T) {
 		aj, _ := json.Marshal(calibers["sqlite"])
 		bj, _ := json.Marshal(calibers["mariadb"])
 		t.Fatalf("联想/分面口径不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
+	}
+}
+
+// nonRepSnap 是「标签只挂在非代表版本上」这一场景在单个后端上的行为快照。
+//
+// 三样都来自**同一次** SearchVisible 调用簇：分面、联想、以及"用这个标签筛选之后"
+// 的组数与行。三者必须讲同一个故事，否则就是本轮要修的那种自相矛盾。
+type nonRepSnap struct {
+	// Facets 是「类型 -> 标签ID -> 计数」。
+	Facets map[string]map[string]int `json:"facets"`
+	// Suggest 是「前缀 -> 标签ID -> 计数」。
+	Suggest map[string]map[string]int `json:"suggest"`
+	// FilteredTotals 是「标签ID -> 用该标签筛选后的组数（TotalEstimate）」。
+	FilteredTotals map[string]int `json:"filteredTotals"`
+	// FilteredRows 是「标签ID -> 筛选后按返回顺序串接的 modelRowString」。
+	FilteredRows map[string]string `json:"filteredRows"`
+}
+
+// TestTagsOnNonRepresentativeParity 钉住 round 13 的计数口径在**两个后端上都成立**：
+//
+//	分面计数 == 联想计数 == 用该标签筛选后的组数（TotalEstimate）
+//
+// 数据集是专门为"标签只挂在非代表版本上"造的（场景名 tags-on-non-representative）：
+//
+//	组 Tagged Set：1.0 / 2.0 / 3.0（代表版本 3.0，除非 3.0 被 ACL 挡掉）
+//	组 Other Set：1.0 / 2.0（代表版本 2.0）
+//	未分组：solo_a / solo_b（各自成组）
+//
+//	oldonly  只挂 Tagged 1.0 / 2.0（两个都**不是**代表版本）⇒ 1 组
+//	every    Tagged 三版本 + solo_b ⇒ 2 组（3 个版本只算 1 组）
+//	legacy   Tagged 1.0 + Other 2.0 + solo_a ⇒ 3 组
+//	secret   只挂 Tagged 3.0，且授权只给组 g-nr ⇒ 无该组的主体看不到它（0）
+//
+// 旧口径（round 12：只数代表版本）在 viewer 视角会给 oldonly = 0，而用 oldonly 筛选
+// 能筛出 1 组——徽标说没有、点下去有结果。新口径下三处数字相同，两个后端也相同。
+func TestTagsOnNonRepresentativeParity(t *testing.T) {
+	backends := openBackends(t)
+
+	const (
+		tagOldOnly = domain.TagID("tag_nr_oldonly")
+		tagEvery   = domain.TagID("tag_nr_every")
+		tagLegacy  = domain.TagID("tag_nr_legacy")
+		tagSecret  = domain.TagID("tag_nr_secret")
+	)
+	allTags := []domain.TagID{tagOldOnly, tagEvery, tagLegacy, tagSecret}
+
+	run := func(t *testing.T, store app.Store) map[string]nonRepSnap {
+		t.Helper()
+		ctx := context.Background()
+		base := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+		at := func(sec int) time.Time { return base.Add(time.Duration(sec) * time.Second) }
+
+		if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			if err := tx.Identities().CreateGroup(ctx, domain.Group{ID: "g_nr", Name: "g-nr", CreatedAt: base}); err != nil {
+				return err
+			}
+			for _, tg := range []domain.Tag{
+				{ID: tagOldOnly, Type: domain.TagCustom, Name: "Old Only", Canonical: "oldonly"},
+				{ID: tagEvery, Type: domain.TagCustom, Name: "Every", Canonical: "every"},
+				{ID: tagLegacy, Type: domain.TagCustom, Name: "Legacy", Canonical: "legacy"},
+				{ID: tagSecret, Type: domain.TagCustom, Name: "Secret", Canonical: "secret"},
+			} {
+				if err := tx.Tags().Create(ctx, tg); err != nil {
+					return err
+				}
+			}
+			// secret 只授权给 g_nr：3.0 因此对无组主体不可见（可见性过滤在收敛之前）。
+			if err := tx.Policies().Set(ctx, tagSecret, []domain.GroupID{"g_nr"}, base); err != nil {
+				return err
+			}
+			if err := tx.Roots().Create(ctx, domain.Root{
+				ID: "root_nr", Path: "/nonrep", Label: "nr", Enabled: true, CreatedAt: base,
+			}); err != nil {
+				return err
+			}
+
+			type seed struct {
+				key     string
+				name    string
+				group   string
+				label   string
+				sort    int64
+				tags    []domain.TagID
+				sec     int
+				grouped bool
+			}
+			seeds := []seed{
+				{"tagged_v10", "Tagged Set 1.0", "tagged_set", "1.0", 1_000_000, []domain.TagID{tagOldOnly, tagEvery, tagLegacy}, 1, true},
+				{"tagged_v20", "Tagged Set 2.0", "tagged_set", "2.0", 2_000_000, []domain.TagID{tagOldOnly, tagEvery}, 2, true},
+				{"tagged_v30", "Tagged Set 3.0", "tagged_set", "3.0", 3_000_000, []domain.TagID{tagEvery, tagSecret}, 3, true},
+				{"other_v10", "Other Set 1.0", "other_set", "1.0", 1_000_000, nil, 4, true},
+				{"other_v20", "Other Set 2.0", "other_set", "2.0", 2_000_000, []domain.TagID{tagLegacy}, 5, true},
+				// 两个未分组模型：各自成组（groupKey = model:<id>）。
+				{"solo_a", "Solo A", "", "", 0, []domain.TagID{tagLegacy}, 6, false},
+				{"solo_b", "Solo B", "", "", 0, []domain.TagID{tagEvery}, 7, false},
+			}
+			for _, s := range seeds {
+				at := at(s.sec)
+				srcID := domain.SourceID("src_nr_" + s.key)
+				if _, err := tx.Sources().Upsert(ctx, domain.Source{
+					ID: srcID, RootID: "root_nr", RelPath: s.key, FileKind: domain.FileDir,
+					Status: domain.SourceActive, Generation: 1, ScanGeneration: 1,
+					ContentDigest: "digest-nr-" + s.key, CreatedAt: at, UpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				modelID := domain.ModelID("mdl_nr_" + s.key)
+				if _, err := tx.Models().Create(ctx, domain.Model{
+					ID: modelID, SourceID: srcID, DisplayName: s.name,
+					SearchKey: search.SearchKey(s.name), State: domain.ModelPendingReview,
+					RowVersion: 1, CreatedAt: at, UpdatedAt: at,
+				}); err != nil {
+					return err
+				}
+				if len(s.tags) > 0 {
+					if _, err := tx.Models().PatchMetadata(ctx, modelID, 1,
+						domain.MetadataPatch{AddTags: s.tags}, at); err != nil {
+						return err
+					}
+				}
+				revID := domain.RevisionID("rev_nr_" + s.key)
+				if err := tx.Revisions().Create(ctx, domain.ModelRevision{
+					RevisionSummary: domain.RevisionSummary{
+						ID: revID, ModelID: modelID, Generation: 1,
+						Capability: domain.CapabilitySet{Indexed: domain.CapabilityOK, Static: domain.CapabilityUnavailable, Wheel: domain.CapabilityUnavailable},
+						CreatedAt:  at,
+					},
+					InputDigest: "digest-nr-" + s.key,
+				}); err != nil {
+					return err
+				}
+				if err := tx.Models().SetState(ctx, modelID, domain.ModelPublished, &revID, nil, at); err != nil {
+					return err
+				}
+				if s.grouped {
+					// 组归属走 ingest 的同一条路径（组键/标题/版本号/版本键）。
+					if err := tx.Models().AssignGroup(ctx, modelID, s.group, "Tagged Set", s.label, s.sort, at); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("tags-on-non-representative seed: %v", err)
+		}
+
+		views := map[string]domain.VisibilityFilter{
+			// 无组主体：带 secret 的 3.0 不可见 ⇒ Tagged 的代表版本下移到 2.0。
+			"viewer": {UserID: "u-nr", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1},
+			// g_nr 主体：3.0 可见 ⇒ 代表版本 3.0、secret 进入分面。
+			"privileged": {UserID: "u-nr2", Role: domain.RoleViewer, GroupIDs: []domain.GroupID{"g_nr"}, PolicyEpoch: 1, CatalogEpoch: 1},
+		}
+
+		collect := func(vis domain.VisibilityFilter, spec domain.SearchSpec) (map[string]map[string]int, []string, int) {
+			t.Helper()
+			var (
+				rows   []string
+				facets map[string]map[string]int
+				total  int
+			)
+			if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+				res, err := tx.Models().SearchVisible(ctx, vis, spec)
+				if err != nil {
+					return err
+				}
+				for _, it := range res.Items {
+					rows = append(rows, modelRowString(it))
+				}
+				facets = map[string]map[string]int{}
+				for _, ft := range domain.FacetTypes {
+					m := map[string]int{}
+					for _, fc := range res.Facets.ForType(ft) {
+						m[string(fc.TagID)] = fc.Count
+					}
+					facets[string(ft)] = m
+				}
+				total = res.TotalEstimate
+				return nil
+			}); err != nil {
+				t.Fatalf("non-representative search: %v", err)
+			}
+			return facets, rows, total
+		}
+
+		out := map[string]nonRepSnap{}
+		for view, vis := range views {
+			facets, _, _ := collect(vis, domain.SearchSpec{Limit: 10})
+			snap := nonRepSnap{
+				Facets:         facets,
+				Suggest:        map[string]map[string]int{},
+				FilteredTotals: map[string]int{},
+				FilteredRows:   map[string]string{},
+			}
+			// 联想：前缀按 canonical 前几位取，保证每个标签都能被单独观察到。
+			for prefix, tag := range map[string]domain.TagID{
+				"old": tagOldOnly, "eve": tagEvery, "leg": tagLegacy, "sec": tagSecret,
+			} {
+				counts := map[string]int{}
+				if err := store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+					sugs, err := tx.Models().SuggestVisible(ctx, vis, prefix, nil, 50)
+					if err != nil {
+						return err
+					}
+					for _, sg := range sugs {
+						if sg.TagID == tag {
+							counts[string(sg.TagID)] = sg.Count
+						}
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("non-representative suggest %q: %v", prefix, err)
+				}
+				snap.Suggest[prefix] = counts
+			}
+			// 逐个标签筛选：组数必须与分面徽标相等（这是本轮统一的那个等式）。
+			for _, tag := range allTags {
+				_, rows, total := collect(vis, domain.SearchSpec{
+					Filters: domain.Filters{Custom: []domain.TagID{tag}},
+					Limit:   10,
+				})
+				snap.FilteredTotals[string(tag)] = total
+				snap.FilteredRows[string(tag)] = strings.Join(rows, " > ")
+			}
+			out[view] = snap
+		}
+		return out
+	}
+
+	snaps := map[string]map[string]nonRepSnap{}
+	for _, b := range backends {
+		snaps[b.name] = run(t, b.store)
+	}
+
+	// 1) 两个后端逐字段一致（分面、联想、筛选后的组数与行）。
+	if !reflect.DeepEqual(snaps["sqlite"], snaps["mariadb"]) {
+		aj, _ := json.Marshal(snaps["sqlite"])
+		bj, _ := json.Marshal(snaps["mariadb"])
+		t.Fatalf("tags-on-non-representative 上 sqlite 与 mariadb 不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
+	}
+
+	// 2) 口径等式逐条成立：分面计数 == 联想计数 == 筛选后的组数。
+	for _, name := range []string{"sqlite", "mariadb"} {
+		for view, snap := range snaps[name] {
+			for _, tag := range allTags {
+				facet := snap.Facets[string(domain.TagCustom)][string(tag)]
+				total := snap.FilteredTotals[string(tag)]
+				if facet != total {
+					t.Fatalf("%s/%s: 标签 %s 的分面计数 %d != 筛选后的组数 %d（必须相等）",
+						name, view, tag, facet, total)
+				}
+				// 每个标签都能用自己的前缀联想出来；计数必须与分面相等。
+				prefix := map[domain.TagID]string{
+					tagOldOnly: "old", tagEvery: "eve", tagLegacy: "leg", tagSecret: "sec",
+				}[tag]
+				got, ok := snap.Suggest[prefix][string(tag)]
+				if facet == 0 {
+					if ok {
+						t.Fatalf("%s/%s: 标签 %s 分面为 0，联想却给出 %d（同一个 0 必须两边都是 0）",
+							name, view, tag, got)
+					}
+					continue
+				}
+				if !ok || got != facet {
+					t.Fatalf("%s/%s: 标签 %s 的联想计数 %d(存在=%t) != 分面计数 %d",
+						name, view, tag, got, ok, facet)
+				}
+			}
+		}
+	}
+
+	// 3) 与实现无关的期望值：这是"旧版本上的标签"重新可见的证据。
+	viewer := snaps["sqlite"]["viewer"]
+	if got := viewer.Facets["custom"]["tag_nr_oldonly"]; got != 1 {
+		t.Fatalf("viewer: oldonly 分面 = %d, want 1（只挂非代表版本的标签必须出现在分面里）", got)
+	}
+	if got := viewer.Suggest["old"]["tag_nr_oldonly"]; got != 1 {
+		t.Fatalf("viewer: oldonly 联想 = %d, want 1（旧版本上的标签必须可被联想发现）", got)
+	}
+	// 用 oldonly 筛选：1 个组，代表版本是命中集合里的 2.0（全局代表 3.0 没这个标签）。
+	oldRows := splitRows(viewer.FilteredRows["tag_nr_oldonly"])
+	if len(oldRows) != 1 {
+		t.Fatalf("viewer: 按 oldonly 筛选出 %d 行, want 1（%v）", len(oldRows), oldRows)
+	}
+	if row := oldRows[0]; row[0] != "mdl_nr_tagged_v20" || row[3] != "2.0" || row[5] != "2" {
+		t.Fatalf("viewer: 按 oldonly 筛选的代表版本 = %v, want mdl_nr_tagged_v20/2.0/versionCount 2", row)
+	}
+	// every 挂在同组三个版本上：按组 2（Tagged Set + solo_b），按版本会是 4。
+	if got := viewer.Facets["custom"]["tag_nr_every"]; got != 2 {
+		t.Fatalf("viewer: every 分面 = %d, want 2（同组三版本算 1 组）", got)
+	}
+	if got := viewer.Facets["custom"]["tag_nr_legacy"]; got != 3 {
+		t.Fatalf("viewer: legacy 分面 = %d, want 3（Tagged/Other/solo_a 各 1 组）", got)
+	}
+	// 可见性先于计数：secret 挂在 3.0 上，无组主体看不到 3.0 ⇒ 分面 0、筛选 0 组。
+	if got := viewer.Facets["custom"]["tag_nr_secret"]; got != 0 {
+		t.Fatalf("viewer: secret 分面 = %d, want 0（不可见版本上的标签不进分面）", got)
+	}
+	if got := viewer.FilteredTotals["tag_nr_secret"]; got != 0 {
+		t.Fatalf("viewer: 按 secret 筛选 = %d 组, want 0", got)
+	}
+
+	// 4) 有权限的主体：3.0 可见 ⇒ secret = 1，代表版本回到 3.0，Tagged 的版本数是 3。
+	privileged := snaps["sqlite"]["privileged"]
+	if got := privileged.Facets["custom"]["tag_nr_secret"]; got != 1 {
+		t.Fatalf("privileged: secret 分面 = %d, want 1", got)
+	}
+	if got := privileged.FilteredTotals["tag_nr_secret"]; got != 1 {
+		t.Fatalf("privileged: 按 secret 筛选 = %d 组, want 1", got)
+	}
+	allRows := splitRows(privileged.FilteredRows["tag_nr_every"])
+	if len(allRows) != 2 {
+		t.Fatalf("privileged: 按 every 筛选出 %d 行, want 2（Tagged Set + solo_b；%v）", len(allRows), allRows)
+	}
+	// 行序是 updated_at DESC（solo_b 最新），所以按 id 找那一行再断言字段。
+	var taggedRow []string
+	for _, row := range allRows {
+		if row[0] == "mdl_nr_tagged_v30" {
+			taggedRow = row
+		}
+	}
+	if taggedRow == nil || taggedRow[3] != "3.0" || taggedRow[5] != "3" {
+		t.Fatalf("privileged: Tagged Set 那一行 = %v, want versionLabel 3.0 / versionCount 3（三版本全可见）", taggedRow)
 	}
 }
 
