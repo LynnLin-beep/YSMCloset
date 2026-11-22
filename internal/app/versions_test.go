@@ -293,6 +293,11 @@ func TestPatchNotesKeepsThreeStates(t *testing.T) {
 // GET /models 的 grouped 解析与游标绑定（ADR 0003 §4.3）
 // ---------------------------------------------------------------------------
 
+// TestSearchGroupedFlagComesFromPlanner 钉住"收敛开关由 planner 写进解析产物，再交给持久层"。
+//
+// 观察点用 readSpec（最后一次进入模型仓储读路径的 spec）而不是 lastSpec（只有 SearchVisible 会写）：
+// 代表 id 快照的未命中路径（设计稿 §11.2）已经不经过 SearchVisible，但它同样把 spec 交给
+// ListRepresentativeIDs/FacetsVisible——"开关有没有丢"这件事与走哪条读路径无关。
 func TestSearchGroupedFlagComesFromPlanner(t *testing.T) {
 	ta := newTestApp(t)
 	ctx := t.Context()
@@ -301,10 +306,11 @@ func TestSearchGroupedFlagComesFromPlanner(t *testing.T) {
 	if _, err := ta.Search(ctx, userRegular, SearchRequest{Query: "miku", Limit: 10}); err != nil {
 		t.Fatalf("Search: %v", err)
 	}
-	if ta.models.lastSpec == nil {
-		t.Fatalf("SearchVisible 未被调用")
+	spec, ok := ta.models.readSpec()
+	if !ok {
+		t.Fatalf("没有任何模型仓储读路径被调用（Search/快照/分面三条都没有）")
 	}
-	if ta.models.lastSpec.Ungrouped {
+	if spec.Ungrouped {
 		t.Fatalf("默认应收敛，SearchSpec.Ungrouped = true")
 	}
 
@@ -312,7 +318,8 @@ func TestSearchGroupedFlagComesFromPlanner(t *testing.T) {
 	if _, err := ta.Search(ctx, userRegular, SearchRequest{Query: "miku", Limit: 10, Ungrouped: true}); err != nil {
 		t.Fatalf("Search(grouped=false): %v", err)
 	}
-	if !ta.models.lastSpec.Ungrouped {
+	after, _ := ta.models.readSpec()
+	if !after.Ungrouped {
 		t.Fatalf("grouped=false 时 SearchSpec.Ungrouped = false，收敛开关丢了")
 	}
 	if len(ta.planner.lastOpts) == 0 {
@@ -344,13 +351,25 @@ func TestSearchCursorBindsGroupedMode(t *testing.T) {
 	}
 	plain := ta.planner.FilterHash(domain.Filters{}, "miku")
 
-	// ① 同模式可续页（回归）：收敛游标用在收敛请求上必须被接受，且 After 交给持久层。
+	// ① 同模式可续页（回归）：收敛游标用在收敛请求上必须被接受。
+	//
+	// 注意"游标交给持久层"这条断言的位置变了：代表 id 快照的读路径（设计稿 §11.3）在 **app 侧**
+	// 按 (updatedAt, id) 在快照里定位，游标**不下发**给适配器；只有退路（无快照 / 关缓存）
+	// 才把 After 传下去。所以这里先断言"带快照的路径接受续页"，再用一个关缓存实例单独钉住
+	// "退路路径确实把 After 交给了持久层"——两条路径各测各的。
 	if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10,
 		Cursor: mkCursor(cursorModeHash(plain, false))}); err != nil {
 		t.Fatalf("收敛模式下续页应成功: %v", err)
 	}
-	if ta.models.lastSpec.After == nil {
-		t.Fatalf("游标没有传给持久层（SearchSpec.After = nil）")
+	disabledCfg := DefaultConfig()
+	disabledCfg.CacheDisabled = true
+	noCache := newTestAppDeps(t, fixedClock{}, disabledCfg, func(*fakeAuthorizer) {})
+	if _, err := noCache.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10,
+		Cursor: mkCursor(cursorModeHash(plain, false))}); err != nil {
+		t.Fatalf("关缓存时收敛续页应成功: %v", err)
+	}
+	if spec, ok := noCache.models.readSpec(); !ok || spec.After == nil {
+		t.Fatalf("退路路径没有把游标传给持久层（SearchSpec.After = nil）")
 	}
 	// 逐版本同理。
 	if _, err := ta.Search(ctx, p, SearchRequest{Query: "miku", Limit: 10, Ungrouped: true,

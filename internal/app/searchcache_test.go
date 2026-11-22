@@ -305,13 +305,13 @@ func pastEndCursor(t *testing.T, ta *testApp, last domain.ModelSummary, offset i
 
 // TestSearchCacheHitSkipsAggregates 是缓存的核心行为断言（§10 + §11）：
 //
-//	第一次 → 整查 + 构建代表 id 快照（分面/总数回填两份缓存）；
-//	第二次同一请求 → **不整查**：按快照切片 + ByIDs 回表，分面/总数来自缓存。
+//	第一次（未命中）→ 建快照 + 算一次分面 + 回表出页（**不整查**，§11.2 的 miss 路径）；
+//	第二次同一请求 → **只回表**：分面/总数/顺序全部来自两份缓存。
 //
-// 与 §10 阶段的差别（§11 取代了"命中只查列表"）：列表那一遍也不再扫可见集——
-// 这正是 50k×2 组浏览从 340 ms 掉下来的原因。
+// 与 §10 阶段的差别：列表那一遍在命中时已经不扫可见集；round18 之后连**未命中**也不再
+// "整查 + 额外建快照"（那会把收敛/排序付两遍，50k 上 miss 838 ms 的主因）。
 //
-// 变异自检：命中时仍整查（不读快照）→ 第二次的 searchCallCount 会变成 2，用例红。
+// 变异自检：把 miss 路径改回"整查 + 额外建快照"→ 下面的 searchCallCount==0 断言立刻红。
 func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 	cached, plain := newSnapshotApps(t)
 	ctx := t.Context()
@@ -321,32 +321,41 @@ func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search#1: %v", err)
 	}
-	if got := cached.models.searchCallCount(); got != 1 {
-		t.Fatalf("回源次数 = %d, want 1", got)
+	// 未命中路径 = 快照(1) + 分面(1) + 回表(1)，**零次整查**。
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（miss 也走快照出页，不重复收敛/排序）", got)
 	}
 	if got := cached.models.repCallCount(); got != 1 {
-		t.Fatalf("快照构建次数 = %d, want 1（回源时顺带构建）", got)
+		t.Fatalf("快照构建次数 = %d, want 1", got)
 	}
-	spec0, _ := cached.models.searchSpecAt(0)
-	if spec0.SkipFacets || spec0.SkipTotal {
-		t.Fatalf("未命中的回源不应带跳过标志: %+v", spec0)
+	if got := cached.models.facetsCallCount(); got != 1 {
+		t.Fatalf("分面查询次数 = %d, want 1（miss 时它本来就要算一次）", got)
+	}
+	if got := cached.models.byIDsCallCount(); got != 1 {
+		t.Fatalf("ByIDs 次数 = %d, want 1（未命中路径也要回表取整行）", got)
 	}
 	if first.TotalEstimate != 3 || len(first.Items) != 3 {
 		t.Fatalf("第一次结果不完整: total=%d items=%d", first.TotalEstimate, len(first.Items))
+	}
+	if len(first.Facets.Author) == 0 {
+		t.Fatalf("未命中路径没有把分面带出来: %+v", first.Facets)
 	}
 
 	second, err := cached.Search(ctx, userRegular, req)
 	if err != nil {
 		t.Fatalf("Search#2: %v", err)
 	}
-	if got := cached.models.searchCallCount(); got != 1 {
-		t.Fatalf("回源次数 = %d, want 1（命中路径不许再整查）", got)
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（命中路径不许整查）", got)
 	}
-	if got := cached.models.byIDsCallCount(); got != 1 {
-		t.Fatalf("ByIDs 次数 = %d, want 1（命中路径必须按快照 id 回表）", got)
+	if got := cached.models.byIDsCallCount(); got != 2 {
+		t.Fatalf("ByIDs 次数 = %d, want 2（miss 一次 + 命中一次）", got)
 	}
 	if got := cached.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1（命中不许重建快照）", got)
+	}
+	if got := cached.models.facetsCallCount(); got != 1 {
+		t.Fatalf("分面查询次数 = %d, want 1（命中不许再算分面）", got)
 	}
 
 	// 逐字段等价：以"关掉缓存的同一份数据"为权威口径。
@@ -360,6 +369,9 @@ func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 		}
 		if got.TotalEstimate != want.TotalEstimate {
 			t.Fatalf("TotalEstimate = %d, want %d", got.TotalEstimate, want.TotalEstimate)
+		}
+		if !reflect.DeepEqual(got.Facets, want.Facets) {
+			t.Fatalf("Facets = %+v\nwant %+v（分面口径必须一致）", got.Facets, want.Facets)
 		}
 		if want.Items[0].VersionCount == 0 {
 			t.Fatalf("用例假设失败：VersionCount 没算出来（假件的 computeSearch 没生效）")
@@ -441,19 +453,22 @@ func TestSearchCacheTTLExpiryThroughApp(t *testing.T) {
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#2: %v", err)
 	}
-	if got := cached.models.searchCallCount(); got != 1 {
-		t.Fatalf("回源次数 = %d, want 1（TTL 未到期应命中）", got)
+	if got := cached.models.repCallCount(); got != 1 {
+		t.Fatalf("快照构建次数 = %d, want 1（TTL 未到期应命中）", got)
 	}
-	if got := cached.models.byIDsCallCount(); got != 1 {
-		t.Fatalf("ByIDs 次数 = %d, want 1（命中走回表）", got)
+	if got := cached.models.byIDsCallCount(); got != 2 {
+		t.Fatalf("ByIDs 次数 = %d, want 2（miss 一次 + 命中一次）", got)
 	}
 
 	clock.advance(DefaultConfig().CacheTTL)
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#3: %v", err)
 	}
-	if got := cached.models.searchCallCount(); got != 2 {
-		t.Fatalf("回源次数 = %d, want 2（TTL 到期必须回源）", got)
+	if got := cached.models.repCallCount(); got != 2 {
+		t.Fatalf("快照构建次数 = %d, want 2（TTL 到期必须重建快照）", got)
+	}
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（TTL 到期只需重建快照，不必整查）", got)
 	}
 	if got := cached.models.repCallCount(); got != 2 {
 		t.Fatalf("快照构建次数 = %d, want 2（过期快照必须重建）", got)
@@ -476,8 +491,8 @@ func TestSearchCacheEpochBumpMisses(t *testing.T) {
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#2: %v", err)
 	}
-	if got := cached.models.searchCallCount(); got != 2 {
-		t.Fatalf("回源次数 = %d, want 2（catalogEpoch 变化后必须回源）", got)
+	if got := cached.models.repCallCount(); got != 2 {
+		t.Fatalf("快照构建次数 = %d, want 2（catalogEpoch 变化后必须重建）", got)
 	}
 
 	// 策略/成员变化 → policyEpoch++
@@ -487,8 +502,8 @@ func TestSearchCacheEpochBumpMisses(t *testing.T) {
 	if _, err := cached.Search(ctx, userRegular, req); err != nil {
 		t.Fatalf("Search#3: %v", err)
 	}
-	if got := cached.models.searchCallCount(); got != 3 {
-		t.Fatalf("回源次数 = %d, want 3（policyEpoch 变化后必须回源）", got)
+	if got := cached.models.repCallCount(); got != 3 {
+		t.Fatalf("快照构建次数 = %d, want 3（policyEpoch 变化后必须重建）", got)
 	}
 }
 
@@ -511,15 +526,15 @@ func TestSearchCacheSharesAcrossUsersOfSameGroups(t *testing.T) {
 			t.Fatalf("Search(%s): %v", p.UserID, err)
 		}
 	}
-	// u1 整查 + 构建快照；u2 同组 → 按快照回表；u3 换组 → 新键、再整查一次。
-	if got := cached.models.searchCallCount(); got != 2 {
-		t.Fatalf("回源次数 = %d, want 2（同组共享快照；换组必须新开一份）", got)
+	// u1 建快照；u2 同组 → 按快照回表；u3 换组 → 新键、再建一份。
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（未命中走快照出页）", got)
 	}
 	if got := cached.models.repCallCount(); got != 2 {
 		t.Fatalf("快照构建次数 = %d, want 2（同组只建一次）", got)
 	}
-	if got := cached.models.byIDsCallCount(); got != 1 {
-		t.Fatalf("ByIDs 次数 = %d, want 1（同组第二个用户走快照）", got)
+	if got := cached.models.byIDsCallCount(); got != 3 {
+		t.Fatalf("ByIDs 次数 = %d, want 3（两次 miss 各取本页 + 一次命中取本页）", got)
 	}
 }
 
@@ -593,14 +608,17 @@ func TestSearchCacheSingleflight(t *testing.T) {
 	close(release)
 	wg.Wait()
 
-	if got := ta.models.searchCallCount(); got != 1 {
-		t.Fatalf("整查次数 = %d, want 1（单飞失效：%d 个并发请求各查了一遍）", got, n)
+	if got := ta.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（miss 也走快照出页）", got)
 	}
 	if got := ta.models.repCallCount(); got != 1 {
-		t.Fatalf("快照构建次数 = %d, want 1（同一键的首批并发只许构建一次）", got)
+		t.Fatalf("快照构建次数 = %d, want 1（单飞失效：%d 个并发请求各建了一份）", got, n)
 	}
-	if got := ta.models.byIDsCallCount(); got != n-1 {
-		t.Fatalf("ByIDs 次数 = %d, want %d（等待者各自回表取自己的行）", got, n-1)
+	if got := ta.models.facetsCallCount(); got != 1 {
+		t.Fatalf("分面查询次数 = %d, want 1（同键首批并发只算一次）", got)
+	}
+	if got := ta.models.byIDsCallCount(); got != n {
+		t.Fatalf("ByIDs 次数 = %d, want %d（领头者 + 每个等待者各回表一次）", got, n)
 	}
 	for i := 0; i < n; i++ {
 		if errs[i] != nil {
@@ -667,15 +685,15 @@ func TestSearchSnapshotDeepPaging(t *testing.T) {
 	if !reflect.DeepEqual(seen, want) {
 		t.Fatalf("逐页走完 = %v, want %v（重复或缺口的另一种形态）", seen, want)
 	}
-	if got := cached.models.searchCallCount(); got != 1 {
-		t.Fatalf("整查次数 = %d, want 1（深翻页不许每页重建）", got)
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（深翻页全程不整查）", got)
 	}
 	if got := cached.models.repCallCount(); got != 1 {
-		t.Fatalf("快照构建次数 = %d, want 1", got)
+		t.Fatalf("快照构建次数 = %d, want 1（深翻页不许每页重建）", got)
 	}
-	// 第 0 页是领头者自己的整查（Items 来自那次回源），从第 1 页起才是"按快照回表"。
-	if got := cached.models.byIDsCallCount(); got != len(want)-1 {
-		t.Fatalf("ByIDs 次数 = %d, want %d（除首页外每页按快照切片回表）", got, len(want)-1)
+	// 每页都按快照切片回表：第 0 页是 miss（同样走快照出页），其后各页是命中。
+	if got := cached.models.byIDsCallCount(); got != len(want) {
+		t.Fatalf("ByIDs 次数 = %d, want %d（每页一次）", got, len(want))
 	}
 }
 
@@ -765,7 +783,7 @@ func TestSearchSnapshotInvalidatedWhenRepresentativeHidden(t *testing.T) {
 		m.allowedGroups = []domain.GroupID{"grp-other"}
 	}
 
-	before := cached.models.searchCallCount()
+	before := cached.models.repCallCount()
 	hit, err := cached.Search(ctx, userRegular, req)
 	if err != nil {
 		t.Fatalf("cached: %v", err)
@@ -794,9 +812,9 @@ func TestSearchSnapshotInvalidatedWhenRepresentativeHidden(t *testing.T) {
 	if repA.VersionCount != 2 {
 		t.Fatalf("a-1.9 的 versionCount = %d, want 2（被挡掉的 1.10 不计数）", repA.VersionCount)
 	}
-	// 行数不匹配 → 删除快照并按未命中回源：这一次请求必然多一次整查。
-	if got := cached.models.searchCallCount(); got != before+1 {
-		t.Fatalf("整查次数 = %d, want %d（快照失效必须回源）", got, before+1)
+	// 行数不匹配 → 删除快照并按未命中回源：这一次请求必然多建一份快照（重新聚合）。
+	if got := cached.models.repCallCount(); got != before+1 {
+		t.Fatalf("快照构建次数 = %d, want %d（快照失效必须重建）", got, before+1)
 	}
 }
 
@@ -838,11 +856,11 @@ func TestSearchSnapshotDeletedRowRebuildsOnce(t *testing.T) {
 	if !reflect.DeepEqual(third.Items, want.Items) {
 		t.Fatalf("重建后的快照给出的 Items 与回源不同: %+v", third.Items)
 	}
-	if got := cached.models.searchCallCount(); got != 2 {
-		t.Fatalf("整查次数 = %d, want 2（失效只允许发生一次；第 3 次必须命中重建后的快照）", got)
-	}
 	if got := cached.models.repCallCount(); got != 2 {
-		t.Fatalf("快照构建次数 = %d, want 2", got)
+		t.Fatalf("快照构建次数 = %d, want 2（失效只允许发生一次；第 3 次必须命中重建后的快照）", got)
+	}
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（全程走快照出页）", got)
 	}
 }
 
@@ -949,7 +967,7 @@ func TestIDSnapshotByteBudget(t *testing.T) {
 		t.Fatalf("字节预算没生效: bytes=%d 预算=%d evictions=%d", got, tight.IdSnapshotMaxBytes, ev)
 	}
 }
-//
+
 // 为什么两种模式都要覆盖：快照的键含 Ungrouped（两种模式是不同的集合），
 // 而 ListRepresentativeIDs 在两条分支上是**两份 SQL**（收敛聚合 vs 逐版本），
 // 只测一种模式等于让另一种的"顺序与整查一致"完全没证据。
@@ -984,10 +1002,61 @@ func TestSearchSnapshotUngrouped(t *testing.T) {
 			}
 		}
 	}
-	if got := cached.models.searchCallCount(); got != 1 {
-		t.Fatalf("整查次数 = %d, want 1（逐版本模式的命中路径同样不整查）", got)
+	if got := cached.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0（逐版本模式同样只走快照出页）", got)
 	}
-	if got := cached.models.byIDsCallCount(); got != 1 {
-		t.Fatalf("ByIDs 次数 = %d, want 1", got)
+	if got := cached.models.repCallCount(); got != 1 {
+		t.Fatalf("快照构建次数 = %d, want 1", got)
+	}
+	if got := cached.models.byIDsCallCount(); got != 2 {
+		t.Fatalf("ByIDs 次数 = %d, want 2（miss 一次 + 命中一次）", got)
+	}
+}
+
+// TestSearchSnapshotEmptyResultIsCached 钉住"空结果也进快照"（Fix round 2 的顺带收益）。
+//
+// 为什么值得单独钉：`kw_no_hit` 这类查询在 50k 上是"每次都把可见集扫一遍算分面/计数"的重活，
+// 而结果永远是空页。空快照（ids 长度为 0，约 96 字节）命中后只需一次内存查表即可返回
+// 空页 + 缓存里的总数与分面，不再碰数据库。
+//
+// 变异自检：把 buildIDSnapshot 里"len(ids)==0 就返回 nil"的早退加回去 → 第二次请求会
+// 重新构建快照（repCallCount 变 2）→ 本用例红。
+func TestSearchSnapshotEmptyResultIsCached(t *testing.T) {
+	ta := newTestApp(t) // 空库：两条路径都返回空页
+	ctx := t.Context()
+	req := SearchRequest{Query: "zzzz-nohit", Limit: 10}
+
+	first, err := ta.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("Search#1: %v", err)
+	}
+	if len(first.Items) != 0 || first.TotalEstimate != 0 {
+		t.Fatalf("空库第一次 = %d 条/总数 %d, want 0/0", len(first.Items), first.TotalEstimate)
+	}
+	if got := ta.models.repCallCount(); got != 1 {
+		t.Fatalf("快照构建次数 = %d, want 1", got)
+	}
+	if got := ta.models.byIDsCallCount(); got != 0 {
+		t.Fatalf("ByIDs 次数 = %d, want 0（空窗口不该发回表查询）", got)
+	}
+	if _, _, _, bytes := ta.SnapshotStats(); bytes == 0 {
+		t.Fatalf("空结果没有落快照（SnapshotStats.bytes=0）：空页每次都会重扫可见集")
+	}
+
+	second, err := ta.Search(ctx, userRegular, req)
+	if err != nil {
+		t.Fatalf("Search#2: %v", err)
+	}
+	if len(second.Items) != 0 || second.TotalEstimate != 0 {
+		t.Fatalf("空库第二次 = %d 条/总数 %d, want 0/0", len(second.Items), second.TotalEstimate)
+	}
+	if got := ta.models.repCallCount(); got != 1 {
+		t.Fatalf("快照构建次数 = %d, want 1（空快照命中后不该重建）", got)
+	}
+	if got := ta.models.facetsCallCount(); got != 1 {
+		t.Fatalf("分面查询次数 = %d, want 1（命中不该再算分面）", got)
+	}
+	if got := ta.models.searchCallCount(); got != 0 {
+		t.Fatalf("整查次数 = %d, want 0", got)
 	}
 }

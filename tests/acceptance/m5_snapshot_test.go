@@ -258,7 +258,7 @@ func TestSnapshotDoesNotLeakWhenRepresentativeBecomeInvisible(t *testing.T) {
 	// 2) 挡掉代表版本，**不 bump 代次**（函数内部会断言代次没变）。
 	f.hideRepresentative(t)
 	if f.snapshotBytes() == 0 {
-		t.Fatalf("改 ACL 把快照弄没了（bytes=0）：本用例要的是"+
+		t.Fatalf("改 ACL 把快照弄没了（bytes=0）：本用例要的是" +
 			"「快照还在、但它已经偏旧」这个最危险的组合")
 	}
 

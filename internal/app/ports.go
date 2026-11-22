@@ -110,7 +110,6 @@ type ModelRepo interface {
 	// 调用方不得把结果当作完整快照**（可能被截断），必须放弃缓存、走 SearchVisible。
 	ListRepresentativeIDs(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) (ids []domain.ModelID, versionCounts []int32, updatedAtMicro []int64, err error)
 	// ByIDs 按 id 批量取回**当前可见**的整行摘要（快照命中路径的回表步骤，设计稿 §11.2 第 3 步）。
-	//
 	// 纵深防御：即使调用方手里的 id 来自一份过期快照，这里也必须带完整可见性谓词；
 	// 不可见/已删除的 id 直接缺席（不报错），调用方据"取回条数 < 请求条数"判定快照失效。
 	// 返回顺序不作保证（调用方按快照顺序重排）。
@@ -118,6 +117,16 @@ type ModelRepo interface {
 	// VersionCount 不在这里计算：它是"组口径"，需要另一次聚合（等于 ListRepresentativeIDs
 	// 的 versionCounts），因此留 0；快照命中路径必须用快照里的 counts 覆盖它。
 	ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids []domain.ModelID) ([]domain.ModelSummary, error)
+	// FacetsVisible 只计算可见集内的**五个分面**（不取列表、不数总数）。
+	//
+	// 为什么单独成为一条端口：代表 id 快照的未命中路径（设计稿 §11.2 的快照构建）已经拿到了
+	// 整份有序 id 与每行可见版本数，列表与总数都由快照给出；它唯一还需要持久层额外算的聚合
+	// 就是分面。若让它继续调 SearchVisible，就会把"收敛 + 排序 + 回表"再付一遍
+	// （round18 实测 50k 上多付 192 ms），这正是 §11 要消掉的重复。
+	//
+	// 口径必须与 SearchVisible 返回的 Facets **逐字段相等**：同一份可见集（含"库里没有组
+	// 就跳过收敛"的探测）、同一套分面忽略自身筛选的规则。适配器层有同数据集对照用例。
+	FacetsVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (domain.Facets, error)
 	// SuggestVisible 返回可见集合内的标签联想。
 	//
 	// 计数口径跟随默认收敛模式；无关键词/分面筛选时与分面一致（同一套可见性 +

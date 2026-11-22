@@ -1400,3 +1400,75 @@ func TestByIDsIssuesNoAggregateOrSort(t *testing.T) {
 		t.Fatalf("ORDER BY 共出现 %d 次, want 1（只剩标签查询那一处）", got)
 	}
 }
+
+// TestFacetsVisibleMatchesSearch 钉住「只算分面」这条端口的**口径同源**：
+// 同一数据集、同一 spec，单独算出来的分面必须与整查返回的分面逐字段相等
+// （含"库里有组"与逐版本 Ungrouped 两种模式）。
+//
+// 为什么必须在适配器层对照：代表 id 快照的未命中路径（app/searchcache.go 的 searchLead）
+// 现在不再调 SearchVisible 取列表，而是 ListRepresentativeIDs + FacetsVisible + ByIDs。
+// 分面从"整查的副产品"变成"单独一条查询"，一旦它与整查的输入集合有任何差别
+// （漏了 probe、漏了收敛、参数顺序错位），徽标数字就会与列表口径悄悄分叉。
+func TestFacetsVisibleMatchesSearch(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+	cases := []struct {
+		name string
+		spec domain.SearchSpec
+	}{
+		{"默认收敛", domain.SearchSpec{Limit: 10}},
+		{"逐版本", domain.SearchSpec{Limit: 10, Ungrouped: true}},
+		{"带分面筛选", domain.SearchSpec{Limit: 10, Filters: domain.Filters{Author: nil, Custom: []domain.TagID{f.multi}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				full   *domain.SearchResult
+				onlyFa domain.Facets
+			)
+			if err := withTx(t, f.db, func(ctx context.Context, tx app.Tx) error {
+				var err error
+				full, err = tx.Models().SearchVisible(ctx, vis, tc.spec)
+				if err != nil {
+					return err
+				}
+				onlyFa, err = tx.Models().FacetsVisible(ctx, vis, tc.spec)
+				return err
+			}); err != nil {
+				t.Fatalf("查询: %v", err)
+			}
+			if !reflect.DeepEqual(onlyFa, full.Facets) {
+				t.Fatalf("FacetsVisible = %+v, want %+v（必须与整查的分面逐字段相等）", onlyFa, full.Facets)
+			}
+		})
+	}
+}
+
+// TestFacetsVisibleIssuesNoListQuery 用 SQL 形状钉住它**不取列表**：
+// 未命中路径省掉的正是"再扫一遍可见集 + 回表 + 排序"，所以这条端口里
+// 不许出现列表条目形态（capabilities 回表、窗口计数、按 updated_at 排序）。
+func TestFacetsVisibleIssuesNoListQuery(t *testing.T) {
+	f := newSuggestGroupFixture(t)
+	vis := f.vis()
+	rec := &recordingQuerier{}
+	if err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
+		sqltx, ok := atx.(*tx)
+		if !ok {
+			t.Fatalf("unexpected Tx implementation %T", atx)
+		}
+		rec.querier = sqltx.q
+		_, err := (&modelRepo{q: rec}).FacetsVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+		return err
+	}); err != nil {
+		t.Fatalf("FacetsVisible: %v", err)
+	}
+	if got := rec.countMatching(`COALESCE(pr.capabilities`); got != 0 {
+		t.Fatalf("发了 %d 条列表条目查询, want 0（分面路径不许回表取整行）", got)
+	}
+	if got := rec.countMatching(`COUNT(*) OVER ()`); got != 0 {
+		t.Fatalf("发了 %d 条窗口计数, want 0（总数来自快照的 len(ids)）", got)
+	}
+	if got := rec.countMatching(`ORDER BY v.updated_at`); got != 0 {
+		t.Fatalf("发了 %d 条按 updated_at 排序, want 0（顺序来自快照）", got)
+	}
+}

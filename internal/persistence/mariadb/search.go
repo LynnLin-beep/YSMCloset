@@ -431,6 +431,30 @@ func (r *modelRepo) ListRepresentativeIDs(ctx context.Context, vis domain.Visibi
 	return ids, counts, micros, nil
 }
 
+// FacetsVisible 只算五个分面（不取列表、不数总数），供代表 id 快照的**未命中路径**使用。
+//
+// 为什么要这条端口：未命中时领头者先建快照（ListRepresentativeIDs），列表与总数都由快照给出，
+// 唯一还要持久层算的就是分面。继续走 SearchVisible 会把"收敛 + 排序 + 回表"再付一遍——
+// round18 在 50k 上实测那正是 192 ms 的重复成本（miss 647 → 838 ms 的主因）。
+//
+// 口径与 SearchVisible 里的分面**完全同源**：同一条"库里没有组就跳过收敛"探测，
+// 再调同一个 facets()。适配器层有"单独算 == 整查副产品"的逐字段对照用例。
+func (r *modelRepo) FacetsVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (domain.Facets, error) {
+	if !spec.Ungrouped {
+		grouped, err := r.hasGroupedModels(ctx)
+		if err != nil {
+			return domain.Facets{}, err
+		}
+		if !grouped {
+			// 恒等收敛 ⇒ 与 SearchVisible 一样退到逐版本口径，否则"分面按组、列表按版本"。
+			ungrouped := spec
+			ungrouped.Ungrouped = true
+			spec = ungrouped
+		}
+	}
+	return r.facets(ctx, vis, spec)
+}
+
 // ByIDs 按 id 批量取回**当前可见**的整行摘要（设计稿 §11.2 第 3 步）。
 //
 // 可见性谓词与列表逐字相同（visibleClause）：快照里的 id 可能已经不可见、可能已被删，

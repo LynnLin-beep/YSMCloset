@@ -132,6 +132,12 @@ func (m *fakeModel) summary(tags []domain.Tag) domain.ModelSummary {
 type fakeModels struct {
 	byID     map[domain.ModelID]*fakeModel
 	lastSpec *domain.SearchSpec
+	// lastReadSpec 是**最后一次进入模型仓储读路径**（SearchVisible / ListRepresentativeIDs /
+	// FacetsVisible）看到的 spec。
+	//
+	// 为什么不能只看 SearchVisible：代表 id 快照的未命中路径（设计稿 §11）已经不再调它了，
+	// 而"收敛开关/游标必须由 planner 写进解析产物再交给持久层"这条断言仍然要能观察。
+	lastRead *domain.SearchSpec
 	// nilGet 里的 ID 让 Get 返回 (nil, nil)：用来覆盖用例层对"端口违约"的防御
 	// （真实适配器不会这么干，但用例层不该因此解引用崩溃成 500）。
 	nilGet map[domain.ModelID]bool
@@ -153,9 +159,11 @@ type fakeModels struct {
 	// 供"命中路径与回源路径逐字段相等"这类用例使用；为假时仍走 searchMake 桩
 	// （既有用例只关心"回源几次、带没带跳过标志"）。
 	computeSearch bool
-	// repCalls / byIDsCalls 数快照构建与回表的次数：命中路径必须"不构建快照、只回表"。
-	repCalls   int
-	byIDsCalls int
+	// repCalls / byIDsCalls / facetsCalls 数快照构建、回表与"只算分面"的次数：
+	// 未命中路径 = 建一次快照 + 算一次分面 + 回表出页；命中路径 = 只回表。
+	repCalls    int
+	byIDsCalls  int
+	facetsCalls int
 	// repHook 在 ListRepresentativeIDs 真正开算之前调用（并发单飞用例要卡住领头者）。
 	repHook func()
 	// hiddenByID 让 ByIDs 对这些 id "取不回"：模拟快照建好后行被删/不可见，
@@ -192,6 +200,22 @@ func (f *fakeModels) setSearchMake(fn func(domain.SearchSpec) *domain.SearchResu
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searchMake = fn
+}
+
+// recordReadSpec 记录"最后一次进入模型仓储读路径"的 spec（调用方必须持有 mu）。
+func (f *fakeModels) recordReadSpec(spec domain.SearchSpec) {
+	got := spec
+	f.lastRead = &got
+}
+
+// readSpec 返回最后一次进入读路径的 spec（含 SearchVisible / ListRepresentativeIDs / FacetsVisible）。
+func (f *fakeModels) readSpec() (domain.SearchSpec, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lastRead == nil {
+		return domain.SearchSpec{}, false
+	}
+	return *f.lastRead, true
 }
 
 // setComputeSearch 让 SearchVisible 按登记的行**真算**结果（见字段注释）。
@@ -339,7 +363,9 @@ func (f *fakeModels) computeSearchVisible(vis domain.VisibilityFilter, spec doma
 			items = append(items, summary)
 		}
 	}
-	return &domain.SearchResult{Items: items, TotalEstimate: len(rows)}
+	// 分面与 FacetsVisible 返回**同一份**（fakeFacets）：未命中路径现在从 FacetsVisible 取分面、
+	// 关缓存实例从整查取分面，两边必须可比，否则等价性用例测的就不是同一件事。
+	return &domain.SearchResult{Items: items, TotalEstimate: len(rows), Facets: fakeFacets()}
 }
 
 // add 登记一个版本行；groupID 为空表示它就是自己一组。
@@ -470,6 +496,7 @@ func (f *fakeModels) SearchVisible(ctx context.Context, vis domain.VisibilityFil
 	f.mu.Lock()
 	got := spec
 	f.lastSpec = &got
+	f.recordReadSpec(spec)
 	f.searchCalls++
 	f.searchSpecs = append(f.searchSpecs, spec)
 	hook, make_, compute := f.searchHook, f.searchMake, f.computeSearch
@@ -503,6 +530,7 @@ func (f *fakeModels) SearchVisible(ctx context.Context, vis domain.VisibilityFil
 func (f *fakeModels) ListRepresentativeIDs(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) ([]domain.ModelID, []int32, []int64, error) {
 	f.mu.Lock()
 	f.repCalls++
+	f.recordReadSpec(spec)
 	hook := f.repHook
 	f.mu.Unlock()
 	if hook != nil {
@@ -519,6 +547,34 @@ func (f *fakeModels) ListRepresentativeIDs(ctx context.Context, vis domain.Visib
 		ids[i], counts[i], micros[i] = r.id, r.count, r.micros
 	}
 	return ids, counts, micros, nil
+}
+
+// facetsCallCount 返回"只算分面"这条端口被调用的次数。
+func (f *fakeModels) facetsCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.facetsCalls
+}
+
+// fakeFacets 是假件给出的**确定性分面**（与行数据无关，只用来区分"分面被算过"与"没算"）。
+//
+// 为什么用常量而不是从 byID 现算：本包的用例关心的是"分面是谁算的、有没有回填到响应"，
+// 而不是分面算法本身（那在适配器层有用例）。用常量还能让"未命中路径忘了调 FacetsVisible"
+// 立刻表现为"响应里分面为空"，从而被等价性用例抓住。
+func fakeFacets() domain.Facets {
+	return domain.Facets{
+		Author: []domain.FacetCount{{TagID: "tag-fake-author", Type: domain.TagAuthor, Name: "Fake Author", Count: 2}},
+		Custom: []domain.FacetCount{{TagID: "tag-fake-custom", Type: domain.TagCustom, Name: "Fake Custom", Count: 1}},
+	}
+}
+
+// FacetsVisible 复刻适配器契约（设计稿 §11.2 的未命中路径）：只算分面，不取列表、不数总数。
+func (f *fakeModels) FacetsVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (domain.Facets, error) {
+	f.mu.Lock()
+	f.facetsCalls++
+	f.recordReadSpec(spec)
+	f.mu.Unlock()
+	return fakeFacets(), nil
 }
 
 // ByIDs 复刻适配器契约（设计稿 §11.2 第 3 步）：只回**当前可见**的行，

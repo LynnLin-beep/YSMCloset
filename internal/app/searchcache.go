@@ -138,9 +138,9 @@ type cacheValue interface {
 // 并发模型：一把互斥锁保护"map + 链表 + 计数器"，**回源查询绝不在锁内执行**
 // （否则整个检索会被串成一列）。
 type lruCache[V cacheValue] struct {
-	mu       sync.Mutex
-	entries  map[searchCacheKey]*list.Element
-	lru      *list.List // 头部最新、尾部最旧
+	mu      sync.Mutex
+	entries map[searchCacheKey]*list.Element
+	lru     *list.List // 头部最新、尾部最旧
 
 	ttl        time.Duration
 	maxEntries int
@@ -539,7 +539,17 @@ func (a *App) searchWithCache(ctx context.Context, tx Tx, vis domain.VisibilityF
 	return a.searchLead(ctx, tx, vis, spec, key, call)
 }
 
-// searchLead 是单飞里的领头者：整查一次、构建两份缓存、把结果交给等待者。
+// searchLead 是单飞里的领头者：**先建快照，再用快照出页**，并把两份缓存交给等待者。
+//
+// 为什么不是"整查 + 额外建快照"（round18 的裁决）：那样做会把"收敛 + 排序 + 回表"付两遍——
+// 50k 实测 miss 从 647 ms 涨到 838 ms，多出来的正是 `ListRepresentativeIDs` 那一条（192 ms）。
+// 现在的顺序是：
+//
+//  1. ListRepresentativeIDs（一条聚合）→ 整份有序 id + 每行可见版本数；
+//  2. FacetsVisible（一条查询）        → 分面（它本来就要算一次）；
+//  3. pageFromSnapshot（ByIDs ≤51 行） → 本页的行，顺序与 versionCount 都来自快照。
+//
+// 总数 = len(ids)，**不再**发窗口计数/列表查询（SkipTotal/SkipFacets 那套在命中路径才用）。
 //
 // 用 defer 发布结果而不是在每条返回路径上各写一次：panic 传播时等待者必须被唤醒，
 // 否则它们会永久阻塞在一个已经不可能关闭的 channel 上（请求被取消只是其中一种运气）。
@@ -561,6 +571,36 @@ func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter
 		a.flight.finish(key, call, facetSnapshot{}, nil, err)
 	}()
 
+	now := a.clock.Now()
+	// 1) 快照。构建失败或"太大不值得存"时返回 nil，退路见函数末尾。
+	if snap = a.buildIDSnapshot(ctx, tx, vis, spec, now); snap != nil {
+		// 2) 分面单独查：它与列表无关，未命中该付就付；命中路径则完全不发（§10 的缓存）。
+		facets, ferr := tx.Models().FacetsVisible(ctx, vis, spec)
+		if ferr != nil {
+			return searchOutcome{}, ferr
+		}
+		fac = facetSnapshot{total: len(snap.ids), facets: facets, storedAt: now}
+
+		// 3) 用快照出页：定位下标（§11.3 的 offset 提示 + (updatedAt,id) 核对）→ 切首页窗口 → 回表。
+		page, hit, herr := a.pageFromSnapshot(ctx, tx, vis, spec, fac, *snap)
+		if herr != nil {
+			return searchOutcome{}, herr
+		}
+		if hit {
+			// 两份缓存**一起**发布，且都在快照**可用之后**：若先写分面再建快照，中间的窗口里
+			// 并发请求会"分面命中、快照未就绪"→ 各自退回只查列表（实测 10 并发首请求因此
+			// 变成 10 次列表查询），单飞就漏了。
+			a.snapshots.store(key, *snap)
+			a.cache.store(key, fac)
+			published = true
+			return page, nil
+		}
+		// 同一事务里聚合与回表对不上（数据源被改坏/端口违约）：不缓存这份快照，退回整查。
+		// 正确性优先——宁可多付一次整查，也不把一份对不上的快照发出去。
+		a.log.Debug("search: snapshot page mismatch on miss; falling back to full query")
+	}
+
+	// 退路：快照建不出来（超过预算/查询失败）或对不上时，整查一次（§10 的老路径）。
 	res, err := tx.Models().SearchVisible(ctx, vis, spec)
 	if err != nil {
 		return searchOutcome{}, err
@@ -569,42 +609,26 @@ func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter
 	if res == nil {
 		res = &domain.SearchResult{}
 	}
-	now := a.clock.Now()
 	fac = facetSnapshot{total: res.TotalEstimate, facets: res.Facets, storedAt: now}
-
-	// 代表 id 快照（§11.2）：构建失败或不值得存（太大/口径对不上）都不影响本次响应——
-	// 缓存只是加速手段，下一次请求自然会退回 §10 的路径。
-	start := noSnapshotStart
-	if snap = a.buildIDSnapshot(ctx, tx, vis, spec, res.TotalEstimate, now); snap != nil {
-		a.snapshots.store(key, *snap)
-		// §11.3：整查之后**顺带**算出本页首行的下标（同一次遍历，不额外查询）。
-		start = snap.locate(spec.After)
-	}
-	// 两份缓存**一起**发布，且都要晚于快照构建：若先写分面再建快照，中间的窗口里
-	// 并发请求会"分面命中、快照未就绪"→ 各自退回只查列表（实测 10 并发首请求因此
-	// 变成 10 次列表查询），单飞就漏了。顺序写对之后，同键并发要么都等领头者，
-	// 要么都命中同一份快照。
 	a.cache.store(key, fac)
 	published = true
-	return searchOutcome{res: res, start: start}, nil
+	return searchOutcome{res: res, start: noSnapshotStart}, nil
 }
 
 // buildIDSnapshot 构建代表 id 快照；返回 nil 表示"这一份不存"（不是错误）。
 //
-// 不存的三种情况（都写在这里，避免"什么时候没缓存"散落到调用点）：
-//   - 查询失败：本请求已经拿到完整结果，快照是纯加速，失败不该冒泡；
-//   - 被 limit 截断：半个列表会让 TotalEstimate 变成截断值（比不缓存更糟）；
-//   - 与整查总数不一致：说明两条路径的口径分叉了（bug），宁可不缓存也不要存一份
-//     与响应自相矛盾的快照。
+// 不存的两种情况：
+//   - 查询失败：本请求可以退回整查（见 searchLead 的退路），快照是纯加速，失败不该冒泡；
+//   - 被 limit 截断：半个列表会让 TotalEstimate（= len(ids)）变成截断值，比不缓存更糟。
+//
+// 空结果**要存**：`kw_no_hit` 这类查询在 50k 上是"每次都整表扫一遍分面/计数"的重活，
+// 存一份空快照后，后续命中只需要一次内存查表 + 空页（total=0）。
 func (a *App) buildIDSnapshot(ctx context.Context, tx Tx, vis domain.VisibilityFilter, spec domain.SearchSpec,
-	wantTotal int, now time.Time) *idSnapshot {
+	now time.Time) *idSnapshot {
 	limit := snapshotQueryLimit(a.cfg.IdSnapshotMaxBytes)
 	ids, counts, micros, err := tx.Models().ListRepresentativeIDs(ctx, vis, spec, limit)
 	if err != nil {
 		a.log.Debug("search: id snapshot build failed", "err", err)
-		return nil
-	}
-	if len(ids) == 0 {
 		return nil
 	}
 	if limit > 0 && len(ids) >= limit {
@@ -612,10 +636,11 @@ func (a *App) buildIDSnapshot(ctx context.Context, tx Tx, vis domain.VisibilityF
 			"ids", len(ids), "limit", limit, "maxBytes", a.cfg.IdSnapshotMaxBytes)
 		return nil
 	}
-	if len(ids) != wantTotal || len(counts) != len(ids) || len(micros) != len(ids) {
-		a.log.Debug("search: id snapshot refused (caliber mismatch)",
-			"ids", len(ids), "total", wantTotal,
-			"counts", len(counts), "micros", len(micros))
+	// 三个切片必须一一对齐：错位会让 versionCount/游标定位取到别人的行。
+	// 这是端口违约的自检，不是业务分支（适配器永远等长返回）。
+	if len(counts) != len(ids) || len(micros) != len(ids) {
+		a.log.Debug("search: id snapshot refused (ragged slices)",
+			"ids", len(ids), "counts", len(counts), "micros", len(micros))
 		return nil
 	}
 	return &idSnapshot{ids: ids, counts: counts, micros: micros, storedAt: now}
