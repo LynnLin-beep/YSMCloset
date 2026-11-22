@@ -164,6 +164,10 @@ func runMeasure(ctx context.Context, args []string) error {
 	fmt.Printf("库=%s 数据集：模型 %d，分组 %d 组/%d 个已分组模型；模式=%s；路径=%s\n",
 		o.dbName, meta.Models, meta.Groups, meta.GroupedModels, modeLabel(*grouped), perfPathLabel(*viaApp))
 	if *viaApp {
+		sh, sm, se, sb := appRunner.SnapshotStats()
+		fmt.Printf("快照缓存（app 层，代表 id）：起始 hits=%d misses=%d evictions=%d bytes=%d\n", sh, sm, se, sb)
+	}
+	if *viaApp {
 		hits, misses, evictions, bytes := appRunner.CacheStats()
 		fmt.Printf("缓存（app 层）：TTL=%s 生效；起始 hits=%d misses=%d evictions=%d bytes=%d\n",
 			envCacheTTL(), hits, misses, evictions, bytes)
@@ -182,18 +186,21 @@ func runMeasure(ctx context.Context, args []string) error {
 	summaries := make([]perf.Summary, 0, len(cases))
 	samples := map[string][]float64{}
 	cacheDeltas := map[string]map[string]int64{}
+	snapDeltas := map[string]map[string]int64{}
 	started := time.Now()
 	for _, c := range cases {
 		if appRunner != nil && c.Kind == perf.KindResolveOnly {
 			continue // app 层没有「只做可见性解析」的入口，跳过（不参与判定）
 		}
 		var (
-			s              perf.Summary
-			per            []float64
-			h0, m0, e0, b0 int64
+			s                  perf.Summary
+			per                []float64
+			h0, m0, e0, b0     int64
+			sh0, sm0, se0, sb0 int64
 		)
 		if appRunner != nil {
 			h0, m0, e0, b0 = appRunner.CacheStats()
+			sh0, sm0, se0, sb0 = appRunner.SnapshotStats()
 		}
 		if appRunner != nil {
 			s, per, err = appRunner.Run(ctx, c, *conc, *iterations)
@@ -209,11 +216,15 @@ func runMeasure(ctx context.Context, args []string) error {
 		}
 		if appRunner != nil {
 			h1, m1, e1, b1 := appRunner.CacheStats()
+			sh1, sm1, se1, sb1 := appRunner.SnapshotStats()
 			cacheDeltas[c.Name] = map[string]int64{
 				"hits": h1 - h0, "misses": m1 - m0, "evictions": e1 - e0, "bytes": b1 - b0,
 			}
-			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f  cache(hits=%d misses=%d)\n",
-				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS, h1-h0, m1-m0)
+			snapDeltas[c.Name] = map[string]int64{
+				"hits": sh1 - sh0, "misses": sm1 - sm0, "evictions": se1 - se0, "bytes": sb1 - sb0,
+			}
+			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f  facet(hits=%d misses=%d) snap(hits=%d misses=%d)\n",
+				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS, h1-h0, m1-m0, sh1-sh0, sm1-sm0)
 		} else {
 			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f\n",
 				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS)
@@ -223,7 +234,8 @@ func runMeasure(ctx context.Context, args []string) error {
 	fmt.Printf("\n并发=%d 迭代=%d 用时=%.1fs\n", *conc, *iterations, time.Since(started).Seconds())
 	printTable(os.Stdout, summaries)
 	if appRunner != nil {
-		printCacheTable(os.Stdout, cases, cacheDeltas)
+		printCacheTable(os.Stdout, "分面/总数缓存（§10）", cases, cacheDeltas)
+		printCacheTable(os.Stdout, "代表 id 快照缓存（§11）", cases, snapDeltas)
 	}
 	fmt.Printf("\n最差 p95：%s = %.1f ms（阈值 %.0f ms）\n", worst.Case, worst.P95ms, worst.TargetMS)
 	if len(failed) == 0 {
@@ -250,6 +262,9 @@ func runMeasure(ctx context.Context, args []string) error {
 			hits, misses, evictions, bytes := appRunner.CacheStats()
 			report["cache"] = map[string]int64{"hits": hits, "misses": misses, "evictions": evictions, "bytes": bytes}
 			report["cachePerCase"] = cacheDeltas
+			sh, sm, se, sb := appRunner.SnapshotStats()
+			report["snapshot"] = map[string]int64{"hits": sh, "misses": sm, "evictions": se, "bytes": sb}
+			report["snapshotPerCase"] = snapDeltas
 		}
 		if *dumpSamples {
 			report["samples"] = samples
@@ -300,8 +315,8 @@ func envCacheTTL() string {
 }
 
 // printCacheTable 打印每个用例的缓存命中/未命中（块 3 的命中率证据）。
-func printCacheTable(w *os.File, cases []perf.Case, deltas map[string]map[string]int64) {
-	fmt.Fprintf(w, "\n| 用例 | hits | misses | 命中率 |\n|---|---:|---:|---:|\n")
+func printCacheTable(w *os.File, title string, cases []perf.Case, deltas map[string]map[string]int64) {
+	fmt.Fprintf(w, "\n%s\n\n| 用例 | hits | misses | 命中率 |\n|---|---:|---:|---:|\n", title)
 	for _, c := range cases {
 		d, ok := deltas[c.Name]
 		if !ok {

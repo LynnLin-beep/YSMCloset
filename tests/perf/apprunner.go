@@ -262,3 +262,11 @@ func (r *AppRunner) Probe(ctx context.Context, c Case) (ProbeResult, error) {
 	}
 	return out, nil
 }
+
+// SnapshotStats 透出 app 层的**代表 id 快照**缓存计数（设计稿 §11，与分面/总数缓存分开计数）。
+func (r *AppRunner) SnapshotStats() (hits, misses, evictions, bytes int64) {
+	if r.App == nil {
+		return 0, 0, 0, 0
+	}
+	return r.App.SnapshotStats()
+}
