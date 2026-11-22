@@ -188,8 +188,8 @@ func TestIDSnapshotConfigDefaults(t *testing.T) {
 	if defaults.IdSnapshotSize != 8 {
 		t.Fatalf("IdSnapshotSize = %d, want 8（设计稿 §11.1）", defaults.IdSnapshotSize)
 	}
-	if defaults.IdSnapshotMaxBytes != 4<<20 {
-		t.Fatalf("IdSnapshotMaxBytes = %d, want 4 MiB（设计稿 §11.1）", defaults.IdSnapshotMaxBytes)
+	if defaults.IdSnapshotMaxBytes != 16<<20 {
+		t.Fatalf("IdSnapshotMaxBytes = %d, want 16 MiB（设计稿 §11.1；实测 8 份 25k 组 ≈ 10.3 MiB）", defaults.IdSnapshotMaxBytes)
 	}
 	// 与 §10 的预算相互独立：改其中一边不得影响另一边。
 	if defaults.IdSnapshotMaxBytes == defaults.CacheMaxBytes {

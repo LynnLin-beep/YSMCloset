@@ -886,8 +886,12 @@ func TestSearchSnapshotTooLargeKeepsSection10Hit(t *testing.T) {
 	}
 }
 
-// TestIDSnapshotByteBudget 是 §11.5 的内存项：8 份 25k 组的快照必须收敛到
-// IdSnapshotMaxBytes 之内（默认 4 MiB），且实测单份字节数要打印出来供报告引用。
+// TestIDSnapshotByteBudget 是 §11.5 的内存项：默认预算（16 MiB）必须**真装得下**
+// IdSnapshotSize 份（8 份）25k 组的快照，同时条数上限与字节上限都要各自生效。
+//
+// 为什么强调"真装得下"：4 MiB 时实测 8 份装不下（单份 1318 KiB × 8 ≈ 10.3 MiB），
+// 于是"8 份 / 4 MiB"这条默认值自相矛盾——热门组合一轮转就互相淘汰，退回 §10 的水位。
+// 这里把两个上限分开钉：条数上限用第 9 份触发，字节上限用一份更小的预算触发。
 func TestIDSnapshotByteBudget(t *testing.T) {
 	cfg := DefaultConfig()
 	c := newIDCache(cfg)
@@ -906,27 +910,45 @@ func TestIDSnapshotByteBudget(t *testing.T) {
 		snap.counts[i] = 1
 	}
 	per := snap.sizeOf()
-	t.Logf("单份 25k 组快照估算 %d KiB（预算 %d KiB）", per/1024, cfg.IdSnapshotMaxBytes/1024)
+	t.Logf("单份 25k 组快照估算 %d KiB；8 份 ≈ %d KiB，预算 %d KiB",
+		per/1024, 8*per/1024, cfg.IdSnapshotMaxBytes/1024)
 
-	for i := 0; i < 8; i++ {
+	// 1) 条数上限 8 份全部装得下（字节预算不提前淘汰）。
+	for i := 0; i < cfg.IdSnapshotSize; i++ {
 		c.store(searchCacheKey{byte(i)}, snap)
+	}
+	if n := len(c.entries); n != cfg.IdSnapshotSize {
+		t.Fatalf("装下 %d 份, want %d（单份 %d KiB，预算 %d KiB）——默认值自相矛盾",
+			n, cfg.IdSnapshotSize, per/1024, cfg.IdSnapshotMaxBytes/1024)
 	}
 	_, _, evictions, bytes := c.stats()
 	if bytes > cfg.IdSnapshotMaxBytes {
 		t.Fatalf("占用 %d > 预算 %d", bytes, cfg.IdSnapshotMaxBytes)
 	}
-	if evictions == 0 {
-		t.Fatalf("evictions = 0：8 份 %d KiB 的快照不可能都装进 %d KiB 预算",
-			per/1024, cfg.IdSnapshotMaxBytes/1024)
+	if evictions != 0 {
+		t.Fatalf("evictions = %d, want 0（8 份应当都放得下）", evictions)
 	}
-	// 条数上限同样要生效（IdSnapshotSize 默认 8）。
-	if n := len(c.entries); n > cfg.IdSnapshotSize {
-		t.Fatalf("快照份数 = %d > IdSnapshotSize %d", n, cfg.IdSnapshotSize)
+
+	// 2) 条数上限：第 9 份挤掉最旧的一份。
+	c.store(searchCacheKey{99}, snap)
+	_, _, evictions, _ = c.stats()
+	if evictions != 1 {
+		t.Fatalf("evictions = %d, want 1（条数上限 %d）", evictions, cfg.IdSnapshotSize)
+	}
+	if n := len(c.entries); n != cfg.IdSnapshotSize {
+		t.Fatalf("快照份数 = %d, want %d", n, cfg.IdSnapshotSize)
+	}
+
+	// 3) 字节上限独立生效：预算只够一份半时，第二份必须挤掉第一份。
+	tight := DefaultConfig()
+	tight.IdSnapshotMaxBytes = per + per/2
+	c2 := newIDCache(tight)
+	c2.store(searchCacheKey{1}, snap)
+	c2.store(searchCacheKey{2}, snap)
+	if _, _, ev, got := c2.stats(); ev == 0 || got > tight.IdSnapshotMaxBytes {
+		t.Fatalf("字节预算没生效: bytes=%d 预算=%d evictions=%d", got, tight.IdSnapshotMaxBytes, ev)
 	}
 }
-
-// TestSearchSnapshotUngrouped 钉住快照在**逐版本模式**（?grouped=false）下同样成立：
-// 一份快照存的是"一行一个版本"，versionCount 恒 1，命中路径同样只回表。
 //
 // 为什么两种模式都要覆盖：快照的键含 Ungrouped（两种模式是不同的集合），
 // 而 ListRepresentativeIDs 在两条分支上是**两份 SQL**（收敛聚合 vs 逐版本），

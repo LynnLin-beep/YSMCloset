@@ -43,13 +43,15 @@ const (
 	// defaultIDSnapshotEntries 是代表 id 快照的条数上限（8 份，§11.1）。
 	// 快照按"可见集签名 + 筛选组合"分键，热门浏览通常只有个位数组合。
 	defaultIDSnapshotEntries = 8
-	// defaultIDSnapshotMaxBytes 是代表 id 快照的字节预算（4 MiB，§11.1）。
+	// defaultIDSnapshotMaxBytes 是代表 id 快照的字节预算（16 MiB，§11.1）。
 	//
-	// 实测口径（见 round17-b 报告）：一份 25k 组的快照 ≈ 1.3 MiB（26 字符的 id），
-	// 因此 4 MiB 大约装得下 3 份 25k 组的快照；更大的库或更多热门组合请调
-	// YMM_ID_SNAPSHOT_MAX_BYTES。取小值是刻意的：快照只是加速手段，装不下就淘汰，
-	// 淘汰后自动退回 §10 的命中路径（只查列表），不会给出错误结果。
-	defaultIDSnapshotMaxBytes int64 = 4 << 20
+	// 实测口径（见 round17-b 报告 §4）：一份 25k 组的快照 ≈ 1318 KiB（26 字符的 id），
+	// 8 份 ≈ 10.3 MiB。预算取 16 MiB 是为了让**条数上限 8 与字节上限同时可达**：
+	// 4 MiB 只装得下 3 份，等于把 §11.1 写的"8 份"悄悄降级，热门筛选组合一轮转就互相淘汰、
+	// 退回 §10 的命中路径（不算错，只是白做了 §11）。
+	// 装不下的库/组合数照样按 LRU 淘汰，淘汰后退回 §10，不会给出错误结果。
+	// 更大规模（>30k 组）或更多热门组合请调 YMM_ID_SNAPSHOT_MAX_BYTES。
+	defaultIDSnapshotMaxBytes int64 = 16 << 20
 )
 
 // searchCacheKey 是缓存键：sha256 摘要定长、可直接做 map 键，也不泄露组/用户 ID。
@@ -180,7 +182,7 @@ func newSearchCache(cfg Config) *searchCache {
 		func(s facetSnapshot) int64 { return snapshotBytes(s.facets) })
 }
 
-// newIDCache 构造「代表 id 快照」缓存（容量独立：§11.1 要求单列 8 份 / 4 MiB）。
+// newIDCache 构造「代表 id 快照」缓存（容量独立：§11.1 要求单列 8 份 / 16 MiB）。
 func newIDCache(cfg Config) *idCache {
 	return newLRU(cfg.CacheTTL, cfg.IdSnapshotSize, cfg.IdSnapshotMaxBytes,
 		func(s idSnapshot) int64 { return s.sizeOf() })
