@@ -8,6 +8,7 @@ package parity
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,38 +29,53 @@ import (
 )
 
 // backend 是一个已打开、已迁移、空的存储实现。
+//
+// raw 是**同一库的直连**（不经适配器）：组标签索引（model_group_tags）是内部派生表，
+// 没有端口 API，而 parity 要求"两后端的索引快照逐条相等"，只能在 SQL 层读。
+// 用直连而不是给端口加测试专用方法，是为了不让测试需要的东西长进生产接口。
 type backend struct {
 	name  string
 	store app.Store
+	raw   *sql.DB
 }
 
 // openBackends 返回可用的后端列表；MariaDB 不可用时**失败**而不是跳过，
 // 否则「等价性」在最需要它的机器上会静默消失。
 func openBackends(t *testing.T) []backend {
 	t.Helper()
-	out := []backend{{name: "sqlite", store: openSQLite(t)}}
-	out = append(out, backend{name: "mariadb", store: openMariaDB(t)})
-	return out
+	return []backend{openSQLiteBackend(t), openMariaDBBackend(t)}
 }
 
-func openSQLite(t *testing.T) app.Store {
+func openSQLiteBackend(t *testing.T) backend {
 	t.Helper()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "parity.db"))
+	path := filepath.Join(t.TempDir(), "parity.db")
+	db, err := sqlite.Open(path)
 	if err != nil {
 		t.Fatalf("sqlite open: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return db
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sqlite raw open: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	return backend{name: "sqlite", store: db, raw: raw}
 }
 
-func openMariaDB(t *testing.T) app.Store {
+func openMariaDBBackend(t *testing.T) backend {
 	t.Helper()
-	db, err := mariadb.Open(testdb.Create(t))
+	dsn := testdb.Create(t)
+	db, err := mariadb.Open(dsn)
 	if err != nil {
 		t.Fatalf("mariadb open: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return db
+	raw, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatalf("mariadb raw open: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	return backend{name: "mariadb", store: db, raw: raw}
 }
 
 // replaceDBName 把 DSN 里的库名替换成 name。
@@ -1010,8 +1026,8 @@ func containsErr(err, target error) bool {
 // TestScenarioHasExpectedSemantics 用**独立于实现**的期望值锚定语义，
 // 防止「两个后端都算错成一样」的假通过（等价性本身不能证明正确性）。
 func TestScenarioHasExpectedSemantics(t *testing.T) {
-	store := openSQLite(t)
-	s := runScenario(t, store)
+	b := openSQLiteBackend(t)
+	s := runScenario(t, b.store)
 
 	// 收敛后可见 8 行（每"组"一行，不是每个版本一行）：
 	//   miku / luka / fox / 初音 各 1（各自成组）
@@ -2118,4 +2134,121 @@ func TestGroupListHidesEmptyGroupsParity(t *testing.T) {
 		bj, _ := json.Marshal(snaps["mariadb"])
 		t.Fatalf("空组可见性两端不一致：\n sqlite  = %s\n mariadb = %s", aj, bj)
 	}
+}
+
+// ---- 组标签索引（model_group_tags）的 parity ----------------------------
+
+// TestGroupTagIndexParity 钉住「组级标签索引」这个**内部派生表**在两个后端上逐条相同，
+// 并且各自等于由 model_tags 现算的组标签集（防漂移）。
+//
+// 为什么 parity 要管一张内部表：分组/标签的每条写路径（PatchMetadata、AssignGroup、
+// AssignMembers、Tags.Merge/Delete）都会重算它；两套适配器各自实现一遍这两条 SQL，
+// "结果一致"不能靠读代码相信——一旦某一边的组键表达式或并集语义写错，表现只是
+// 分面数字不同，而且只在某些数据形状下出现。索引是分面/联想的唯一输入，所以它就是
+// 两个后端"分面为什么相等"的物证。
+//
+// 同时断言"索引 == 现算集合"：这是防漂移的核心不变量（写路径漏维护会在这里红）。
+func TestGroupTagIndexParity(t *testing.T) {
+	backends := openBackends(t)
+	if len(backends) != 2 {
+		t.Fatalf("expected sqlite and mariadb backends, got %d", len(backends))
+	}
+	snaps := map[string][]string{}
+	derived := map[string][]string{}
+	for _, b := range backends {
+		// 同一批操作：seedAll + 场景里的分组/加删标签/拆分并入/标签合并删除。
+		runScenario(t, b.store)
+		snaps[b.name] = groupTagSnapshot(t, b.raw)
+		derived[b.name] = derivedGroupTagSnapshot(t, b.raw, b.name)
+	}
+
+	// 防止空转：场景必须真的造出组标签（否则"两边都空"会假通过）。
+	if len(snaps["sqlite"]) == 0 {
+		t.Fatal("model_group_tags 快照为空：场景没有造出任何组标签，断言会空转")
+	}
+	if !reflect.DeepEqual(snaps["sqlite"], snaps["mariadb"]) {
+		t.Fatalf("两后端的 model_group_tags 快照不等：\n sqlite  = %v\n mariadb = %v",
+			snaps["sqlite"], snaps["mariadb"])
+	}
+	for _, b := range backends {
+		if !reflect.DeepEqual(snaps[b.name], derived[b.name]) {
+			t.Fatalf("%s: model_group_tags 与现算集合不等（写路径漏维护？）：\n index   = %v\n derived = %v",
+				b.name, snaps[b.name], derived[b.name])
+		}
+	}
+	// 两种键都必须出现：有组（group_id）与未分组（model:<id>）——同一张表覆盖两种收敛键
+	// 是这张索引的设计前提（group_key 而不是 group_id）。
+	var hasGroupKey, hasModelKey bool
+	for _, row := range snaps["sqlite"] {
+		key, _, _ := strings.Cut(row, "\x00")
+		if strings.HasPrefix(key, "model:") {
+			hasModelKey = true
+		} else {
+			hasGroupKey = true
+		}
+	}
+	if !hasGroupKey || !hasModelKey {
+		t.Fatalf("索引快照没有同时覆盖有组与未分组两种键（hasGroupKey=%t hasModelKey=%t）：%v",
+			hasGroupKey, hasModelKey, snaps["sqlite"])
+	}
+}
+
+// groupTagSnapshot 读出 model_group_tags 的全部 (组键, 标签) 对（按组键、标签排序）。
+func groupTagSnapshot(t *testing.T, raw *sql.DB) []string {
+	t.Helper()
+	rows, err := raw.Query(`SELECT group_key, tag_id FROM model_group_tags ORDER BY group_key ASC, tag_id ASC`)
+	if err != nil {
+		t.Fatalf("read model_group_tags: %v", err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var key, tag string
+		if err := rows.Scan(&key, &tag); err != nil {
+			t.Fatalf("scan model_group_tags: %v", err)
+		}
+		out = append(out, key+"\x00"+tag)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate model_group_tags: %v", err)
+	}
+	return out
+}
+
+// derivedGroupTagSnapshot 由 model_tags 现算「每组应有的标签集」。
+//
+// 组键表达式在测试里**按方言各写一份**（这是 parity 的本意：独立于实现的第二份文本）：
+// MariaDB 用 CONCAT('model:', id)，SQLite 用 'model:' || id。
+func derivedGroupTagSnapshot(t *testing.T, raw *sql.DB, backend string) []string {
+	t.Helper()
+	var query string
+	switch backend {
+	case "sqlite":
+		query = `SELECT DISTINCT COALESCE(m.group_id, 'model:' || m.id), mt.tag_id
+		           FROM model_tags mt JOIN models m ON m.id = mt.model_id
+		          ORDER BY 1 ASC, 2 ASC`
+	case "mariadb":
+		query = `SELECT DISTINCT COALESCE(m.group_id, CONCAT('model:', m.id)), mt.tag_id
+		           FROM model_tags mt JOIN models m ON m.id = mt.model_id
+		          ORDER BY 1 ASC, 2 ASC`
+	default:
+		t.Fatalf("unknown backend %q", backend)
+	}
+	rows, err := raw.Query(query)
+	if err != nil {
+		t.Fatalf("%s: derive group tags: %v", backend, err)
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var key, tag string
+		if err := rows.Scan(&key, &tag); err != nil {
+			t.Fatalf("%s: scan derived group tags: %v", backend, err)
+		}
+		out = append(out, key+"\x00"+tag)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("%s: iterate derived group tags: %v", backend, err)
+	}
+	return out
 }

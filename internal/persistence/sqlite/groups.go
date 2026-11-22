@@ -176,6 +176,11 @@ func (r *groupRepo) Rename(ctx context.Context, id domain.ModelGroupID, title st
 // 逐条 UPDATE 而不是一条 IN：一是要按模型报 ErrNotFound（端口要求"不静默忽略"），
 // 二是保持与 ingest 的单行写入同形，锁粒度一致。
 //
+// 这里是 models.group_id 的**第二个写入口**（另一个是 Models().AssignGroup）：管理端的
+// 拆分/并入直接改归属，不经过 AssignGroup。组标签索引（model_group_tags）是 group_id
+// 的派生数据，因此这里必须同样维护——按旧/新两个组键重算，否则旧组会留下不存在的标签、
+// 新组会缺标签，而分面只是安静地给出错误数字（见 group_tags.go 顶部）。
+//
 // now 不写入：成员调整只改 models 的两列，组没有 updated_at（ADR 0003 §3）。
 func (r *groupRepo) AssignMembers(ctx context.Context, groupID domain.ModelGroupID, modelIDs []domain.ModelID, locked bool, now time.Time) error {
 	if len(modelIDs) == 0 {
@@ -195,6 +200,12 @@ func (r *groupRepo) AssignMembers(ctx context.Context, groupID domain.ModelGroup
 		group = string(groupID)
 	}
 	for _, id := range modelIDs {
+		// 旧组键先读（用与收敛同一个表达式）：归属变化后旧组少了一个成员，
+		// 它可能因此不再持有某个标签。
+		oldKey, err := groupTagModelKey(ctx, r.q, id)
+		if err != nil {
+			return err
+		}
 		res, err := r.q.ExecContext(ctx,
 			`UPDATE models SET group_id = ?, group_locked = ? WHERE id = ?`, group, lockedFlag, id)
 		if err != nil {
@@ -202,6 +213,15 @@ func (r *groupRepo) AssignMembers(ctx context.Context, groupID domain.ModelGroup
 		}
 		if n, err := res.RowsAffected(); err == nil && n == 0 {
 			return domain.ErrNotFound
+		}
+		// 新组键读回（不按参数推算：groupID 为空时新键是 model:<id>，
+		// 只有同一个表达式能给出与读路径逐字节相同的键）。
+		newKey, err := groupTagModelKey(ctx, r.q, id)
+		if err != nil {
+			return err
+		}
+		if err := recomputeGroupTagsAfterGroupChange(ctx, r.q, oldKey, newKey); err != nil {
+			return err
 		}
 	}
 	return nil

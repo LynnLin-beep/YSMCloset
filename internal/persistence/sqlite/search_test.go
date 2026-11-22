@@ -471,7 +471,7 @@ func (f *suggestGroupFixture) suggestMode(t *testing.T, prefix string, grouped b
 			t.Fatalf("unexpected Tx implementation %T", atx)
 		}
 		var err error
-		out, err = (&modelRepo{q: sqltx.q}).suggestVisible(ctx, f.vis(), prefix, nil, 10, grouped)
+		out, err = (&modelRepo{q: sqltx.q}).suggestVisible(ctx, f.vis(), prefix, nil, 10, grouped, grouped, nil)
 		return err
 	})
 	if err != nil {
@@ -846,9 +846,9 @@ func (q *recordingQuerier) countMatching(fragment string) int {
 // "按组计数"与"按版本计数"逐字节相同，只有 SQL 形状能区分）：
 //
 //   - 无组库：联想不做任何分组聚合（探测 1 次 → 逐版本可见集 + COUNT(*)），
-//     不白付一次全量聚合；
-//   - 有组库：联想按**组键**去重（COUNT(DISTINCT gk)），且**不需要**收敛派生表
-//     ——统计对象是未收敛的可见集（round 13 的口径，见 suggestVisible 的注释）。
+//     不白付一次全量聚合，也不碰组标签索引；
+//   - 有组库：联想在**收敛后的组键集合**上 JOIN model_group_tags 计数
+//     （round 13-A2 的实现；去重成本在写入侧，见 group_tags.go）。
 //
 // 为什么值得一条用例：这条探测是联想的**唯一**性能裁决（T11 的结论：无组时收敛是
 // 恒等变换但代价不是），退回去只会表现为"某个库上联想慢"，用例看不出症状。
@@ -893,20 +893,33 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 		if got := rec.countMatching(distinctMarker); got != 0 {
 			t.Fatalf("distinct-group suggest queries = %d, want 0 on an un-grouped db", got)
 		}
+		// 空组库不碰组标签索引：每行自成一组，数 model_tags 就够了。
+		if got := rec.countMatching(`model_group_tags`); got != 0 {
+			t.Fatalf("group-tag-index queries = %d, want 0 on an un-grouped db", got)
+		}
 	})
 
-	t.Run("有组库：按组键去重", func(t *testing.T) {
+	t.Run("有组库：查组标签索引", func(t *testing.T) {
 		f := newSuggestGroupFixture(t)
 		rec := run(t, f.db, "mul")
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1", got)
 		}
-		if got := rec.countMatching(distinctMarker); got != 1 {
-			t.Fatalf("distinct-group suggest queries = %d, want 1 (按组计数)", got)
+		// 计数口径：收敛后的组键集合 JOIN model_group_tags，COUNT(*) 就是组数。
+		if got := rec.countMatching(`model_group_tags`); got != 1 {
+			t.Fatalf("group-tag-index suggest queries = %d, want 1 (按组计数走索引)", got)
 		}
-		// 统计对象是未收敛集合：联想**不该**再收敛一遍（多付一次全量聚合）。
-		if got := rec.countMatching(groupMarker); got != 0 {
-			t.Fatalf("collapsed suggest queries = %d, want 0 (统计输入是未收敛集合)", got)
+		if got := rec.countMatching(groupMarker); got != 1 {
+			t.Fatalf("collapsed suggest queries = %d, want 1 (统计输入是收敛后的组键集合)", got)
+		}
+		// 这个 fixture 没有"组内不可见成员"，H 为空 ⇒ 只需要一段索引聚合（
+		// 有 H 时才是"索引 + 逐版本精确"两段，见 TestGroupTagIndexSkipsInvisibleVersions）。
+		if got := rec.countMatching(`UNION ALL`); got != 0 {
+			t.Fatalf("union queries = %d, want 0（没有不可见成员时不该多付修正段）", got)
+		}
+		// 不该再出现"整份未收敛可见集现算"的旧形状。
+		if got := rec.countMatching(`mt.model_id IN (SELECT v.id`); got != 0 {
+			t.Fatalf("exact-only suggest queries = %d, want 0（旧口径已被索引+修正替代）", got)
 		}
 	})
 }
@@ -916,8 +929,9 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 //
 //   - 无组库 + 默认模式 → 探测恰好 1 次，且 1+5+1=7 条派生表都**不含**分组聚合、
 //     也不含 DISTINCT 组键（跳过收敛与去重：此时"组数"就是"行数"）；
-//   - 有组库 + 默认模式 → 探测仍恰好 1 次：列表与总数照旧收敛（2 条分组聚合），
-//     分面改成在未收敛集合上 `COUNT(DISTINCT 组键)`（5 条，每类型一条）；
+//   - 有组库 + 默认模式 → 探测仍恰好 1 次：列表、总数与五个分面都用**收敛后的组键集合**
+//     （7 条分组聚合），分面/联想的计数由 model_group_tags 的 JOIN 给出（5 条），
+//     不再现算 `COUNT(DISTINCT 组键)`；
 //   - `Ungrouped=true` → **不探测**（与 MariaDB 同形：这条旧快路径不需要知道库里有组）。
 //
 // 为什么条数与 MariaDB 不同：SQLite 的分面是"每个类型一条查询"（5 条，
@@ -928,11 +942,12 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 		probeMarker    = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
 		groupMarker    = `GROUP BY v.gk`
 		distinctMarker = `COUNT(DISTINCT v.gk)`
+		indexMarker    = `model_group_tags`
 		ungroupedShape = `1 AS version_count`
 		// 默认模式的派生表条数：列表 1 + 分面 5 + 总数 1，以及按组收敛/按组键去重各几条。
 		wantShapedQueries   = 7
-		wantCollapsedGroups = 2 // 列表 + 总数
-		wantDistinctKeys    = 5 // 五个分面各一条
+		wantCollapsedGroups = 7 // 列表 + 总数 + 五个分面（每类型一条）
+		wantIndexedQueries  = 5 // 五个分面各一条
 	)
 
 	run := func(t *testing.T, db *DB, vis domain.VisibilityFilter, spec domain.SearchSpec) *recordingQuerier {
@@ -972,7 +987,7 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 		}
 	})
 
-	t.Run("有组库：探测一次，列表/总数收敛、分面按组键去重", func(t *testing.T) {
+	t.Run("有组库：探测一次，列表/总数/分面都用收敛集合", func(t *testing.T) {
 		f := newVersionGroupFixture(t)
 		rec := run(t, f.db, f.vis(), domain.SearchSpec{Limit: 10})
 
@@ -980,14 +995,18 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
 		}
 		if got := rec.countMatching(groupMarker); got != wantCollapsedGroups {
-			t.Fatalf("collapsed queries = %d, want %d (items + count)", got, wantCollapsedGroups)
+			t.Fatalf("collapsed queries = %d, want %d (items + count + facets)", got, wantCollapsedGroups)
 		}
-		if got := rec.countMatching(distinctMarker); got != wantDistinctKeys {
-			t.Fatalf("group-key queries = %d, want %d (五个分面各一条)", got, wantDistinctKeys)
+		// 分面的计数来自组标签索引：五条分面查询各 JOIN 一次 model_group_tags。
+		if got := rec.countMatching(indexMarker); got != wantIndexedQueries {
+			t.Fatalf("group-tag-index queries = %d, want %d (五个分面各一条)", got, wantIndexedQueries)
 		}
-		// 分面的统计输入是未收敛集合（`1 AS version_count` 是它的形状特征）。
-		if got := rec.countMatching(ungroupedShape); got != wantDistinctKeys {
-			t.Fatalf("ungrouped-shaped queries = %d, want %d (分面的统计输入)", got, wantDistinctKeys)
+		// 旧口径的两种形状都不该再出现：现算去重（COUNT(DISTINCT 组键)）与未收敛集合。
+		if got := rec.countMatching(distinctMarker); got != 0 {
+			t.Fatalf("distinct-group queries = %d, want 0 (索引已去重)", got)
+		}
+		if got := rec.countMatching(ungroupedShape); got != 0 {
+			t.Fatalf("ungrouped-shaped queries = %d, want 0 (分面不再数未收敛集合)", got)
 		}
 	})
 

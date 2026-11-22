@@ -517,7 +517,7 @@ func (f *suggestGroupFixture) suggestMode(t *testing.T, prefix string, grouped b
 			t.Fatalf("unexpected Tx implementation %T", atx)
 		}
 		var err error
-		out, err = (&modelRepo{q: mtx.q}).suggestVisible(ctx, f.vis(), prefix, nil, 10, grouped)
+		out, err = (&modelRepo{q: mtx.q}).suggestVisible(ctx, f.vis(), prefix, nil, 10, grouped, grouped, nil)
 		return err
 	})
 	if err != nil {
@@ -1000,20 +1000,33 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 		if got := rec.countMatching(distinctMarker); got != 0 {
 			t.Fatalf("distinct-group suggest queries = %d, want 0 on an un-grouped db", got)
 		}
+		// 空组库不碰组标签索引：每行自成一组，数 model_tags 就够了。
+		if got := rec.countMatching(`model_group_tags`); got != 0 {
+			t.Fatalf("group-tag-index queries = %d, want 0 on an un-grouped db", got)
+		}
 	})
 
-	t.Run("有组库：按组键去重", func(t *testing.T) {
+	t.Run("有组库：查组标签索引", func(t *testing.T) {
 		f := newSuggestGroupFixture(t)
 		rec := run(t, f.db, "mul")
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1", got)
 		}
-		if got := rec.countMatching(distinctMarker); got != 1 {
-			t.Fatalf("distinct-group suggest queries = %d, want 1 (按组计数)", got)
+		// 计数口径：收敛后的组键集合 JOIN model_group_tags，COUNT(*) 就是组数。
+		if got := rec.countMatching(`model_group_tags`); got != 1 {
+			t.Fatalf("group-tag-index suggest queries = %d, want 1 (按组计数走索引)", got)
 		}
-		// 统计对象是未收敛集合：联想**不该**再收敛一遍（多付一次全量聚合）。
-		if got := rec.countMatching(groupMarker); got != 0 {
-			t.Fatalf("collapsed suggest queries = %d, want 0 (统计输入是未收敛集合)", got)
+		if got := rec.countMatching(groupMarker); got != 1 {
+			t.Fatalf("collapsed suggest queries = %d, want 1 (统计输入是收敛后的组键集合)", got)
+		}
+		// 这个 fixture 没有"组内不可见成员"，H 为空 ⇒ 只需要一段索引聚合（
+		// 有 H 时才是"索引 + 逐版本精确"两段，见 TestGroupTagIndexSkipsInvisibleVersions）。
+		if got := rec.countMatching(`UNION ALL`); got != 0 {
+			t.Fatalf("union queries = %d, want 0（没有不可见成员时不该多付修正段）", got)
+		}
+		// 不该再出现"整份未收敛可见集现算"的旧形状。
+		if got := rec.countMatching(`mt.model_id IN (SELECT v.id`); got != 0 {
+			t.Fatalf("exact-only suggest queries = %d, want 0（旧口径已被索引+修正替代）", got)
 		}
 	})
 }
@@ -1022,8 +1035,9 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 // 无组库上"收敛"与"恒等收敛"结果一样，只有 SQL 形状能区分）：
 //   - 无组库 → 探测恰好 1 次，且三条查询（列表/分面/总数）都**不含**分组聚合、
 //     也不含 DISTINCT 组键（收敛与按组去重都被跳过：此时"组数"就是"行数"）；
-//   - 有组库 → 探测仍恰好 1 次：列表与总数照旧收敛（两条分组聚合），
-//     分面改成在未收敛集合上 `COUNT(DISTINCT 组键)` 一条（round 13 的口径）。
+//   - 有组库 → 探测仍恰好 1 次：列表、总数与（合并成一条的）分面都用**收敛后的组键集合**
+//     （3 条分组聚合），分面的计数由 model_group_tags 的 JOIN 给出（1 条），
+//     不再现算 `COUNT(DISTINCT 组键)`。
 func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 	const (
 		probeMarker = `EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`
@@ -1075,17 +1089,20 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1 per request", got)
 		}
-		// 列表与总数仍按组收敛（口径不变）：各一条分组聚合。
-		if got := rec.countMatching(groupMarker); got != 2 {
-			t.Fatalf("collapsed queries = %d, want 2 (items + count)", got)
+		// 列表、总数与分面都按组收敛（同一个收敛定义）：三条分组聚合。
+		if got := rec.countMatching(groupMarker); got != 3 {
+			t.Fatalf("collapsed queries = %d, want 3 (items + count + facets)", got)
 		}
-		// 分面改成在**未收敛**集合上按组键去重（round 13）：一条查询、一个 DISTINCT 组键。
-		if got := rec.countMatching(`COUNT(DISTINCT v.gk)`); got != 1 {
-			t.Fatalf("group-key facet queries = %d, want 1 (分面按组键计数)", got)
+		// 分面的计数来自组标签索引（MariaDB 把未筛选的分面合并成一条查询）。
+		if got := rec.countMatching(`model_group_tags`); got != 1 {
+			t.Fatalf("group-tag-index queries = %d, want 1 (分面走索引)", got)
 		}
-		// 分面的输入是未收敛集合：它的派生表形状带 `1 AS version_count`。
-		if got := rec.countMatching(`1 AS version_count`); got != 1 {
-			t.Fatalf("ungrouped-shaped queries = %d, want 1 (分面的统计输入)", got)
+		// 旧口径的两种形状都不该再出现。
+		if got := rec.countMatching(`COUNT(DISTINCT v.gk)`); got != 0 {
+			t.Fatalf("distinct-group queries = %d, want 0 (索引已去重)", got)
+		}
+		if got := rec.countMatching(`1 AS version_count`); got != 0 {
+			t.Fatalf("ungrouped-shaped queries = %d, want 0 (分面不再数未收敛集合)", got)
 		}
 	})
 }
