@@ -285,3 +285,26 @@ func (r *AppRunner) SWRStats() (staleServed, backgroundRefreshes, backgroundErro
 	}
 	return r.App.CacheSWRStats()
 }
+
+// RawSearch 执行一次任意查询并返回总数（keysweep：多键淘汰实验用，不参与用例判定）。
+//
+// 与 Probe 的区别：不取游标、不解析 Case，直接给 (query, filters, limit)，
+// 这样一次进程内可以构造十几个互不相同的缓存键。
+func (r *AppRunner) RawSearch(ctx context.Context, query string, filters domain.Filters, limit int) (int, error) {
+	if limit <= 0 {
+		limit = r.pageSize()
+	}
+	res, err := r.App.Search(ctx, r.Principal, app.SearchRequest{
+		Query:     query,
+		Filters:   filters,
+		Limit:     limit,
+		Ungrouped: r.Ungrouped,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if res == nil {
+		return 0, nil
+	}
+	return res.TotalEstimate, nil
+}

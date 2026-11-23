@@ -1,4 +1,5 @@
 // Command ymm-bench 是 YMM 的性能基线工具：生成基准数据集、跑负载、采集执行计划。
+// Command ymm-bench 是 YMM 的性能基线工具：生成基准数据集、跑负载、采集执行计划。
 //
 // 用法（所有命令都在仓库根执行，需先 . scripts/env.sh && . scripts/ci-local-mariadb.sh）：
 //
@@ -20,6 +21,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,6 +54,8 @@ func main() {
 		err = runAll(ctx, args)
 	case "explain":
 		err = runExplain(ctx, args)
+	case "keysweep":
+		err = runKeySweep(ctx, args)
 	case "cachewatch":
 		err = runCacheWatch(ctx, args)
 	case "-h", "--help", "help":
@@ -574,6 +579,173 @@ func runExplain(ctx context.Context, args []string) error {
 	}
 	if o.out != "" {
 		return writeJSON(o.out, traces)
+	}
+	return nil
+}
+
+// ---- keysweep -------------------------------------------------------------
+//
+// 多键淘汰实验（块 8-B）：一次进程内构造 ≥12 个互不相同的缓存键，每个键请求 repeats 次
+// （第 1 次 miss → 构建，第 2+ 次 hit），看 LRU 淘汰、快照字节预算与"淘汰后重访仍正确"。
+//
+// 为什么不用 Cases()：用例集是固定的 16 个名字（同一批 key），而这里要的是"十几个不同
+// 关键词/筛选组合"，所以直接走 AppRunner.RawSearch。
+func runKeySweep(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("keysweep", flag.ExitOnError)
+	o := commonFlags(fs)
+	repeats := fs.Int("repeats", 3, "每个键请求次数（第 1 次 miss，其余 hit）")
+	passes := fs.Int("passes", 1, "把整份键表走几遍（2 = 第二遍就是 LRU 淘汰后的重访）")
+	conc := fs.Int("concurrency", 1, "并发度（1 = 逐键串行；>1 时同键的 repeats 并发发出）")
+	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本")
+	fs.Parse(args)
+
+	db, dsn, err := openExisting(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	meta, err := loadMeta(ctx, dsn, o.dbName)
+	if err != nil {
+		return err
+	}
+	runner, err := openAppRunner(dsn, meta, !*grouped, 0, func(f string, a ...any) {
+		fmt.Fprintf(os.Stderr, f+"\n", a...)
+	})
+	if err != nil {
+		return err
+	}
+
+	type keySpec struct {
+		label   string
+		query   string
+		filters domain.Filters
+	}
+	tag := func(list []domain.TagID, i int) domain.TagID {
+		if len(list) == 0 {
+			return ""
+		}
+		return list[i%len(list)]
+	}
+	keys := []keySpec{
+		{"kw:sak", "sak", domain.Filters{}},
+		{"kw:saku", "saku", domain.Filters{}},
+		{"kw:sakur", "sakur", domain.Filters{}},
+		{"kw:mik", "mik", domain.Filters{}},
+		{"kw:hat", "hat", domain.Filters{}},
+		{"kw:yuki", "yuki", domain.Filters{}},
+		{"f:author0", "", domain.Filters{Author: []domain.TagID{tag(meta.Authors, 0)}}},
+		{"f:author1", "", domain.Filters{Author: []domain.TagID{tag(meta.Authors, 1)}}},
+		{"f:rating-adult", "", domain.Filters{Rating: []domain.TagID{tag(meta.Ratings, 4)}}},
+		{"f:work3", "", domain.Filters{Work: []domain.TagID{tag(meta.Works, 3)}}},
+		{"f:custom0", "", domain.Filters{Custom: []domain.TagID{tag(meta.Customs, 0)}}},
+		{"f:author2+rating1", "", domain.Filters{Author: []domain.TagID{tag(meta.Authors, 2)}, Rating: []domain.TagID{tag(meta.Ratings, 1)}}},
+		{"f:char4", "", domain.Filters{Character: []domain.TagID{tag(meta.Characters, 4)}}},
+		{"f:work5+rating2", "", domain.Filters{Work: []domain.TagID{tag(meta.Works, 5)}, Rating: []domain.TagID{tag(meta.Ratings, 2)}}},
+	}
+
+	fmt.Printf("库=%s 键数=%d repeats=%d 并发=%d 模式=%s\n", o.dbName, len(keys), *repeats, *conc, modeLabel(*grouped))
+	type row struct {
+		label        string
+		firstMS      float64
+		hitP50MS     float64
+		hits, misses int64
+		evictions    int64
+		total        int
+		totalsStr    string
+		snapBytes    int64
+	}
+	rows := make([]row, 0, len(keys))
+	var (
+		totHits, totMiss, totEvict, totErr int64
+	)
+	started := time.Now()
+	for pass := 1; pass <= *passes; pass++ {
+		for _, k := range keys {
+			fh0, fm0, fe0, _ := runner.CacheStats()
+			sh0, sm0, se0, sb0 := runner.SnapshotStats()
+			var (
+				mu     sync.Mutex
+				lats   []time.Duration
+				total  int
+				totals map[int]int
+				errs   int
+				next   atomic.Int64
+				wg     sync.WaitGroup
+			)
+			n := *repeats
+			if *conc > 1 {
+				n = *repeats
+			}
+			totals = map[int]int{}
+			totals = make(map[int]int, 4)
+			for w := 0; w < *conc && w < n; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						if int(next.Add(1)) > n {
+							return
+						}
+						t0 := time.Now()
+						tot, err := runner.RawSearch(ctx, k.query, k.filters, perf.PageSize)
+						d := time.Since(t0)
+						mu.Lock()
+						if err != nil {
+							errs++
+						} else {
+							lats = append(lats, d)
+							total = tot
+							totals[tot]++
+						}
+						mu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			fh1, fm1, fe1, _ := runner.CacheStats()
+			sh1, sm1, se1, sb1 := runner.SnapshotStats()
+			s := perf.Summarize(k.label, lats, errs, 0, 0)
+			first := 0.0
+			if len(lats) > 0 {
+				first = float64(lats[0].Microseconds()) / 1000.0
+			}
+			totalsStr := ""
+			for v, c := range totals {
+				totalsStr += fmt.Sprintf("%d×%d ", v, c)
+			}
+			rows = append(rows, row{
+				label: k.label, firstMS: first, hitP50MS: s.P50ms,
+				hits: sh1 - sh0, misses: sm1 - sm0, evictions: (fe1 - fe0) + (se1 - se0),
+				total: total, totalsStr: totalsStr, snapBytes: sb1,
+			})
+			totHits += (fh1 - fh0) + (sh1 - sh0)
+			totMiss += (fm1 - fm0) + (sm1 - sm0)
+			totEvict += (fe1 - fe0) + (se1 - se0)
+			totErr += int64(errs)
+			_ = sb0
+		}
+	}
+	wall := time.Since(started)
+	fmt.Printf("\n| 键 | 首次 miss (ms) | 后续 p50 (ms) | 缓存 hits | 缓存 misses | 淘汰 | total | 不同 total | 快照字节 |\n|---|---:|---:|---:|---:|---:|---:|---|---:|\n")
+	for _, r := range rows {
+		fmt.Printf("| %s | %.1f | %.1f | %d | %d | %d | %d | %s | %d |\n",
+			r.label, r.firstMS, r.hitP50MS, r.hits, r.misses, r.evictions, r.total, r.totalsStr, r.snapBytes)
+	}
+	sh, sm, se, sb := runner.SnapshotStats()
+	st, rb, re := runner.SWRStats()
+	fh, fm, fe, fb := runner.CacheStats()
+	fmt.Printf("\n合计：用时 %.1fs；缓存 hits=%d misses=%d evictions=%d\n", wall.Seconds(), totHits, totMiss, totEvict)
+	fmt.Printf("分面缓存：hits=%d misses=%d evictions=%d bytes=%d\n", fh, fm, fe, fb)
+	fmt.Printf("快照缓存：hits=%d misses=%d evictions=%d bytes=%d（上限由 YMM_CACHE_* 决定）\n", sh, sm, se, sb)
+	fmt.Printf("SWR：staleServed=%d backgroundRefreshes=%d errors=%d；请求错误=%d\n", st, rb, re, totErr)
+	if o.out != "" {
+		return writeJSON(o.out, map[string]any{
+			"db": o.dbName, "repeats": *repeats, "concurrency": *conc,
+			"rows": rows, "snapshot": map[string]int64{"hits": sh, "misses": sm, "evictions": se, "bytes": sb},
+			"facet":  map[string]int64{"hits": fh, "misses": fm, "evictions": fe, "bytes": fb},
+			"swr":    map[string]int64{"staleServed": st, "backgroundRefreshes": rb, "backgroundErrors": re},
+			"errors": totErr,
+		})
 	}
 	return nil
 }
