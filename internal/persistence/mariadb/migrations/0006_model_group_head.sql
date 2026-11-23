@@ -1,4 +1,4 @@
--- 0005_model_group_head.sql — 物化组头（设计稿 §14）
+-- 0006_model_group_head.sql — 物化组头（设计稿 §14）
 --
 -- 为什么要有这两列：收敛（每组只出一个代表版本）现算是"全扫可见集 + 按组聚合"，
 -- 50k×2 实测 202 ms（§11/§14）。把"谁是代表""组内共几个版本"写进 models 之后，
@@ -59,3 +59,11 @@ UPDATE models m
                   FROM models) w) d ON d.id = m.id
    SET m.is_group_head       = (d.rn = 1),
        m.group_version_count = d.cnt;
+
+-- sources(status) 上的索引：回退集 H 的"来源失效"分支按 status 取来源集合
+-- （`FROM sources s JOIN models m ON m.source_id = s.id WHERE s.status <> 'active'`）。
+-- 没有这个索引时该分支要**全扫 sources**（50k 行 ≈ 45 ms/请求，即使一行都不匹配），
+-- 而这笔钱在"头被 ACL 挡住"的库上每条请求都要付；加上后同一句 0.4 ms（同一库实测）。
+-- 它同时也让"按状态清点来源"这类运维查询走索引，而不是又一次全表扫。
+ALTER TABLE sources
+    ADD KEY IF NOT EXISTS idx_sources_status (status);

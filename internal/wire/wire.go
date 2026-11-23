@@ -255,6 +255,12 @@ func CacheConfig() app.Config {
 // 生效值都由它派生，doctor 也读同一个函数，不会出现"日志说启用、实际走现算"的分叉。
 func GroupHeadEnabled() bool { return envFlagDefaultOn("YMM_GROUP_HEAD") }
 
+// GroupHeadLimit 返回回退集 H 的规模上限（`YMM_GROUP_HEAD_LIMIT`，默认 4096）。
+//
+// 未设置/非法/非正一律返回 0（交给适配器回落默认值）——与 envBytes/envDuration 同一裁决：
+// 一个手误不该让服务起不来，也不该把物化静默关掉。
+func GroupHeadLimit() int { return envCount("YMM_GROUP_HEAD_LIMIT") }
+
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
 	if opts.Backend() == "" {
@@ -386,6 +392,7 @@ func Build(opts Options) (*Runtime, error) {
 			StaleMaxFactor:     cacheCfg.StaleMaxFactor,
 			// 物化组头（§14.2）：与 openStore 里 SetGroupHead 用的是同一个函数。
 			GroupHeadDisabled: !GroupHeadEnabled(),
+			GroupHeadLimit:    GroupHeadLimit(),
 		},
 	})
 	if err != nil {
@@ -682,6 +689,7 @@ func openStore(opts Options) (Store, error) {
 		}
 		// 物化组头（设计稿 §14.2）：默认开启；YMM_GROUP_HEAD=0 退回现算收敛。
 		db.SetGroupHead(GroupHeadEnabled())
+		db.SetGroupHeadLimit(GroupHeadLimit())
 		return db, nil
 	case BackendSQLite:
 		db, err := sqlite.Open(opts.SQLitePath)
@@ -690,6 +698,7 @@ func openStore(opts Options) (Store, error) {
 		}
 		// 与 MariaDB 同一条：默认用物化组头，YMM_GROUP_HEAD=0 退回现算。
 		db.SetGroupHead(GroupHeadEnabled())
+		db.SetGroupHeadLimit(GroupHeadLimit())
 		return db, nil
 	default:
 		return nil, errors.New("wire: 需要存储后端：设置 DSN（MariaDB）或 SQLitePath（SQLite 备选）")

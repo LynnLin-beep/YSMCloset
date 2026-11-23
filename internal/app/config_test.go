@@ -303,3 +303,25 @@ func TestGroupHeadConfigDefaults(t *testing.T) {
 		t.Fatal("GroupHeadDisabled=true 被归一成了启用")
 	}
 }
+
+// TestGroupHeadLimitConfig 钉住回退集上限的默认值与回落（支撑 Fix round 2）。
+//
+// 为什么这条重要：这是**性能开关**，配错不会报错、只会静默把物化路径关掉
+// （0 = 永不物化）或让它在目标规模上翻车（太小）。所以：默认 4096、<=0 一律回落。
+func TestGroupHeadLimitConfig(t *testing.T) {
+	if got := DefaultConfig().GroupHeadLimit; got != DefaultGroupHeadLimit {
+		t.Fatalf("默认 GroupHeadLimit = %d, want %d", got, DefaultGroupHeadLimit)
+	}
+	if DefaultGroupHeadLimit != 4096 {
+		t.Fatalf("DefaultGroupHeadLimit = %d, want 4096（50k×2 + 3%% 受限头时 H≈736，512 会把整条路径翻回现算）",
+			DefaultGroupHeadLimit)
+	}
+	for _, c := range []Config{{}, {GroupHeadLimit: 0}, {GroupHeadLimit: -1}} {
+		if got := c.normalized().GroupHeadLimit; got != DefaultGroupHeadLimit {
+			t.Fatalf("normalized().GroupHeadLimit = %d, want %d（<=0 必须回落）", got, DefaultGroupHeadLimit)
+		}
+	}
+	if got := (Config{GroupHeadLimit: 8192}).normalized().GroupHeadLimit; got != 8192 {
+		t.Fatalf("显式 GroupHeadLimit = %d, want 8192", got)
+	}
+}

@@ -59,6 +59,8 @@ type DB struct {
 	sql *sql.DB
 	// noGroupHead 是物化组头读路径的**反向**开关（零值 = 用物化，见 db_grouphead.go）。
 	noGroupHead bool
+	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ 默认 4096，见 db_grouphead.go）。
+	groupHeadLimit int
 }
 
 var _ app.Store = (*DB)(nil)
@@ -227,7 +229,7 @@ func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx)
 	if err != nil {
 		return fmt.Errorf("mariadb: begin: %w", err)
 	}
-	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead}
+	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadLimit: db.groupHeadLimit}
 
 	// 无论以何种方式离开（正常返回、返回错误、panic、runtime.Goexit），
 	// 只要没提交就必须回滚。
@@ -279,23 +281,27 @@ type tx struct {
 
 	// noGroupHead 让事务内的 modelRepo 继承 DB 的物化组头开关（见 db_grouphead.go）。
 	noGroupHead bool
+	// groupHeadLimit 同理：继承 DB 上的回退集上限配置。
+	groupHeadLimit int
 }
 
 var _ app.Tx = (*tx)(nil)
 
 func (t *tx) Identities() app.IdentityRepo { return &identityRepo{q: t.q} }
 func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
-func (t *tx) Models() app.ModelRepo        { return &modelRepo{q: t.q, noGroupHead: t.noGroupHead} }
-func (t *tx) Groups() app.GroupRepo        { return &groupRepo{q: t.q} }
-func (t *tx) Revisions() app.RevisionRepo  { return &revisionRepo{q: t.q} }
-func (t *tx) Tags() app.TagRepo            { return &tagRepo{q: t.q} }
-func (t *tx) Policies() app.PolicyRepo     { return &policyRepo{q: t.q} }
-func (t *tx) Roots() app.RootRepo          { return &rootRepo{q: t.q} }
-func (t *tx) Sources() app.SourceRepo      { return &sourceRepo{q: t.q} }
-func (t *tx) Jobs() app.JobRepo            { return &jobRepo{q: t.q} }
-func (t *tx) Artifacts() app.ArtifactRepo  { return &artifactRepo{q: t.q} }
-func (t *tx) Audit() app.AuditRepo         { return &auditRepo{q: t.q} }
-func (t *tx) Settings() app.SettingsRepo   { return &settingsRepo{q: t.q} }
+func (t *tx) Models() app.ModelRepo {
+	return &modelRepo{q: t.q, noGroupHead: t.noGroupHead, groupHeadLimit: t.groupHeadLimit}
+}
+func (t *tx) Groups() app.GroupRepo       { return &groupRepo{q: t.q} }
+func (t *tx) Revisions() app.RevisionRepo { return &revisionRepo{q: t.q} }
+func (t *tx) Tags() app.TagRepo           { return &tagRepo{q: t.q} }
+func (t *tx) Policies() app.PolicyRepo    { return &policyRepo{q: t.q} }
+func (t *tx) Roots() app.RootRepo         { return &rootRepo{q: t.q} }
+func (t *tx) Sources() app.SourceRepo     { return &sourceRepo{q: t.q} }
+func (t *tx) Jobs() app.JobRepo           { return &jobRepo{q: t.q} }
+func (t *tx) Artifacts() app.ArtifactRepo { return &artifactRepo{q: t.q} }
+func (t *tx) Audit() app.AuditRepo        { return &auditRepo{q: t.q} }
+func (t *tx) Settings() app.SettingsRepo  { return &settingsRepo{q: t.q} }
 
 // querierOf 取出事务内部的 querier，供同包辅助函数（词元重算等）复用同一事务。
 func querierOf(t app.Tx) (querier, error) {

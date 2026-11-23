@@ -15,7 +15,9 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -475,7 +477,7 @@ func TestGroupHeadBackfillIdempotent(t *testing.T) {
 		t.Fatal("前提不成立：0/0 必须被 doctor 判为不一致")
 	}
 
-	body, err := migrationFS.ReadFile("migrations/0007_model_group_head.sql")
+	body, err := migrationFS.ReadFile("migrations/0008_model_group_head.sql")
 	if err != nil {
 		t.Fatalf("读迁移文件: %v", err)
 	}
@@ -524,7 +526,7 @@ func TestGroupHeadMismatchReport(t *testing.T) {
 	}
 
 	// 修法（runbook）：重跑回填 SQL 即回到一致。
-	body, err := migrationFS.ReadFile("migrations/0007_model_group_head.sql")
+	body, err := migrationFS.ReadFile("migrations/0008_model_group_head.sql")
 	if err != nil {
 		t.Fatalf("读迁移文件: %v", err)
 	}
@@ -678,7 +680,7 @@ func TestMismatchBranchesAreComplementOfWhere(t *testing.T) {
 				// 那条路径（limit=0 时分支根本不带 LIMIT，截断逻辑等于没被覆盖）。
 				// 数据集远小于阈值，因此不应触发截断。
 				_, byModel, over, err := repo.collectMismatchGroups(ctx,
-					groupHeadMismatchBranches(vis, c.spec), groupHeadCorrectionLimit)
+					groupHeadMismatchBranches(vis, c.spec), defaultGroupHeadCorrectionLimit)
 				unmatched, exceeded = byModel, over
 				return err
 			}); err != nil {
@@ -735,13 +737,17 @@ func queryIDs(t *testing.T, db *DB, query string, args []any) map[domain.ModelID
 
 // TestGroupHeadCorrectionOverflow 钉住"回退集 H 超量"时的**安全行为**（设计稿 §14.2）。
 //
-// H 有硬上限（groupHeadCorrectionLimit，512 组）。超限时本实现**显式退化**到现算收敛
-// （collapsedGroupsSQL），而不是截断 H——截断会漏掉"头不可见需要替换"的组，结果是
-// **静默少返回**（那些组从列表里消失），属于安全缺陷而不是性能问题。
+// H 有可配上限（默认 defaultGroupHeadCorrectionLimit = 4096，可用 YMM_GROUP_HEAD_LIMIT
+// 覆盖）。超限时本实现**显式退化**到现算收敛（collapsedGroupsSQL），而不是截断 H——
+// 截断会漏掉"头不可见需要替换"的组，结果是**静默少返回**（那些组从列表里消失），
+// 属于安全缺陷而不是性能问题。
 //
-// 用例用两个规模覆盖两侧：
-//   - 500 组（阈值内）：物化路径真的要处理 500 个纠正组，结果必须与现算逐字段相等；
-//   - 520 组（超阈值）：必须走现算（SQL 形状可见 `GROUP BY v.gk`），且结果**一条不少**。
+// 三个规模覆盖两侧与"配置真的生效"：
+//   - 700 组 + **默认上限（4096）**：必须**走物化**（Fix round 2 的裁决：512 会在
+//     50k×2 + 3% 受限数据上把整条路径翻回现算，所以默认值上移到 4096）；
+//   - 300 组 + 上限显式调成 512：仍在阈值内 ⇒ 走物化（证明上限是可配的）；
+//   - 520 组 + 上限 512：超阈值 ⇒ 必须走现算（SQL 形状可见 `GROUP BY v.gk`），
+//     且结果**一条不少**。
 //
 // 数据集形状：每组两个版本，头（version_sort 大）是 pending_review ⇒ 对任何主体不可见，
 // 次版本 published ⇒ 可见。于是每个组都需要"次高可见版本当代表"，H 的大小 = 组数。
@@ -749,14 +755,17 @@ func TestGroupHeadCorrectionOverflow(t *testing.T) {
 	cases := []struct {
 		name         string
 		groups       int
+		limit        int // 0 = 用默认值
 		wantFallback bool
 	}{
-		{"阈值内（500 组）：物化路径处理", 500, false},
-		{"超阈值（520 组）：显式退化到现算", groupHeadCorrectionLimit + 8, true},
+		{"默认上限内（700 组）：必须走物化", 700, 0, false},
+		{"阈值内（300 组，上限显式 512）：走物化", 300, 512, false},
+		{"超阈值（520 组，上限 512）：显式退化到现算", 520, 512, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			db := openTestDB(t)
+			db.SetGroupHeadLimit(c.limit)
 			seedInvisibleHeadGroups(t, db, c.groups)
 			vis := domain.VisibilityFilter{
 				UserID: "user-overflow", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1,
@@ -807,7 +816,8 @@ func TestGroupHeadCorrectionOverflow(t *testing.T) {
 					t.Fatalf("unexpected Tx implementation %T", atx)
 				}
 				rec.querier = sqltx.q
-				_, _, _, err := (&modelRepo{q: rec}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+				// 带用例自己的上限（0 = 默认值），否则默认 4096 会掩盖"520 组 + 上限 512"的形状。
+				_, _, _, err := (&modelRepo{q: rec, groupHeadLimit: c.limit}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
 				return err
 			}); err != nil {
 				t.Fatalf("ListRepresentativeIDs(recording): %v", err)
@@ -1011,6 +1021,9 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 	)
 	db := openTestDB(t)
 	secret := domain.TagID("tag-secret-draft")
+	// 上限显式调成 512：本用例要的是"行数超了、组数没超"的截断形状，
+	// 与时下默认的 4096 无关（默认值下这 600 行远不够触发截断）。
+	db.SetGroupHeadLimit(512)
 	seedSyntheticGroups(t, db, groups, versions, invisible, secret)
 	vis := domain.VisibilityFilter{UserID: "anon", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
 
@@ -1022,7 +1035,8 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 			t.Fatalf("unexpected Tx implementation %T", atx)
 		}
 		rec.querier = sqltx.q
-		_, _, _, err := (&modelRepo{q: rec}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+		// 上限显式带成 512：默认 4096 下这 600 行远不够触发截断。
+		_, _, _, err := (&modelRepo{q: rec, groupHeadLimit: 512}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
 		return err
 	}); err != nil {
 		t.Fatalf("ListRepresentativeIDs: %v", err)
@@ -1195,4 +1209,113 @@ func TestListRepresentativeIDsEmptyIsNil(t *testing.T) {
 				materialized, ids, counts, micros)
 		}
 	}
+}
+
+// TestMigrationGroupHeadFromLegacyVersion 钉住 Fix round 2 的**迁移号冲突**：
+//
+// 历史上存在过一个被删掉的 `0005_group_tags.sql`。跑过它的存量库 `schema_migrations`
+// 已记版本 5，于是同号的新迁移会被**跳过**——表现是 `is_group_head` 列根本不存在
+// （bench 保留数据集实测过）。所以本迁移改号为 `0006_model_group_head.sql`
+// （SQLite 侧 `0008`）。本用例把这份"存量库"造出来再 Open 一次：
+//
+//	① 全量迁移 → 造数据（1 个 2 版本组 + 1 个未分组）→ 拆掉两列与索引、版本记录回退；
+//	② 重新 Open ⇒ 新迁移必须被应用：两列出现、回填正确、两条读路径逐字段相等。
+func TestMigrationGroupHeadFromLegacyVersion(t *testing.T) {
+	db, reopen := openReopenableTestDB(t)
+	seedLegacyMigrationRows(t, db)
+
+	// 造"跑过旧 0005 的存量库"：索引 → 两列 → 版本记录回退到"新迁移之前"。
+	for _, stmt := range []string{
+		`DROP INDEX idx_models_group_head`,
+		`ALTER TABLE models DROP COLUMN is_group_head`,
+		`ALTER TABLE models DROP COLUMN group_version_count`,
+		`DELETE FROM schema_migrations WHERE version >= 8`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (7, 1)`,
+	} {
+		if _, err := db.sql.Exec(stmt); err != nil {
+			t.Fatalf("回落成存量库形态失败（%s）: %v", stmt, err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("关闭首次连接: %v", err)
+	}
+
+	db2, err := reopen()
+	if err != nil {
+		t.Fatalf("存量库重新 Open（8 应被应用）: %v", err)
+	}
+	defer db2.Close()
+
+	var cols int
+	if err := db2.sql.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('models') WHERE name IN ('is_group_head', 'group_version_count')`).Scan(&cols); err != nil {
+		t.Fatalf("查列: %v", err)
+	}
+	if cols != 2 {
+		t.Fatalf("迁移后两列存在数 = %d, want 2（迁移被跳过了）", cols)
+	}
+	if n := headMismatches(t, db2); n != 0 {
+		t.Fatalf("回填后仍有 %d 行与现算不一致", n)
+	}
+
+	// 回填的**具体值**也要对：组内最高版本是头、计数 2；未分组行 1/1。
+	read := func(id string) (int, int) {
+		var h, c int
+		if err := db2.sql.QueryRow(`SELECT is_group_head, group_version_count FROM models WHERE id = ?`, id).Scan(&h, &c); err != nil {
+			t.Fatalf("读 %s 的物化列: %v", id, err)
+		}
+		return h, c
+	}
+	if h, c := read("mig-a-2"); h != 1 || c != 2 {
+		t.Fatalf("组头 = %d/%d, want 1/2（version_sort 最大的那行）", h, c)
+	}
+	if h, c := read("mig-a-1"); h != 0 || c != 2 {
+		t.Fatalf("非头 = %d/%d, want 0/2", h, c)
+	}
+	if h, c := read("mig-solo"); h != 1 || c != 1 {
+		t.Fatalf("未分组行 = %d/%d, want 1/1", h, c)
+	}
+	assertSamePaths(t, db2,
+		domain.VisibilityFilter{UserID: "mig", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1},
+		domain.SearchSpec{Limit: 50})
+}
+
+// seedLegacyMigrationRows 造一份最小数据：一个 2 版本组 + 一个未分组模型。
+// 直接用 SQL（迁移用例关心的是 DDL/回填，不是写路径语义）。
+func seedLegacyMigrationRows(t *testing.T, db *DB) {
+	t.Helper()
+	const base = int64(1_795_000_000_000_000)
+	ts := strconv.FormatInt(base, 10)
+	ts1 := strconv.FormatInt(base+1, 10)
+	ts2 := strconv.FormatInt(base+2, 10)
+	stmts := []string{
+		`INSERT INTO roots (id, path, label, enabled, created_at) VALUES ('root', '/library', '', 1, ` + ts + `)`,
+		`INSERT INTO model_groups (id, group_key, title, manual, created_at) VALUES ('mg-mig', 'mig-a', 'mig-a', 0, ` + ts + `)`,
+		`INSERT INTO sources (id, root_id, rel_path, file_kind, status, created_at, updated_at)
+		 VALUES ('src-mig-1', 'root', 'mig-a-1', 'dir', 'active', ` + ts + `, ` + ts + `),
+		        ('src-mig-2', 'root', 'mig-a-2', 'dir', 'active', ` + ts + `, ` + ts + `),
+		        ('src-mig-solo', 'root', 'mig-solo', 'dir', 'active', ` + ts + `, ` + ts + `)`,
+		`INSERT INTO models (id, source_id, display_name, search_key, state, created_at, updated_at,
+		                     group_id, version_sort, is_group_head, group_version_count)
+		 VALUES ('mig-a-1', 'src-mig-1', 'mig a 1', 'mig a 1', 'published', ` + ts + `, ` + ts + `, 'mg-mig', 10, 0, 2),
+		        ('mig-a-2', 'src-mig-2', 'mig a 2', 'mig a 2', 'published', ` + ts + `, ` + ts1 + `, 'mg-mig', 20, 1, 2),
+		        ('mig-solo', 'src-mig-solo', 'mig solo', 'mig solo', 'published', ` + ts + `, ` + ts2 + `, NULL, 0, 1, 1)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.sql.Exec(stmt); err != nil {
+			t.Fatalf("seed: %v\nSQL: %s", err, stmt)
+		}
+	}
+}
+
+// openReopenableTestDB 建临时库文件、全量迁移，并给出"关掉再开同一个文件"的入口。
+//
+// 迁移用例必须能重开同一个库（模拟存量库升级），普通的 openTestDB 只返回连接池。
+func openReopenableTestDB(t *testing.T) (*DB, func() (*DB, error)) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", path, err)
+	}
+	return db, func() (*DB, error) { return Open(path) }
 }

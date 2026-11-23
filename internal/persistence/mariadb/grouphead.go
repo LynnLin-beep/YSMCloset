@@ -22,15 +22,36 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// groupHeadCorrectionLimit 是**回退集 H** 的规模上限（按组计）。
+// defaultGroupHeadCorrectionLimit 是**回退集 H** 的规模上限（按组计）的默认值。
 //
 // 为什么要有上限：H 的每个组都要单独求一次"最高可见版本 + 可见计数"，这是一批
-// 随 H 线性增长的点查。H 在正常库上是 0 行（所有头都可见），在"头被 ACL 挡住"的
-// 少量组上是个位数；一旦 H 超过这个数（典型：带筛选的请求里大量组的成员不匹配筛选），
-// 逐组点查就会比"现算收敛"更贵——那时退回 collapsedGroupsSQL 才是正确的选择
-// （结果逐字段相同，代价与改动前一样）。512 是"点查还明显便宜"的量级（约 0.5 ms/组
-// 的上界远低于一次 50k 全扫），也远小于任何真实库的组数。
-const groupHeadCorrectionLimit = 512
+// 随 H 线性增长的点查；一旦 H 大到"逐组点查比现算收敛更贵"，退回 collapsedGroupsSQL
+// 才是正确的（结果逐字段相同）。
+//
+// **为什么是 4096 而不是 512**（Fix round 2 的实测裁决）：512 是拿"绝对组数"当
+// 性能开关，在目标规模上会翻转整条路径——50k×2 且约 3% 受限数据时，被 ACL 挡掉的
+// 头有 736 个（> 512），于是**每一条请求**都退回现算（slow_log 里 is_group_head
+// 出现 0 次、GROUP BY 出现 27 次），写后重建 363.6 ms（目标 ≤200）。这与上一轮
+// hiddenGroupCap=1024 是同一类病：上限必须放在"目标规模的典型值之上"，只用来挡住
+// 病理输入（例如带筛选的请求里全库都不匹配），而不是用来自动降级正常负载。
+//
+// 4096 的量级依据：逐组点查约 1–3 µs/组（组内 2~3 行、走 idx_models_group_version），
+// 4096 组约 5–10 ms，仍远低于一次 50k 全扫聚合（160–200 ms）；而 4096 组已覆盖
+// 50k×2 下 8% 受限比例的极端形态。
+// 可用 YMM_GROUP_HEAD_LIMIT 覆盖（见 wire.GroupHeadLimit / DB.SetGroupHeadLimit）。
+const defaultGroupHeadCorrectionLimit = 4096
+
+// correctionLimit 返回本仓储生效的回退集上限（0 ⇒ 默认值）。
+//
+// 为什么要做成实例配置而不是包级常量：这是**性能开关**，不同部署的库规模差一个数量级
+// （单机 5k 组 vs 50k 组），写死在代码里的任何值都会在某一边翻车——Fix round 2 的
+// 512 就是这么来的。零值回落默认值，保证"忘记配置"不会退化成 0（= 永不物化）。
+func (r *modelRepo) correctionLimit() int {
+	if r.groupHeadLimit > 0 {
+		return r.groupHeadLimit
+	}
+	return defaultGroupHeadCorrectionLimit
+}
 
 // refreshGroupHeads 在既有写事务内重算给定组的 is_group_head 与 group_version_count。
 //
@@ -99,7 +120,7 @@ type groupHeadRow struct {
 // 算法（顺序即实现顺序）：
 //  1. **回退集 H**：列出"含有至少一个不匹配（可见性 / 筛选）成员的组"。H 为空表示
 //     每个组的成员对本请求全都匹配——此时物化列（全局头 + 全局计数）就是答案；
-//  2. H 超过 groupHeadCorrectionLimit ⇒ 返回 ok=false，调用方退回现算（结果相同）；
+//  2. H 超过 correctionLimit() ⇒ 返回 ok=false，调用方退回现算（结果相同）；
 //  3. 主查询：`is_group_head = 1 AND <可见性 + 筛选>`，按 (updated_at DESC, id ASC) 定序；
 //  4. H 里的每个组**逐组重算**：最高可见版本当代表，`versionCount` 取可见计数
 //     （一条带窗口的批量查询，组只有 2~3 行）；
@@ -142,16 +163,20 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 	// 而带可见性条件的同一句是 36 ms（sources 与受限标签的反连接各要付一次）。
 	//
 	// LIMIT 里加上 |H| 是因为要把 H 组的头丢掉，丢掉的行必须能被后面的行补上。
-	// 只投影真正用得到的三列。为什么不是"顺手把 group_id 也取出来"：回退集 H 通常为空，
-	// 那时 group_id 一列（35 字节 × 25k 行 ≈ 0.9 MB）在快照路径上纯属浪费——
-	// 50k×2 实测这一列值约 10 ms。H 非空时才取它（要按组丢弃头）。
-	headCols := `m.id, m.group_version_count, m.updated_at`
+	//
+	// 丢弃按**头 id** 而不是按 group_id：H 非空时先把这些组的头 id 取成一个小集合
+	// （一条走 idx_models_group_version 的点查，|H| 行），主查询就恒定只投影三列。
+	// 为什么不做成"把 group_id 带进主查询再按组丢"：那是给 25k 行每行多带 35 字节
+	// （50k×2 实测约 10 ms），而这次点查只有 |H| 行。
+	dropIDs := make(map[domain.ModelID]struct{}, len(corrections))
 	if len(corrections) > 0 {
-		// COALESCE 是必须的：未分组行（H 里可能有它们吗？不会——H 只收 group_id 非空的组，
-		// 但主查询同时覆盖未分组行）的 group_id 是 NULL，直接 Scan 进 string 会失败。
-		headCols = `m.id, ` + groupKeyExpr + `, m.group_version_count, m.updated_at`
+		ids, err := r.headIDsOfGroups(ctx, corrections)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		dropIDs = ids
 	}
-	headQuery := `SELECT ` + headCols + ` FROM models m WHERE m.is_group_head = 1`
+	headQuery := `SELECT m.id, m.group_version_count, m.updated_at FROM models m WHERE m.is_group_head = 1`
 	headArgs := []any{}
 	if after != nil {
 		headQuery += ` AND (m.updated_at < ? OR (m.updated_at = ? AND m.id > ?))`
@@ -170,19 +195,14 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 		headArgs = append(headArgs, limit+len(corrections))
 	}
 
-	heads, err := scanGroupHeadRows(ctx, r.q, headQuery, headArgs, len(corrections) > 0)
+	heads, err := scanGroupHeadRows(ctx, r.q, headQuery, headArgs, false)
 	if err != nil {
 		return nil, 0, false, err
 	}
 
-	inCorrection := make(map[string]struct{}, len(corrections))
-	for _, gid := range corrections {
-		inCorrection[gid] = struct{}{}
-	}
-
 	rows := make([]groupHeadRow, 0, len(heads)+len(corrections))
 	for _, h := range heads {
-		if _, ok := inCorrection[h.groupID]; ok {
+		if _, drop := dropIDs[h.id]; drop {
 			// 这个组有成员不匹配本请求：全局计数不可信，交给下面的重算。
 			continue
 		}
@@ -245,7 +265,7 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 // 实测 104 ms/请求，前者 11 ms。两者的补集关系有专门的对照用例
 // （TestMismatchPredicateIsComplement）逐行钉住，避免"取反写错 ⇒ 某些组不回退 ⇒ 丢行"。
 func (r *modelRepo) groupHeadCorrections(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) ([]string, bool, error) {
-	groups, _, exceeded, err := r.collectMismatchGroups(ctx, groupHeadMismatchBranches(vis, spec), groupHeadCorrectionLimit)
+	groups, _, exceeded, err := r.collectMismatchGroups(ctx, groupHeadMismatchBranches(vis, spec), r.correctionLimit())
 	if err != nil {
 		return nil, false, err
 	}
@@ -558,4 +578,42 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 		groups = append(groups, g)
 	}
 	return groups, byModel, false, nil
+}
+
+// headIDsOfGroups 取回这些组**当前的头** id（一条走 idx_models_group_version 的点查）。
+//
+// 用途：H 非空时主查询要"丢掉这些组的头"，用 id 集合判定比把 group_id 带进 25k 行便宜
+// （见 resolveGroupHeads 的说明）。组可能已被搬空（没有头）——那就什么也取不到，正常。
+func (r *modelRepo) headIDsOfGroups(ctx context.Context, groups []string) (map[domain.ModelID]struct{}, error) {
+	out := make(map[domain.ModelID]struct{}, len(groups))
+	if len(groups) == 0 {
+		return out, nil
+	}
+	// 回退集里既有真实组 id，也有未分组行的伪组键（"model:<id>"）：后者的头就是它自己，
+	// 直接进丢弃集合（伪组键不可能出现在 models.group_id 里）。
+	real, standalone := splitStandaloneGroups(groups)
+	for _, id := range standalone {
+		out[domain.ModelID(id)] = struct{}{}
+	}
+	if len(real) == 0 {
+		return out, nil
+	}
+	rows, err := r.q.QueryContext(ctx,
+		`SELECT m.id FROM models m WHERE m.is_group_head = 1 AND m.group_id IN (`+
+			placeholders(len(real))+`)`, stringArgs(real)...)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: head ids of groups: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id domain.ModelID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("mariadb: scan head id: %w", err)
+		}
+		out[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mariadb: iterate head ids: %w", err)
+	}
+	return out, nil
 }

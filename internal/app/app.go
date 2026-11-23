@@ -157,6 +157,14 @@ type Config struct {
 	// 真正的切换点在适配器上（persistence 包的 SetGroupHead：收敛发生在 SQL 里，形态由
 	// 适配器决定）；本字段是"生效配置"在 app 层的单一投影，供 doctor 与启动日志展示。
 	GroupHeadDisabled bool
+
+	// GroupHeadLimit 是回退集 H 的规模上限（`YMM_GROUP_HEAD_LIMIT`，默认 4096）。
+	//
+	// 语义：H 超过它就把整条请求退回现算（collapsedGroupsSQL，结果相同、代价同改动前）。
+	// 它是**性能开关**而不是正确性开关：值只影响"这条请求走哪条路"，不影响结果。
+	// 0/负值回落 DefaultGroupHeadLimit（配错不该等于"永不物化"）。
+	// 真正的消费点是适配器（DB.SetGroupHeadLimit），本字段是生效值在 app 层的投影，供 doctor 展示。
+	GroupHeadLimit int
 }
 
 // CacheEnabled 报告检索缓存是否生效（默认生效，见 Config.CacheDisabled 的说明）。
@@ -176,6 +184,12 @@ func (c Config) GroupHeadEnabled() bool { return !c.GroupHeadDisabled }
 // 注意它**不隐含** CacheEnabled：缓存整体关闭时 SWR 无从谈起，调用点必须先确认有缓存
 // （App 侧用 a.flight == nil 表达那件事）。
 func (c Config) SWREnabled() bool { return !c.CacheSWRDisabled }
+
+// DefaultGroupHeadLimit 是回退集 H 的规模上限默认值（设计稿 §14.2，`YMM_GROUP_HEAD_LIMIT`）。
+//
+// 取 4096 的实测理由见 persistence 侧 defaultGroupHeadCorrectionLimit 的注释：512 在
+// 50k×2 + 3% 受限数据上（736 个被挡头）会把**每条**请求都推回现算。
+const DefaultGroupHeadLimit = 4096
 
 // defaultStaleMaxFactor 是陈旧上限的默认倍数（设计稿 §12.1：TTL×5）。
 //
@@ -229,6 +243,10 @@ func (c Config) normalized() Config {
 	}
 	if c.IdSnapshotMaxBytes <= 0 {
 		c.IdSnapshotMaxBytes = defaultIDSnapshotMaxBytes
+	}
+	// 回退集上限同理：0/负值回落默认值（否则等于"永不物化"，且不会有任何报错）。
+	if c.GroupHeadLimit <= 0 {
+		c.GroupHeadLimit = DefaultGroupHeadLimit
 	}
 	// SWR 的陈旧上限倍数（§12.1）<=0 一律回落：
 	//   - 0 会让上限变成"恰好 TTL"，等于把 SWR 静默降级成"TTL 到期即重建"（老行为）；

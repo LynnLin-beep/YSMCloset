@@ -1,6 +1,6 @@
--- 0007_model_group_head.sql — 物化组头（设计稿 §14）
+-- 0008_model_group_head.sql — 物化组头（设计稿 §14）
 --
--- 与 MariaDB 侧 0005_model_group_head.sql 是**同一份语义**、不同方言：
+-- 与 MariaDB 侧 0006_model_group_head.sql 是**同一份语义**、不同方言：
 --   * is_group_head       该行是全组 (version_sort DESC, updated_at DESC, id ASC) 的第一名，
 --                         未分组行自成一组恒为 1；
 --   * group_version_count 该行所在组的全局版本数（未分组为 1）。
@@ -42,3 +42,9 @@ UPDATE models
                    PARTITION BY COALESCE(group_id, 'model:' || id)) AS cnt
           FROM models) d
  WHERE d.id = models.id;
+
+-- sources(status) 上的索引：回退集 H 的"来源失效"分支按 status 取来源集合
+-- （`FROM sources s JOIN models m ON m.source_id = s.id WHERE s.status <> 'active'`）。
+-- 没有它时该分支要全扫 sources（50k 行量级），而这笔钱在"头被 ACL 挡住"的库上
+-- 每条请求都要付。MariaDB 侧同一条索引实测 45.8 ms → 0.4 ms。
+CREATE INDEX IF NOT EXISTS idx_sources_status ON sources (status);

@@ -17,6 +17,9 @@ import (
 type modelRepo struct {
 	q           querier
 	noGroupHead bool
+	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ defaultGroupHeadCorrectionLimit）。
+	// 来自 DB.SetGroupHeadLimit（wire 读 YMM_GROUP_HEAD_LIMIT），见 correctionLimit()。
+	groupHeadLimit int
 }
 
 // previewUnavailableReason 是详情/列表里"可读但无预览"的稳定原因码（设计稿 §7.2）。

@@ -223,3 +223,153 @@ func BenchmarkGroupHeadFilteredRequest50k(b *testing.B) {
 		})
 	}
 }
+
+// benchDBName50kRestricted 是 50k×2、带约 3% 受限数据的库（Fix round 2 的目标形态）：
+// 主体不持有受限标签授权的组时，被 ACL 挡掉的头约 736 个——正是"512 上限翻车"的现场。
+const benchDBName50kRestricted = "ymm_bench_50k_g2_v9"
+
+// openBench50kRestricted 打开上面那个库；可用 YMM_BENCH_DSN_50K_RESTRICTED 覆盖。
+func openBench50kRestricted(b *testing.B) *DB {
+	b.Helper()
+	dsn := os.Getenv("YMM_BENCH_DSN_50K_RESTRICTED")
+	if dsn == "" {
+		base := os.Getenv("YMM_DB_DSN")
+		if base == "" {
+			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh")
+		}
+		cfg, err := mysql.ParseDSN(base)
+		if err != nil {
+			b.Fatalf("parse YMM_DB_DSN: %v", err)
+		}
+		cfg.DBName = benchDBName50kRestricted
+		dsn = cfg.FormatDSN()
+	}
+	db, err := Open(dsn)
+	if err != nil {
+		b.Skipf("打开基准库 %s 失败（本机没建过这份数据集）: %v", benchDBName50kRestricted, err)
+	}
+	return db
+}
+
+// BenchmarkGroupHeadRestrictedHeads50k 量"目标规模 + 受限头"下的两条路径，并打印
+// 回退集 H 的实际大小与 SQL 形状（is_group_head / GROUP BY v.gk 各出现几次），
+// 用来证明物化路径在这种形态下**真的生效**（Fix round 2 的核心证据）。
+//
+// 三个主体：完全无授权组（最坏：H≈2420）、只持有 A 组的授权（H≈1478）、只持有 B 组（H≈996）。
+// 三者都远小于默认上限 4096，但在旧的 512 上限下**全部**会翻回现算。
+func BenchmarkGroupHeadRestrictedHeads50k(b *testing.B) {
+	db := openBench50kRestricted(b)
+	defer db.Close()
+	ctx := context.Background()
+	spec := domain.SearchSpec{}
+
+	subjects := []struct {
+		name string
+		vis  domain.VisibilityFilter
+	}{
+		{"主体无授权组", domain.VisibilityFilter{UserID: "anon", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}},
+		{"主体持 A 组授权", domain.VisibilityFilter{UserID: "u1", Role: domain.RoleViewer, GroupIDs: []domain.GroupID{"grp-trusted"}, PolicyEpoch: 1, CatalogEpoch: 1}},
+		{"主体持 B 组授权", domain.VisibilityFilter{UserID: "u2", Role: domain.RoleViewer, GroupIDs: []domain.GroupID{"grp-other"}, PolicyEpoch: 1, CatalogEpoch: 1}},
+	}
+
+	list := func(vis domain.VisibilityFilter, materialized bool) ([]domain.ModelID, []int32) {
+		db.SetGroupHead(materialized)
+		var (
+			ids    []domain.ModelID
+			counts []int32
+		)
+		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			var err error
+			ids, counts, _, err = tx.Models().ListRepresentativeIDs(ctx, vis, spec, 0)
+			return err
+		}); err != nil {
+			b.Fatalf("ListRepresentativeIDs(materialized=%t): %v", materialized, err)
+		}
+		db.SetGroupHead(true)
+		return ids, counts
+	}
+	facetOnePass := func(ids []domain.ModelID) domain.Facets {
+		var out domain.Facets
+		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			batches := make([][]domain.FacetCount, 0, (len(ids)+app.FacetCountBatch-1)/app.FacetCountBatch)
+			for start := 0; start < len(ids); start += app.FacetCountBatch {
+				end := start + app.FacetCountBatch
+				if end > len(ids) {
+					end = len(ids)
+				}
+				part, err := tx.Models().FacetCountsForModels(ctx, ids[start:end])
+				if err != nil {
+					return err
+				}
+				batches = append(batches, part)
+			}
+			out = app.MergeFacetCounts(batches)
+			return nil
+		}); err != nil {
+			b.Fatalf("单遍分面: %v", err)
+		}
+		return out
+	}
+
+	for _, s := range subjects {
+		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			repo := &modelRepo{q: querierOfTx(b, tx)}
+			h, exceeded, err := repo.groupHeadCorrections(ctx, s.vis, spec)
+			b.Logf("%s：回退集 H = %d 组，exceeded = %t（上限 %d）", s.name, len(h), exceeded, repo.correctionLimit())
+			return err
+		}); err != nil {
+			b.Fatalf("groupHeadCorrections: %v", err)
+		}
+
+		refIDs, refCounts := list(s.vis, false)
+		matIDs, matCounts := list(s.vis, true)
+		if len(refIDs) == 0 {
+			continue
+		}
+		if !reflect.DeepEqual(refIDs, matIDs) || !reflect.DeepEqual(refCounts, matCounts) {
+			b.Fatalf("%s：两条路径不等（%d/%d 条）", s.name, len(refIDs), len(matIDs))
+		}
+		// SQL 形状证据：物化路径只出现 is_group_head，不出现现算分组聚合。
+		rec := &recordingQuerier{}
+		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			rec.querier = querierOfTx(b, tx)
+			_, _, _, err := (&modelRepo{q: rec}).ListRepresentativeIDs(ctx, s.vis, spec, 0)
+			return err
+		}); err != nil {
+			b.Fatalf("形状记录: %v", err)
+		}
+		b.Logf("%s：代表版本 %d 条（versionCount 合计 %d）；形状 is_group_head=%d 次、GROUP BY v.gk=%d 次",
+			s.name, len(matIDs), sumInt32(matCounts),
+			rec.countMatching(`is_group_head`), rec.countMatching(`GROUP BY v.gk`))
+
+		b.Run(s.name+"/快照_物化", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				list(s.vis, true)
+			}
+		})
+		b.Run(s.name+"/重建_物化（快照+单遍分面）", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				ids, _ := list(s.vis, true)
+				_ = facetOnePass(ids)
+			}
+		})
+		b.Run(s.name+"/快照_现算（对照）", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				list(s.vis, false)
+			}
+		})
+	}
+}
+
+// querierOfTx 取出事务内部的 querier（形状记录用）。
+func querierOfTx(b *testing.B, atx app.Tx) querier {
+	b.Helper()
+	mtx, ok := atx.(*tx)
+	if !ok {
+		b.Fatalf("unexpected Tx implementation %T", atx)
+	}
+	return mtx.q
+}
