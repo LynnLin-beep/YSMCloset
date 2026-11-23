@@ -271,27 +271,37 @@ func TestSearchCacheBytesBudget(t *testing.T) {
 //
 // updated_at 按 stamp 递增 ⇒ 代表版本序 = solo, b-2.0, a-1.10（与适配器同一条排序）。
 // 版本号用数值排序键（1.9 < 1.10）：代表版本取"版本号最大"而不是"最近更新"。
+//
+// 标签（§13 之后分面按标签算，所以这份数据也必须带标签）：
+//   - 代表版本：a-1.10 / b-2.0 / solo 各带 author "Hatsune Miku" ⇒ 分面 author=3；
+//   - **只挂在非代表版本上**的 custom "OldOnly"（a-1.0/a-1.9）：分面必须是 0（不出现），
+//     这正是 §4.6 记录在案的"数代表版本"口径，也是 §13 单遍聚合最容易被写错的地方。
 func seedSnapshotLibrary(t *testing.T, ta *testApp) {
 	t.Helper()
+	tagMiku := domain.Tag{ID: "tag-author-miku", Type: domain.TagAuthor, Name: "Hatsune Miku", Canonical: "hatsune miku"}
+	tagVocaloid := domain.Tag{ID: "tag-custom-vocaloid", Type: domain.TagCustom, Name: "Vocaloid", Canonical: "vocaloid"}
+	tagOldOnly := domain.Tag{ID: "tag-custom-oldonly", Type: domain.TagCustom, Name: "OldOnly", Canonical: "oldonly"}
 	rows := []struct {
 		id    domain.ModelID
 		name  string
 		group domain.ModelGroupID
 		sort  int64
 		stamp int
+		tags  []domain.Tag
 	}{
-		{"a-1.0", "A 1.0", "grp-a", 1_000_000, 0},
-		{"a-1.9", "A 1.9", "grp-a", 1_900_000, 1},
-		{"a-1.10", "A 1.10", "grp-a", 10_100_000, 2},
-		{"b-1.0", "B 1.0", "grp-b", 1_000_000, 3},
-		{"b-2.0", "B 2.0", "grp-b", 2_000_000, 4},
-		{"solo", "Solo", "", 0, 5},
+		{"a-1.0", "A 1.0", "grp-a", 1_000_000, 0, []domain.Tag{tagMiku, tagOldOnly}},
+		{"a-1.9", "A 1.9", "grp-a", 1_900_000, 1, []domain.Tag{tagMiku, tagOldOnly}},
+		{"a-1.10", "A 1.10", "grp-a", 10_100_000, 2, []domain.Tag{tagMiku}},
+		{"b-1.0", "B 1.0", "grp-b", 1_000_000, 3, []domain.Tag{tagVocaloid}},
+		{"b-2.0", "B 2.0", "grp-b", 2_000_000, 4, []domain.Tag{tagMiku, tagVocaloid}},
+		{"solo", "Solo", "", 0, 5, []domain.Tag{tagMiku}},
 	}
 	for _, r := range rows {
 		ta.models.add(&fakeModel{
 			id: r.id, displayName: r.name, state: domain.ModelPublished,
 			groupID: r.group, versionSort: r.sort, rowVersion: 1,
 			updatedAt: fixedNow.Add(time.Duration(r.stamp) * time.Minute),
+			tags:      r.tags,
 		})
 	}
 	ta.models.setComputeSearch()
@@ -350,15 +360,18 @@ func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Search#1: %v", err)
 	}
-	// 未命中路径 = 快照(1) + 分面(1) + 回表(1)，**零次整查**。
+	// 未命中路径 = 快照(1) + **单遍取标签**(1) + 回表(1)，**零次整查、零条分面 SQL**（§13）。
 	if got := cached.models.searchCallCount(); got != 0 {
 		t.Fatalf("整查次数 = %d, want 0（miss 也走快照出页，不重复收敛/排序）", got)
 	}
 	if got := cached.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1", got)
 	}
-	if got := cached.models.facetsCallCount(); got != 1 {
-		t.Fatalf("分面查询次数 = %d, want 1（miss 时它本来就要算一次）", got)
+	if got := cached.models.tagsCallCount(); got != 1 {
+		t.Fatalf("批量取标签次数 = %d, want 1（无分面筛选 → 单遍重建，§13.1）", got)
+	}
+	if got := cached.models.facetsCallCount(); got != 0 {
+		t.Fatalf("分面 SQL 次数 = %d, want 0（无筛选时不许再发 FacetsVisible）", got)
 	}
 	if got := cached.models.byIDsCallCount(); got != 1 {
 		t.Fatalf("ByIDs 次数 = %d, want 1（未命中路径也要回表取整行）", got)
@@ -383,8 +396,11 @@ func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 	if got := cached.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1（命中不许重建快照）", got)
 	}
-	if got := cached.models.facetsCallCount(); got != 1 {
-		t.Fatalf("分面查询次数 = %d, want 1（命中不许再算分面）", got)
+	if got := cached.models.facetsCallCount(); got != 0 {
+		t.Fatalf("分面 SQL 次数 = %d, want 0（命中不许再算分面）", got)
+	}
+	if got := cached.models.tagsCallCount(); got != 1 {
+		t.Fatalf("批量取标签次数 = %d, want 1（命中不许重建：单遍那次是 miss 时唯一的）", got)
 	}
 
 	// 逐字段等价：以"关掉缓存的同一份数据"为权威口径。
@@ -652,8 +668,11 @@ func TestSearchCacheSingleflight(t *testing.T) {
 	if got := ta.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1（单飞失效：%d 个并发请求各建了一份）", got, n)
 	}
-	if got := ta.models.facetsCallCount(); got != 1 {
-		t.Fatalf("分面查询次数 = %d, want 1（同键首批并发只算一次）", got)
+	if got := ta.models.tagsCallCount(); got != 1 {
+		t.Fatalf("批量取标签次数 = %d, want 1（同键首批并发只构建一次，§13 单遍）", got)
+	}
+	if got := ta.models.facetsCallCount(); got != 0 {
+		t.Fatalf("分面 SQL 次数 = %d, want 0（无筛选 → 单遍）", got)
 	}
 	if got := ta.models.byIDsCallCount(); got != n {
 		t.Fatalf("ByIDs 次数 = %d, want %d（领头者 + 每个等待者各回表一次）", got, n)
@@ -1091,8 +1110,11 @@ func TestSearchSnapshotEmptyResultIsCached(t *testing.T) {
 	if got := ta.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1（空快照命中后不该重建）", got)
 	}
-	if got := ta.models.facetsCallCount(); got != 1 {
-		t.Fatalf("分面查询次数 = %d, want 1（命中不该再算分面）", got)
+	if got := ta.models.tagsCallCount(); got != 1 {
+		t.Fatalf("批量取标签次数 = %d, want 1（空快照重建一次，命中后不该再算分面）", got)
+	}
+	if got := ta.models.facetsCallCount(); got != 0 {
+		t.Fatalf("分面 SQL 次数 = %d, want 0（空 ids 走单遍，连一条 SQL 都不该发）", got)
 	}
 	if got := ta.models.searchCallCount(); got != 0 {
 		t.Fatalf("整查次数 = %d, want 0", got)
@@ -1393,11 +1415,13 @@ func TestSearchCacheSWRBackgroundFailureIsInvisible(t *testing.T) {
 	}
 	clock.advance(DefaultConfig().CacheTTL + time.Second)
 
-	// 注入失败并卡住分面查询：分面查询失败 = 本次后台重建整体失败（快照与分面必须一起发布）。
-	cached.models.setFacetsErr(errSWRInjected)
+	// 注入失败并卡住"重建分面"：分面构建失败 = 本次后台重建整体失败（快照与分面必须一起发布）。
+	// §13 之后重建分面有两条路径（单遍取标签 / 退路的分面 SQL），所以注入要覆盖两条——
+	// 只注入一侧的话，另一侧会成功，用例测的就不是"重建失败"了。
+	cached.models.setFacetBuildErr(errSWRInjected)
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
-	cached.models.setFacetsHook(func() {
+	cached.models.setFacetBuildHook(func() {
 		entered <- struct{}{}
 		<-release
 	})
@@ -1442,7 +1466,7 @@ func TestSearchCacheSWRBackgroundFailureIsInvisible(t *testing.T) {
 	}
 
 	// 修好注入的错误，并越过陈旧上限：必须转同步重建（staleServed 不增）。
-	cached.models.setFacetsErr(nil)
+	cached.models.setFacetBuildErr(nil)
 	clock.advance(DefaultConfig().CacheTTL * time.Duration(DefaultConfig().StaleMaxFactor))
 	third, err := cached.Search(ctx, userRegular, req)
 	if err != nil {
@@ -1608,7 +1632,7 @@ func TestSearchCacheSWRBackgroundPanicDoesNotKillProcess(t *testing.T) {
 	}
 	clock.advance(DefaultConfig().CacheTTL + time.Second)
 
-	cached.models.setFacetsHook(func() { panic("swr: injected panic") })
+	cached.models.setFacetBuildHook(func() { panic("swr: injected panic") })
 	got := searchWithin(t, cached, req, 3*time.Second) // 响应照旧（陈旧快照）
 	if got.TotalEstimate != 3 {
 		t.Fatalf("TotalEstimate = %d, want 3（后台 panic 不该影响当前响应）", got.TotalEstimate)
@@ -1623,7 +1647,7 @@ func TestSearchCacheSWRBackgroundPanicDoesNotKillProcess(t *testing.T) {
 	}
 
 	// 同一代际不重试：修好 panic 也只会在超过陈旧上限之后由同步重建救回来。
-	cached.models.setFacetsHook(nil)
+	cached.models.setFacetBuildHook(nil)
 	again := searchWithin(t, cached, req, 3*time.Second)
 	if again.TotalEstimate != 3 {
 		t.Fatalf("TotalEstimate = %d, want 3（panic 之后仍在 stale 窗口内）", again.TotalEstimate)
@@ -1646,4 +1670,356 @@ func TestSearchCacheSWRBackgroundPanicDoesNotKillProcess(t *testing.T) {
 		t.Fatalf("panic 之后的同步重建结果与回源不一致:\n got %+v/%d\nwant %+v/%d",
 			recovered.Items, recovered.TotalEstimate, want.Items, want.TotalEstimate)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// 单遍重建（设计稿 §13）
+// ---------------------------------------------------------------------------
+//
+// 这一节钉住「无分面筛选时，一次重建 = ListRepresentativeIDs + TagsForModels + Go 聚合」：
+//
+//   - **等价（最重要）**：同一数据集上，单遍聚合出来的 Facets/TotalEstimate/versionCount/
+//     Items 与「FacetsVisible + 快照」那条路径逐字段相等（含每类型的顺序与截断）；
+//   - **形状**：无筛选时不发 FacetsVisible；有筛选时发 FacetsVisible 且不发 TagsForModels
+//     （§13.1 的适用范围是刻意收窄的：有筛选时每个类型要看"忽略自己"的集合，无法共享一次扫描）；
+//   - **退路**：单遍取标签出错 → 退回 FacetsVisible，结果不变，且记一次退路计数；
+//   - **变异**：把"数代表版本"改成"数标签出现次数（整组所有版本）"→ 等价用例必须红。
+//
+// 为什么这些用例必须存在：单遍把"分面"从一条 SQL 变成了应用层聚合。口径一旦与适配器
+// 的 SQL 分叉（数了非代表版本、漏了截断、顺序不同），表现只是"徽标数字有点怪"——
+// 没有对照用例就永远发现不了。
+
+// seedFacetLibrary 是 §13 的数据集（与 seedSnapshotLibrary 分开，因为它要覆盖 ACL）：
+//
+//	组 fa：fa-1.0 / fa-1.9 / fa-1.10（代表，标签 miku multi song）
+//	       —— oldonly 只挂在 fa-1.0/fa-1.9 上：分面必须是 0（只数代表版本）
+//	组 fb：fb-1.0 / fb-2.0（代表，标签 luka song）
+//	组 fc：fc-1.0（标签 miku）/ fc-2.0（受限给 grp-other，标签 luka cliff）
+//	       —— ACL 挡掉版本号更大的 fc-2.0 ⇒ 代表退回 fc-1.0，cliff 不得出现在分面里
+//	未分组：solo（标签 miku）
+//	完全不可见：hub（受限给 grp-other，标签 ghost song）
+//
+// 因此 userRegular（不在任何组）看到 4 个代表：fa-1.10 / fb-2.0 / fc-1.0 / solo。
+func seedFacetLibrary(t *testing.T, ta *testApp) {
+	t.Helper()
+	var (
+		miku    = domain.Tag{ID: "tag-author-miku", Type: domain.TagAuthor, Name: "Hatsune Miku", Canonical: "hatsune miku"}
+		luka    = domain.Tag{ID: "tag-author-luka", Type: domain.TagAuthor, Name: "Luka", Canonical: "luka"}
+		// alpha 的计数（1）低于 miku（3），但名字排在它前面：用来钉住"先按 count DESC、
+		// 再按 name ASC"，而不是只按名字排。缺了它，把排序写成 name ASC 单键也能全绿。
+		alpha   = domain.Tag{ID: "tag-author-alpha", Type: domain.TagAuthor, Name: "Alpha", Canonical: "alpha"}
+		song    = domain.Tag{ID: "tag-work-song", Type: domain.TagWork, Name: "Song", Canonical: "song"}
+		multi   = domain.Tag{ID: "tag-custom-multi", Type: domain.TagCustom, Name: "Multi", Canonical: "multi"}
+		oldOnly = domain.Tag{ID: "tag-custom-oldonly", Type: domain.TagCustom, Name: "Old Only", Canonical: "old only"}
+		cliff   = domain.Tag{ID: "tag-custom-cliff", Type: domain.TagCustom, Name: "Cliff", Canonical: "cliff"}
+		ghost   = domain.Tag{ID: "tag-custom-ghost", Type: domain.TagCustom, Name: "Ghost", Canonical: "ghost"}
+	)
+	grpOther := domain.GroupID("grp-other")
+	type row struct {
+		id     domain.ModelID
+		name   string
+		group  domain.ModelGroupID
+		sort   int64
+		stamp  int
+		tags   []domain.Tag
+		hidden bool
+	}
+	for _, r := range []row{
+		{"fa-1.0", "Fa 1.0", "grp-fa", 1_000_000, 0, []domain.Tag{miku, oldOnly}, false},
+		{"fa-1.9", "Fa 1.9", "grp-fa", 1_900_000, 1, []domain.Tag{miku, oldOnly, multi}, false},
+		{"fa-1.10", "Fa 1.10", "grp-fa", 10_100_000, 2, []domain.Tag{miku, multi, song}, false},
+		{"fb-1.0", "Fb 1.0", "grp-fb", 1_000_000, 3, []domain.Tag{luka}, false},
+		{"fb-2.0", "Fb 2.0", "grp-fb", 2_000_000, 4, []domain.Tag{luka, alpha, song}, false},
+		{"fc-1.0", "Fc 1.0", "grp-fc", 1_000_000, 5, []domain.Tag{miku}, false},
+		{"fc-2.0", "Fc 2.0", "grp-fc", 2_000_000, 6, []domain.Tag{luka, cliff}, true},
+		{"solo", "Solo Model", "", 0, 7, []domain.Tag{miku}, false},
+		{"hub", "Hidden Hub", "", 0, 8, []domain.Tag{ghost, song}, true},
+	} {
+		m := &fakeModel{
+			id: r.id, displayName: r.name, state: domain.ModelPublished,
+			groupID: r.group, versionSort: r.sort, rowVersion: 1,
+			updatedAt: fixedNow.Add(time.Duration(r.stamp) * time.Minute),
+			tags:      r.tags, restricted: r.hidden, allowedGroups: []domain.GroupID{grpOther},
+		}
+		ta.models.add(m)
+	}
+	ta.models.setComputeSearch()
+}
+
+// facetCountOf 返回某个分面里某标签的计数（0 表示未列出）。
+func facetCountOf(counts []domain.FacetCount, id domain.TagID) int {
+	for _, c := range counts {
+		if c.TagID == id {
+			return c.Count
+		}
+	}
+	return 0
+}
+
+// sameItems 比较两页 Items，把"都空"视为相等（nil 与空切片是 Go 的空表示差异）。
+//
+// 为什么不直接用 reflect.DeepEqual：空结果下缓存路径（快照切出空窗口，Items 未赋值 → nil）
+// 与整查路径（make(...,0,n) → 空切片）本来就不等，这条差异在 §13 之前就存在，
+// 与本节的"分面口径"无关。用例要钉的是"有没有条目、条目是什么"，不是空切片的表示。
+func sameItems(a, b []domain.ModelSummary) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// rebuildOnce 在**同一个事务、同一份数据**里跑两条分面路径，返回它们的产物：
+//
+//	single —— buildCaches（无分面筛选时它内部走单遍：ListRepresentativeIDs + TagsForModels + 聚合）
+//	oracle —— 直接调 FacetsVisible（"FacetsVisible + 快照"那条 SQL 口径）
+//
+// 同一事务比较的意义：Facets/TotalEstimate/versionCount 的任何差异都只能来自实现口径，
+// 不会掺进"两次请求之间数据变了"或"两个实例装配不同"这类噪声。
+func rebuildOnce(t *testing.T, ta *testApp, p domain.Principal, req SearchRequest) (single, oracle domain.Facets, ids []domain.ModelID, counts []int32) {
+	t.Helper()
+	ctx := t.Context()
+	err := ta.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		vis, err := ta.authorizer.Resolve(ctx, tx, p)
+		if err != nil {
+			return err
+		}
+		spec, err := ta.planner.Parse(req.Query, req.Filters, req.Limit, domain.WithUngrouped(req.Ungrouped))
+		if err != nil {
+			return err
+		}
+		fac, snap, err := ta.buildCaches(ctx, tx, vis, spec, ta.clock.Now())
+		if err != nil {
+			return err
+		}
+		if snap == nil {
+			t.Fatalf("buildCaches 没有产出快照（用例假设失败）")
+		}
+		single, ids, counts = fac.facets, snap.ids, snap.counts
+		oracle, err = tx.Models().FacetsVisible(ctx, vis, spec)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("rebuildOnce: %v", err)
+	}
+	return single, oracle, ids, counts
+}
+
+// TestFacetsOnePassMatchesFacetQuery 是 §13 最重要的用例（等价）：
+//
+// 同一数据集上，「单遍重建」与「FacetsVisible + 快照」两条路径的 Facets/TotalEstimate/
+// versionCount/Items **逐字段相等**。覆盖：无筛选、关键词、ACL 挡掉一个版本、Ungrouped、空结果。
+//
+// 两个层次都断言：
+//   - 同一事务里 buildCaches（单遍）vs FacetsVisible（SQL）——分面口径本身；
+//   - 开缓存实例 vs 关缓存实例（SearchVisible 整查）——Items/总数/versionCount 的端到端等价。
+//
+// 变异自检（真的红过）：把分面计数改成"按标签出现次数（整组所有版本）"→ 见
+// TestFacetsOnePassMutationCountsEveryVersion。
+func TestFacetsOnePassMatchesFacetQuery(t *testing.T) {
+	cases := []struct {
+		name string
+		req  SearchRequest
+	}{
+		{"无筛选", SearchRequest{Limit: 10}},
+		{"关键词", SearchRequest{Query: "Solo", Limit: 10}},
+		{"ACL 挡掉代表版本后（数据集固有）", SearchRequest{Limit: 10}},
+		{"Ungrouped", SearchRequest{Limit: 10, Ungrouped: true}},
+		{"空结果", SearchRequest{Query: "zzzz-nohit", Limit: 10}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cached, plain := newFacetApps(t)
+
+			single, oracle, ids, counts := rebuildOnce(t, cached, userRegular, tc.req)
+			if !reflect.DeepEqual(single, oracle) {
+				t.Fatalf("单遍分面 != FacetsVisible 分面:\n single = %+v\n oracle = %+v", single, oracle)
+			}
+			if len(counts) != len(ids) {
+				t.Fatalf("快照 counts = %d 条, want %d（与 ids 对齐）", len(counts), len(ids))
+			}
+
+			got, err := cached.Search(context.Background(), userRegular, tc.req)
+			if err != nil {
+				t.Fatalf("cached Search: %v", err)
+			}
+			want, err := plain.Search(context.Background(), userRegular, tc.req)
+			if err != nil {
+				t.Fatalf("plain Search: %v", err)
+			}
+			if !sameItems(got.Items, want.Items) {
+				t.Fatalf("Items 不等:\n got %+v\nwant %+v", got.Items, want.Items)
+			}
+			if got.TotalEstimate != want.TotalEstimate {
+				t.Fatalf("TotalEstimate = %d, want %d", got.TotalEstimate, want.TotalEstimate)
+			}
+			if !reflect.DeepEqual(got.Facets, want.Facets) {
+				t.Fatalf("Facets 不等:\n got %+v\nwant %+v", got.Facets, want.Facets)
+			}
+			// versionCount 是快照 aggregates 的产物，逐行对齐（Items 的 DeepEqual 已经覆盖，
+			// 这条路再显式说一次：它是"组口径"最容易掉的一列）。
+			for i := range got.Items {
+				if got.Items[i].VersionCount != want.Items[i].VersionCount {
+					t.Fatalf("第 %d 行 %s versionCount = %d, want %d", i, got.Items[i].ID,
+						got.Items[i].VersionCount, want.Items[i].VersionCount)
+				}
+			}
+		})
+	}
+}
+
+// TestFacetsOnePassCountsRepresentativeVersions 把 §4.6 的"数代表版本"口径钉死：
+//
+//   - oldonly 只挂在 fa-1.0/fa-1.9 上 → 分面里计数 0（根本不出现）；
+//   - cliff 只挂在被 ACL 挡掉的 fc-2.0 上 → 0；
+//   - ghost 挂在完全不可见的 hub 上 → 0；
+//   - miku 在 3 个代表上 → 3。
+//
+// 这条用例独立于"两条路径相等"，因为两边一起错（都按整组/全库计数）时等价断言是绿的。
+func TestFacetsOnePassCountsRepresentativeVersions(t *testing.T) {
+	cached, _ := newFacetApps(t)
+	single, _, ids, _ := rebuildOnce(t, cached, userRegular, SearchRequest{Limit: 10})
+
+	if len(ids) != 4 {
+		t.Fatalf("可见代表 = %v, want 4 个（fa-1.10/fb-2.0/fc-1.0/solo）", ids)
+	}
+	if got := facetCountOf(single.Author, "tag-author-miku"); got != 3 {
+		t.Fatalf("author miku = %d, want 3（fa-1.10 + fc-1.0 + solo）: %+v", got, single.Author)
+	}
+	if got := facetCountOf(single.Author, "tag-author-luka"); got != 1 {
+		t.Fatalf("author luka = %d, want 1（只有 fb-2.0；fc-2.0 被 ACL 挡掉）: %+v", got, single.Author)
+	}
+	// 顺序口径：count DESC 优先于 name ASC。alpha（1）名字最小、但 miku 有 3，
+	// 所以 miku 必须排在 alpha 前面。
+	if len(single.Author) != 3 || single.Author[0].TagID != "tag-author-miku" ||
+		single.Author[1].TagID != "tag-author-alpha" || single.Author[2].TagID != "tag-author-luka" {
+		t.Fatalf("author 顺序 = %+v, want [miku(3), alpha(1), luka(1)]（count DESC, name ASC）", single.Author)
+	}
+	if got := facetCountOf(single.Work, "tag-work-song"); got != 2 {
+		t.Fatalf("work song = %d, want 2（fa-1.10 + fb-2.0；hub 不可见）: %+v", got, single.Work)
+	}
+	if got := facetCountOf(single.Custom, "tag-custom-multi"); got != 1 {
+		t.Fatalf("custom multi = %d, want 1（只数代表版本 fa-1.10）: %+v", got, single.Custom)
+	}
+	for _, id := range []domain.TagID{"tag-custom-oldonly", "tag-custom-cliff", "tag-custom-ghost"} {
+		if got := facetCountOf(single.Custom, id); got != 0 {
+			t.Fatalf("custom %s = %d, want 0（非代表版本/不可见模型上的标签不进分面）: %+v",
+				id, got, single.Custom)
+		}
+	}
+}
+
+// TestFacetsOnePassPathSelection 用**端口调用次数**钉住 §13.1 的适用范围：
+//
+//	无分面筛选 → tags +1、facets 0（单遍）；有分面筛选 → tags 0、facets +1（分类型查询）。
+//
+// 为什么必须是形状断言：两条路径的**结果**在多数数据上完全相同（这正是等价用例要的），
+// 只有"发了哪条 SQL"能区分"单遍只在不带筛选时启用"。
+func TestFacetsOnePassPathSelection(t *testing.T) {
+	t.Run("无筛选走单遍", func(t *testing.T) {
+		ta := newTestApp(t)
+		seedFacetLibrary(t, ta)
+		if _, err := ta.Search(context.Background(), userRegular, SearchRequest{Limit: 10}); err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if got := ta.models.tagsCallCount(); got != 1 {
+			t.Fatalf("TagsForModels 次数 = %d, want 1（无筛选 → 单遍）", got)
+		}
+		if got := ta.models.facetsCallCount(); got != 0 {
+			t.Fatalf("FacetsVisible 次数 = %d, want 0（无筛选时不许再扫一遍可见集）", got)
+		}
+	})
+
+	t.Run("有筛选仍走 FacetsVisible", func(t *testing.T) {
+		ta := newTestApp(t)
+		seedFacetLibrary(t, ta)
+		req := SearchRequest{Limit: 10, Filters: domain.Filters{Author: []domain.TagID{"tag-author-miku"}}}
+		if _, err := ta.Search(context.Background(), userRegular, req); err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if got := ta.models.tagsCallCount(); got != 0 {
+			t.Fatalf("TagsForModels 次数 = %d, want 0（有筛选时每个类型要看忽略自己的集合，不能共享一次扫描）", got)
+		}
+		if got := ta.models.facetsCallCount(); got != 1 {
+			t.Fatalf("FacetsVisible 次数 = %d, want 1", got)
+		}
+	})
+}
+
+// TestFacetsOnePassFallsBackToFacetQuery 钉住 §13.4 的退路：
+//
+// 批量取标签失败 → 退回 FacetsVisible，结果与不注入错误时**逐字段相等**，
+// 且退路计数 +1（生产上同时打一条 Warn，避免"单遍静默失效、性能白给"）。
+func TestFacetsOnePassFallsBackToFacetQuery(t *testing.T) {
+	errInjected := errors.New("onepass: injected tags failure")
+
+	cached, _ := newFacetApps(t)
+	single, oracle, _, _ := rebuildOnce(t, cached, userRegular, SearchRequest{Limit: 10})
+	if !reflect.DeepEqual(single, oracle) {
+		t.Fatalf("用例前置失败：未注入时两条路径已经不等: %+v vs %+v", single, oracle)
+	}
+
+	ta := newTestApp(t)
+	seedFacetLibrary(t, ta)
+	ta.models.setTagsErr(errInjected)
+
+	got, err := ta.Search(context.Background(), userRegular, SearchRequest{Limit: 10})
+	if err != nil {
+		t.Fatalf("退路路径的检索失败（分面是可选加速，出错不该冒泡）: %v", err)
+	}
+	if !reflect.DeepEqual(got.Facets, single) {
+		t.Fatalf("退路分面 = %+v, want %+v（必须与单遍/未注入时逐字段相等）", got.Facets, single)
+	}
+	if got.TotalEstimate != 4 || len(got.Items) != 4 {
+		t.Fatalf("退路结果 = %d 条/总数 %d, want 4/4", len(got.Items), got.TotalEstimate)
+	}
+	if n := ta.models.tagsCallCount(); n != 1 {
+		t.Fatalf("TagsForModels 次数 = %d, want 1（先试单遍再退路）", n)
+	}
+	if n := ta.models.facetsCallCount(); n != 1 {
+		t.Fatalf("FacetsVisible 次数 = %d, want 1（退路必须补一次分面查询）", n)
+	}
+	if n := ta.flight.facetFallbackCount(); n != 1 {
+		t.Fatalf("facetFallbacks = %d, want 1（退路要可观测：日志之外还有计数）", n)
+	}
+}
+
+// TestFacetsOnePassMutationCountsEveryVersion 是等价用例的**变异自检**：
+//
+// 让 TagsForModels 返回整组所有版本的标签（= 按标签出现次数计数、不去重到版本），
+// 单遍分面必须**不再等于** FacetsVisible 的分面，且差异正好落在"只挂在非代表版本上的
+// 标签"上（oldonly：正确 0，变异后 2）。
+//
+// 这条用例的存在意义：它证明上面那条等价用例真的能发现"口径从代表版本退化成版本"这种
+// 最容易犯的错，而不是两边共用同一段代码的自说自话。
+func TestFacetsOnePassMutationCountsEveryVersion(t *testing.T) {
+	ta := newTestApp(t)
+	seedFacetLibrary(t, ta)
+	ta.models.setTagsWholeGroup(true)
+
+	single, oracle, _, _ := rebuildOnce(t, ta, userRegular, SearchRequest{Limit: 10})
+	if reflect.DeepEqual(single, oracle) {
+		t.Fatalf("变异没有被发现：单遍分面与 FacetsVisible 仍然相等（等价用例没有牙）:\n%+v", single)
+	}
+	if got, want := facetCountOf(single.Custom, "tag-custom-oldonly"), 2; got != want {
+		t.Fatalf("变异后 oldonly = %d, want %d（fa-1.0 + fa-1.9 两个非代表版本）", got, want)
+	}
+	if got := facetCountOf(oracle.Custom, "tag-custom-oldonly"); got != 0 {
+		t.Fatalf("FacetsVisible 的 oldonly = %d, want 0（对照组必须仍是代表版本口径）", got)
+	}
+	if got, want := facetCountOf(single.Author, "tag-author-miku"), 5; got != want {
+		t.Fatalf("变异后 author miku = %d, want %d（整组 3 + fc-1.0 + solo）", got, want)
+	}
+}
+
+// newFacetApps 造一对数据相同的实例（开缓存 / 关缓存），都带 §13 的 ACL 数据集。
+func newFacetApps(t *testing.T) (cached, plain *testApp) {
+	t.Helper()
+	cached = newTestApp(t)
+	seedFacetLibrary(t, cached)
+
+	cfg := DefaultConfig()
+	cfg.CacheDisabled = true
+	plain = newTestAppDeps(t, fixedClock{}, cfg, func(*fakeAuthorizer) {})
+	seedFacetLibrary(t, plain)
+	return cached, plain
 }

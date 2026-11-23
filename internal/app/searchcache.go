@@ -547,6 +547,17 @@ type swrCounters struct {
 	facetRefreshes    int64
 	snapshotRefreshes int64
 	errors            int64
+	// facetFallbacks 数「单遍分面退回 FacetsVisible」的次数（设计稿 §13.4 的退路）。
+	//
+	// 为什么要有计数（日志之外）：退路在**结果上完全不可见**——分面仍然正确，只是每次
+	// 重建都白扫一遍可见集。没有这个数字，"单遍一直失败"只能表现为"写后第一个请求总是慢"，
+	// 而那正是 §13 要修的症状本身（会被误读成"优化没生效"）。
+	//
+	// 为什么放在 flight 上而不是 App 上：这条路径只在缓存重建里跑（searchLead /
+	// refreshInBackground），而 flight 就是"每次重建"的登记表；而且它是唯一横跨请求
+	// goroutine 与后台刷新 goroutine 的共享状态。计数与 calls 共用一把锁：它同样是
+	// "每次重建"级别的低频写。
+	facetFallbacks int64
 }
 
 func newSearchFlight() *searchFlight {
@@ -581,6 +592,20 @@ func (f *searchFlight) recordBackgroundError() {
 	f.mu.Lock()
 	f.swr.errors++
 	f.mu.Unlock()
+}
+
+// recordFacetFallback 记一次「单遍分面失败 → 退回 FacetsVisible」（设计稿 §13.4 的退路）。
+func (f *searchFlight) recordFacetFallback() {
+	f.mu.Lock()
+	f.swr.facetFallbacks++
+	f.mu.Unlock()
+}
+
+// facetFallbackCount 返回退路的累计次数（用例断言；生产靠同一处的 Warn 日志告警）。
+func (f *searchFlight) facetFallbackCount() int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.swr.facetFallbacks
 }
 
 // swrStats 返回累计计数（调用方：App.SWRStats / App.CacheSWRStats）。
@@ -954,7 +979,7 @@ func (a *App) searchLead(ctx context.Context, tx Tx, vis domain.VisibilityFilter
 //
 //	fac   —— 分面/总数快照；只有 snap != nil 时才有意义（总数 = 快照条数）；
 //	snap  —— 代表 id 快照；nil 表示"这一份不值得存"（太大 / 聚合查询失败，见 buildIDSnapshot）；
-//	fatal —— 让**本次回源**必然失败的错误（分面查询失败）。快照构建失败**不算** fatal：
+//	fatal —— 让**本次回源**必然失败的错误（分面构建失败）。快照构建失败**不算** fatal：
 //	         缓存只是加速手段，没有快照仍能把这一页整查出来。
 func (a *App) buildCaches(ctx context.Context, tx Tx, vis domain.VisibilityFilter,
 	spec domain.SearchSpec, now time.Time) (facetSnapshot, *idSnapshot, error) {
@@ -962,12 +987,128 @@ func (a *App) buildCaches(ctx context.Context, tx Tx, vis domain.VisibilityFilte
 	if snap == nil {
 		return facetSnapshot{}, nil, nil
 	}
-	// 分面单独查：它与列表无关，未命中该付就付；命中路径则完全不发（§10 的缓存）。
-	facets, err := tx.Models().FacetsVisible(ctx, vis, spec)
+	// 分面：无分面筛选时用**单遍**（§13.2）——代表 id 列表这一步本来就要做，再批量取
+	// 这些代表的标签就能在 Go 里聚合，省掉 FacetsVisible 对可见集的第二次全扫
+	// （50k 实测那一条 247.6 ms）。有筛选时退回分类型查询（§13.1，见 facetsFor）。
+	facets, err := a.facetsFor(ctx, tx, vis, spec, snap.ids)
 	if err != nil {
 		return facetSnapshot{}, nil, err
 	}
 	return facetSnapshot{total: len(snap.ids), facets: facets, storedAt: now}, snap, nil
+}
+
+// facetsFor 计算一次重建所需的分面（设计稿 §13）。
+//
+// 路径选择（§13.1 有意收窄）：
+//
+//   - **没有分面筛选**（spec.Filters 为空）→ 单遍：代表 id 已经在手（ListRepresentativeIDs
+//     的结果），批量取它们的标签（TagsForModels），在应用层聚合（FacetsFromTags）。
+//     关键词不影响这个判断——它只是同一个 WHERE 条件，代表 id 列表里已经体现了。
+//   - **有分面筛选** → 保持 FacetsVisible：每个类型要看"忽略自己"的集合，无法共享一次
+//     扫描；这时硬套单遍只能给出一份错的（或需要多次扫描的）分面。
+//
+// 退路（§13.4）：单遍的批量取标签失败时退回 FacetsVisible。正确性不依赖加速手段，
+// 因此这里**不**把错误上抛；但也不静默——记一次退路计数并打一条 Warn（按"重建"频率，
+// 不是按请求频率，不会刷屏）。若不计数，"单遍一直失败"只能表现为"写后首个请求一直慢"，
+// 而那正是本节要修的症状本身。
+//
+// ids 来自快照（**整份**代表列表，不是本页窗口）：分面是整份可见集的聚合，与分页无关。
+func (a *App) facetsFor(ctx context.Context, tx Tx, vis domain.VisibilityFilter,
+	spec domain.SearchSpec, ids []domain.ModelID) (domain.Facets, error) {
+	if spec.Filters.IsEmpty() {
+		tags, err := tx.Models().TagsForModels(ctx, ids)
+		if err == nil {
+			return FacetsFromTags(ids, tags), nil
+		}
+		// 只有缓存重建会走到这里（searchLead / refreshInBackground），而那时 flight 必然
+		// 存在（缓存关闭时整条缓存路径不存在，见 New）；判空是为了让直接调 buildCaches 的
+		// 用例也不必先装配 flight。
+		if a.flight != nil {
+			a.flight.recordFacetFallback()
+		}
+		a.log.Warn("search: one-pass facet rebuild failed; falling back to facet query",
+			"err", err, "ids", len(ids))
+	}
+	return tx.Models().FacetsVisible(ctx, vis, spec)
+}
+
+// FacetsFromTags 在 Go 里把「代表版本 id + 它们的标签」聚合成五个分面（设计稿 §13.2 第 3 步）。
+//
+// 口径必须与适配器的 FacetsVisible（SQL 聚合）**逐字段一致**，适配器层有对照用例：
+//
+//   - 每个**代表版本**对自己挂的每个标签各计 1：非代表版本的标签不计（§4.6 记录在案的
+//     "只挂非代表版本的标签在徽标里显示 0"正是这条的直接后果）；
+//   - 同一类型内按 count DESC、name ASC 排序，每类型截断到 domain.FacetLimit 条
+//     （与 SQL 的 `ORDER BY c DESC, t.name ASC` + 每类型截断同一口径）；
+//   - 空类型返回**空切片**而不是 nil：与两个适配器的分面输出一致（JSON 里是 [] 不是 null，
+//     reflect.DeepEqual 下也能与 SQL 路径逐字段对比）；
+//   - 未知类型直接丢弃：SQL 侧只查 domain.FacetTypes 这五类，不可能多出来。
+//
+// 并列次序（count 与 name 都相同）在 SQL 里是未定义的；这里按 TagID 补足确定性，
+// 否则 map 迭代序会让结果随机。它只可能影响"恰好卡在 200 条截断边界上的并列组"，
+// 而那一组的取舍在 SQL 侧本来也不确定。
+//
+// 为什么导出：适配器层的等价用例要拿它和**真实 SQL** 的分面逐字段对照。在用例里复刻
+// 一份聚合逻辑等于让"实现"和"校验"一起漂——这正是 §13 最需要避免的分叉。
+func FacetsFromTags(ids []domain.ModelID, tagsByModel map[domain.ModelID][]domain.Tag) domain.Facets {
+	type tagAcc struct {
+		name  string
+		typ   domain.TagType
+		count int
+	}
+	// 预分配一个"标签种类量级"的容量（常见几千到几十万关联、几百个标签）：
+	// 不预估时 map 会反复扩容，而这一步在 25k 组上要跑 12.5 万次。
+	acc := make(map[domain.TagID]*tagAcc, 256)
+	for _, id := range ids {
+		for _, tag := range tagsByModel[id] {
+			a := acc[tag.ID]
+			if a == nil {
+				a = &tagAcc{name: tag.Name, typ: tag.Type}
+				acc[tag.ID] = a
+			}
+			a.count++
+		}
+	}
+	out := domain.Facets{
+		Author:    []domain.FacetCount{},
+		Work:      []domain.FacetCount{},
+		Character: []domain.FacetCount{},
+		Rating:    []domain.FacetCount{},
+		Custom:    []domain.FacetCount{},
+	}
+	for id, a := range acc {
+		c := domain.FacetCount{TagID: id, Type: a.typ, Name: a.name, Count: a.count}
+		switch a.typ {
+		case domain.TagAuthor:
+			out.Author = append(out.Author, c)
+		case domain.TagWork:
+			out.Work = append(out.Work, c)
+		case domain.TagCharacter:
+			out.Character = append(out.Character, c)
+		case domain.TagRating:
+			out.Rating = append(out.Rating, c)
+		case domain.TagCustom:
+			out.Custom = append(out.Custom, c)
+		}
+	}
+	// 逐类型排序 + 截断。用指针遍历五个字段（而不是把切片装进一个临时 [][] 再写回）：
+	// 截断会改切片头，写回必须落到结构体字段上，否则截断静默失效。
+	for _, list := range []*[]domain.FacetCount{&out.Author, &out.Work, &out.Character, &out.Rating, &out.Custom} {
+		sort.Slice(*list, func(i, j int) bool {
+			a, b := (*list)[i], (*list)[j]
+			if a.Count != b.Count {
+				return a.Count > b.Count
+			}
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			return a.TagID < b.TagID
+		})
+		if len(*list) > domain.FacetLimit {
+			*list = (*list)[:domain.FacetLimit]
+		}
+	}
+	return out
 }
 
 // storeCaches 把一次构建的结果**一起**写入两份缓存。

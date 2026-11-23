@@ -10,9 +10,6 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
 
-// facetLimit 是单个分面返回的计数条目上限（防止自定义标签过多时无界返回）。
-const facetLimit = 200
-
 // materializeHint 强制 MariaDB 物化派生表里的**可见集**，而不是把它合并回外层。
 //
 // 为什么需要：可见集同时含可见性谓词、关键词条件与分面条件，一旦被合并回外层，
@@ -522,7 +519,18 @@ func (r *modelRepo) countVisible(ctx context.Context, vis domain.VisibilityFilte
 // 于是查询条数从固定 5 条降到 1 条（无分面筛选）~ k+1 条（k 个类型有筛选），
 // 且同一份可见集在每个分组里只扫一遍。实测 facet_only 从 1,370 ms 降到约 250 ms。
 func (r *modelRepo) facets(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (domain.Facets, error) {
-	var out domain.Facets
+	// 五个切片**预先置成空切片**而不是 nil：分面现在除了本函数的 SQL 聚合，还有应用层
+	// 的单遍聚合（设计稿 §13，app.FacetsFromTags）。两条路径必须逐字段相等，而 nil 与
+	// `[]` 在 reflect.DeepEqual 下不等、在 JSON 里一个是 null 一个是 []——同一次检索
+	// 换个路径就换一种空值形状，客户端得同时防两种。SQLite 侧本来就走空切片
+	// （tagCounts 初始化 out := []domain.FacetCount{}），这里对齐它，两个后端也一致。
+	out := domain.Facets{
+		Author:    []domain.FacetCount{},
+		Work:      []domain.FacetCount{},
+		Character: []domain.FacetCount{},
+		Rating:    []domain.FacetCount{},
+		Custom:    []domain.FacetCount{},
+	}
 	for _, group := range facetGroups(spec.Filters) {
 		counts, err := r.facetGroupCounts(ctx, vis, spec, group)
 		if err != nil {
@@ -580,7 +588,7 @@ func facetGroups(f domain.Filters) []facetGroup {
 //     查询扫描 5,369,234 行 / 985 ms），派生表只物化一次（13 ms）。
 //  2. 最内层只 GROUP BY mt.tag_id，不 JOIN tags —— 避免为每个关联行回查一次 tags；
 //     聚合结果（几百行）再 JOIN tags 补 type/name。
-//  3. 用 ROW_NUMBER() 按类型排名并截断到 facetLimit，保持「每类型最多 200 条、
+//  3. 用 ROW_NUMBER() 按类型排名并截断到 domain.FacetLimit，保持「每类型最多 200 条、
 //     按 COUNT 降序、同数按 name 升序」的原语义。
 //
 // 计数用 COUNT(*) 而不是 COUNT(DISTINCT mt.model_id)：model_tags 的主键是
@@ -615,7 +623,7 @@ func (r *modelRepo) facetGroupCounts(ctx context.Context, vis domain.VisibilityF
 		         GROUP BY mt.tag_id) g
 		  JOIN tags t ON t.id = g.tid
 	) y WHERE y.rn <= ? ORDER BY y.type ASC, y.rn ASC`)
-	qargs = append(qargs, normalizeLimit(facetLimit))
+	qargs = append(qargs, normalizeLimit(domain.FacetLimit))
 
 	rows, err := r.q.QueryContext(ctx, b.String(), qargs...)
 	if err != nil {
@@ -818,18 +826,32 @@ func facetClause(f domain.Filters, skip *domain.TagType) (string, []any) {
 	return strings.Join(parts, " AND "), args
 }
 
-// tagsForModels 批量读取多个模型的标签，避免 N+1 查询。
+// tagsForModels 批量读取多个模型的标签，避免 N+1 查询（列表路径专用）。
+//
+// ordered=true：列表条目里的 Tags 需要一个稳定顺序（同一行在两次请求里 JSON 一致）。
 func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
+	return r.scanTagsForModels(ctx, ids, true)
+}
+
+// scanTagsForModels 是"按 id 批量取标签"的**唯一**扫描实现（列表与分面单遍共用）。
+//
+// ordered 只决定要不要 `ORDER BY t.type, t.canonical`，不改变取到的行：
+//   - 列表路径（buildSummaries）要稳定顺序，否则同一行的 Tags 可能每次请求不一样；
+//   - 分面聚合（TagsForModels）**不需要**顺序——计数的结果与标签顺序无关。这条排序在
+//     20k/10k 组基准库上实测要 ~88 ms（IN 列表会被物化成临时表，再对 5 万行做 filesort），
+//     比取数本身（~64 ms）还贵，所以分面路径不让它付这笔钱（见 TagsForModels 的注释）。
+func (r *modelRepo) scanTagsForModels(ctx context.Context, ids []domain.ModelID, ordered bool) (map[domain.ModelID][]domain.Tag, error) {
 	out := map[domain.ModelID][]domain.Tag{}
 	if len(ids) == 0 {
 		return out, nil
 	}
-	args := idArgs(ids)
-	rows, err := r.q.QueryContext(ctx,
-		`SELECT mt.model_id, t.id, t.type, t.name, t.canonical
+	query := `SELECT mt.model_id, t.id, t.type, t.name, t.canonical
 		 FROM model_tags mt JOIN tags t ON t.id = mt.tag_id
-		 WHERE mt.model_id IN (`+placeholders(len(ids))+`)
-		 ORDER BY t.type ASC, t.canonical ASC`, args...)
+		 WHERE mt.model_id IN (` + placeholders(len(ids)) + `)`
+	if ordered {
+		query += ` ORDER BY t.type ASC, t.canonical ASC`
+	}
+	rows, err := r.q.QueryContext(ctx, query, idArgs(ids)...)
 	if err != nil {
 		return nil, fmt.Errorf("mariadb: tags for models: %w", err)
 	}
@@ -846,6 +868,48 @@ func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (ma
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("mariadb: iterate model tags: %w", err)
+	}
+	return out, nil
+}
+
+// tagsForModelsBatch 是 TagsForModels 单条 IN 查询的 id 上限（设计稿 §13.2 第 2 步）。
+//
+// 为什么要分批：50k 逐版本库的代表 id 有 5 万条，而一条 IN 的占位符数量受驱动/服务端
+// 上限约束（MariaDB 侧最多 65,535 个占位符，SQLite 侧 SQLITE_MAX_VARIABLE_NUMBER 是
+// 32766）。超过上限不是"慢"，而是整条重建直接失败——随后每次重建都走退路，单遍白做。
+// 分批不改变结果（每个 id 只落在一批里），也不改变"按 model_id 索引驱动"的形状。
+//
+// 每批 10000 是实测 + 上限的折中（20k/10k 组基准库，5~10 次重复）：
+// 一批 1000 时 10 次往返让取标签从 ~64 ms 涨到 ~85–130 ms（抖动），而 10000 仍在
+// SQLite 的 32766 参数上限之内——逐版本 50k 库因此最多 5 批，不会撞上限。
+const tagsForModelsBatch = 10000
+
+// TagsForModels 批量返回若干模型的标签（设计稿 §13.2 第 2 步）。
+//
+// 与 tagsForModels 同一条扫描实现（同一个 SELECT/JOIN/IN 形状），只有两处区别：
+//
+//  1. **不带 ORDER BY**：分面聚合只数数，标签顺序不影响结果。基准库实测这条排序要
+//     ~88 ms（IN 列表被物化成临时表后对 5 万行 filesort），比取数本身还贵——分面路径
+//     没有理由付它。列表路径仍走带排序的 tagsForModels（那里需要稳定的 JSON 顺序）。
+//  2. **按批**发（见 tagsForModelsBatch）：50k 逐版本库超过绑定参数上限会让整次重建
+//     退路，而退路比不做还慢。
+//
+// 口径与 FacetsVisible 严丝合缝（见 ports.go 的契约）：一个 (model_id, tag_id) 一行、
+// 不做可见性过滤、不存在的 id 自然缺席。适配器层有"与 FacetsVisible 逐字段相等"的对照用例。
+func (r *modelRepo) TagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
+	out := make(map[domain.ModelID][]domain.Tag, len(ids))
+	for start := 0; start < len(ids); start += tagsForModelsBatch {
+		end := start + tagsForModelsBatch
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part, err := r.scanTagsForModels(ctx, ids[start:end], false)
+		if err != nil {
+			return nil, err
+		}
+		for id, tags := range part {
+			out[id] = tags
+		}
 	}
 	return out, nil
 }

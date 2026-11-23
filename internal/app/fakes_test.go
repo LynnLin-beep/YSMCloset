@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +102,11 @@ type fakeModel struct {
 	// restricted / allowedGroups 表达"该版本挂了只授权给某些组的受限标签"。
 	restricted    bool
 	allowedGroups []domain.GroupID
+	// tags 是该版本挂的标签（设计稿 §13 单遍分面聚合的唯一数据源）。
+	//
+	// 顺序无关：分面按 (count DESC, name ASC) 重新排序。同一标签在一个版本里只出现
+	// 一次——model_tags 的主键就是这么定义的，假件不模拟"同一标签挂两次"这种违约数据。
+	tags []domain.Tag
 }
 
 func (m *fakeModel) visibleTo(p domain.Principal) bool {
@@ -169,8 +175,22 @@ type fakeModels struct {
 	// facetsHook / facetsErr 供 §12 的 SWR 用例用：hook 在 FacetsVisible 返回**之前**调用
 	// （把后台刷新卡在中间，好让"刷新期间到来的请求"有窗口可测）；err 让分面查询直接失败
 	// （后台刷新失败路径——响应必须照旧返回旧快照）。
+	//
+	// §13 之后"分面是谁算的"有两种可能（单遍 / FacetsVisible），所以另有 tagsHook/tagsErr：
+	// SWR 用例要求"整次重建失败"，两条路径都得能被注入，否则只注入一侧会命中另一侧的退路。
 	facetsHook func()
 	facetsErr  error
+	// tagsCalls 数 TagsForModels（单遍路径的批量取标签）被调用的次数。
+	//
+	// 它与 facetsCalls 的比例是"这次重建走了哪条路径"的直接证据：无分面筛选 → 单遍
+	// （tags +1、facets 不变）；有筛选或单遍失败退路 → facets +1。
+	tagsCalls int
+	tagsHook  func()
+	tagsErr   error
+	// tagsWholeGroup 是 §13 等价用例的**变异开关**：为真时 TagsForModels 返回**整组所有
+	// 版本**的标签（而不是只返回传入的代表版本）。这就等于"按标签出现次数计数、不去重到
+	// 版本"——分面必须只数代表版本，于是等价用例必须因此变红（见 TestFacetsOnePassMutation）。
+	tagsWholeGroup bool
 	// hiddenByID 让 ByIDs 对这些 id "取不回"：模拟快照建好后行被删/不可见，
 	// 用来单独钉住"行数不匹配 ⇒ 快照失效"这条路径（不必真的改数据）。
 	hiddenByID map[domain.ModelID]bool
@@ -276,6 +296,71 @@ func (f *fakeModels) setFacetsErr(err error) {
 	f.facetsErr = err
 }
 
+// setFacetBuildHook 让"重建分面"在**两条路径**上都卡住：单遍的 TagsForModels 与
+// 退路的 FacetsVisible 各挂同一个回调（谁先到谁先卡）。
+//
+// 为什么 SWR 用例要用这个而不是 setFacetsHook：§13 之后无筛选重建先走单遍，
+// 只卡 FacetsVisible 等于"卡住一条根本不会执行的分支"，用例会在超时上红，
+// 而不是在它想钉的语义上红。
+func (f *fakeModels) setFacetBuildHook(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.facetsHook, f.tagsHook = fn, fn
+}
+
+// setFacetBuildErr 让"重建分面"整体失败：两条路径都注入同一个错误（理由同上）。
+func (f *fakeModels) setFacetBuildErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.facetsErr, f.tagsErr = err, err
+}
+
+// setTagsErr 让 TagsForModels 以给定错误失败（nil 恢复正常行为）：钉住 §13 的退路
+// "单遍出错 → 退回 FacetsVisible，结果不变"。
+func (f *fakeModels) setTagsErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tagsErr = err
+}
+
+// setTagsWholeGroup 打开 §13 等价用例的变异开关（见 tagsWholeGroup 字段注释）。
+func (f *fakeModels) setTagsWholeGroup(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tagsWholeGroup = on
+}
+
+// tagsCallCount 返回 TagsForModels（单遍取标签）被调用的次数。
+func (f *fakeModels) tagsCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tagsCalls
+}
+
+// matchesKeywords 复刻适配器关键词谓词的**可用子集**（§13 等价用例需要"关键词真的
+// 能缩小可见集"，否则关键词那一行测的其实还是无筛选）。
+//
+// 生产谓词是 AND 语义：所有前缀词元都要命中（FTS5 前缀）且所有 CJK 字面都要包含
+// （search_key/display_name 的 LIKE）。这里按 display_name 的 casefold 归一键做
+// "前缀词 = 子串（前缀更严，子串更宽，但用例只用一个词，不区分）+ CJK 字面包含"，
+// 不复刻 FTS5 的分词与排序——那部分的权威在适配器层用例里。
+func (m *fakeModel) matchesKeywords(spec domain.SearchSpec) bool {
+	key := strings.ToLower(m.displayName)
+	for _, term := range spec.PrefixTerms {
+		term = strings.ToLower(strings.TrimSpace(term))
+		if term != "" && !strings.Contains(key, term) {
+			return false
+		}
+	}
+	for _, lit := range spec.CJKLiterals {
+		lit = strings.TrimSpace(lit)
+		if lit != "" && !strings.Contains(key, lit) {
+			return false
+		}
+	}
+	return true
+}
+
 // principalOf 用可见集反构主体（假件的可见性判定与生产 visibleClause 同源：只看组）。
 func principalOf(vis domain.VisibilityFilter) domain.Principal {
 	return domain.Principal{UserID: vis.UserID, Role: vis.Role, Groups: vis.GroupIDs}
@@ -315,7 +400,7 @@ func (f *fakeModels) snapshotRows(vis domain.VisibilityFilter, spec domain.Searc
 	p := principalOf(vis)
 	visible := make([]*fakeModel, 0, len(f.byID))
 	for _, m := range f.byID {
-		if m.visibleTo(p) {
+		if m.visibleTo(p) && m.matchesKeywords(spec) {
 			visible = append(visible, m)
 		}
 	}
@@ -382,9 +467,10 @@ func (f *fakeModels) computeSearchVisible(vis domain.VisibilityFilter, spec doma
 			items = append(items, summary)
 		}
 	}
-	// 分面与 FacetsVisible 返回**同一份**（fakeFacets）：未命中路径现在从 FacetsVisible 取分面、
-	// 关缓存实例从整查取分面，两边必须可比，否则等价性用例测的就不是同一件事。
-	return &domain.SearchResult{Items: items, TotalEstimate: len(rows), Facets: fakeFacets()}
+	// 分面与 FacetsVisible 返回**同一份**（同一段 facetsForVisible）：未命中路径现在从
+	// FacetsVisible 取分面、关缓存实例从整查取分面，两边必须可比，否则等价性用例测的
+	// 就不是同一件事。
+	return &domain.SearchResult{Items: items, TotalEstimate: len(rows), Facets: f.facetsForVisible(vis, spec)}
 }
 
 // add 登记一个版本行；groupID 为空表示它就是自己一组。
@@ -575,19 +661,86 @@ func (f *fakeModels) facetsCallCount() int {
 	return f.facetsCalls
 }
 
-// fakeFacets 是假件给出的**确定性分面**（与行数据无关，只用来区分"分面被算过"与"没算"）。
+// facetsForVisible 是假件对**适配器分面 SQL** 的独立复刻（设计稿 §13 的对照口径）：
 //
-// 为什么用常量而不是从 byID 现算：本包的用例关心的是"分面是谁算的、有没有回填到响应"，
-// 而不是分面算法本身（那在适配器层有用例）。用常量还能让"未命中路径忘了调 FacetsVisible"
-// 立刻表现为"响应里分面为空"，从而被等价性用例抓住。
-func fakeFacets() domain.Facets {
-	return domain.Facets{
-		Author: []domain.FacetCount{{TagID: "tag-fake-author", Type: domain.TagAuthor, Name: "Fake Author", Count: 2}},
-		Custom: []domain.FacetCount{{TagID: "tag-fake-custom", Type: domain.TagCustom, Name: "Fake Custom", Count: 1}},
+//	SELECT t.id, t.type, t.name, COUNT(*)
+//	  FROM model_tags mt JOIN <可见代表集> v ON v.id = mt.model_id
+//	  JOIN tags t ON t.id = mt.tag_id
+//	 GROUP BY t.id ORDER BY c DESC, t.name ASC   （每类型最多 domain.FacetLimit 条）
+//
+// 刻意**不复用** app.FacetsFromTags：§13 的等价用例要比的是"两份独立实现"——
+// 一份在这个假件里（代表 SQL 的聚合口径），一份在用例层的单遍重建里。共用一份实现
+// 会让两边同时错、同时绿，等价断言就退化成"函数等于它自己"。
+//
+// 与 SQL 的唯一差异是并列时的次序：SQL 的 `ORDER BY c DESC, name ASC` 对 (c, name)
+// 相同的行不定义顺序，实现里按 TagID 补足确定性（否则 map 迭代序会让用例随机红）。
+// 用例数据避免在截断边界上出现 (c, name) 并列。
+func (f *fakeModels) facetsForVisible(vis domain.VisibilityFilter, spec domain.SearchSpec) domain.Facets {
+	type acc struct {
+		name  string
+		typ   domain.TagType
+		count int
 	}
+	counts := map[domain.TagID]*acc{}
+	for _, row := range f.snapshotRows(vis, spec) {
+		m := f.byID[row.id]
+		if m == nil {
+			continue
+		}
+		for _, tag := range m.tags {
+			a := counts[tag.ID]
+			if a == nil {
+				a = &acc{name: tag.Name, typ: tag.Type}
+				counts[tag.ID] = a
+			}
+			a.count++
+		}
+	}
+	out := domain.Facets{
+		Author:    []domain.FacetCount{},
+		Work:      []domain.FacetCount{},
+		Character: []domain.FacetCount{},
+		Rating:    []domain.FacetCount{},
+		Custom:    []domain.FacetCount{},
+	}
+	for id, a := range counts {
+		c := domain.FacetCount{TagID: id, Type: a.typ, Name: a.name, Count: a.count}
+		switch a.typ {
+		case domain.TagAuthor:
+			out.Author = append(out.Author, c)
+		case domain.TagWork:
+			out.Work = append(out.Work, c)
+		case domain.TagCharacter:
+			out.Character = append(out.Character, c)
+		case domain.TagRating:
+			out.Rating = append(out.Rating, c)
+		case domain.TagCustom:
+			out.Custom = append(out.Custom, c)
+		}
+	}
+	for _, list := range []*[]domain.FacetCount{&out.Author, &out.Work, &out.Character, &out.Rating, &out.Custom} {
+		sort.Slice(*list, func(i, j int) bool {
+			a, b := (*list)[i], (*list)[j]
+			if a.Count != b.Count {
+				return a.Count > b.Count
+			}
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+			return a.TagID < b.TagID
+		})
+		if len(*list) > domain.FacetLimit {
+			*list = (*list)[:domain.FacetLimit]
+		}
+	}
+	return out
 }
 
 // FacetsVisible 复刻适配器契约（设计稿 §11.2 的未命中路径）：只算分面，不取列表、不数总数。
+//
+// 分面按上方的 facetsForVisible 真算（而不是返回一个与数据无关的常量）：§13 的等价性
+// 用例要求"单遍聚合 == 这条路径的分面"，常量会让断言失去意义；同时它也让
+// computeSearchVisible 与 FacetsVisible 天然返回同一份（两条都是"回源口径"）。
 func (f *fakeModels) FacetsVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (domain.Facets, error) {
 	f.mu.Lock()
 	f.facetsCalls++
@@ -601,7 +754,43 @@ func (f *fakeModels) FacetsVisible(ctx context.Context, vis domain.VisibilityFil
 		// 失败也要先记一次调用：SWR 用例要能区分"没去刷新"与"刷新了但失败"。
 		return domain.Facets{}, failure
 	}
-	return fakeFacets(), nil
+	return f.facetsForVisible(vis, spec), nil
+}
+
+// TagsForModels 复刻适配器契约（设计稿 §13.2 第 2 步）：按 id 批量返回标签。
+//
+// 只返回**传入 id 自己的**标签（不是整组）：分面数的是代表版本。变异开关
+// tagsWholeGroup 会故意改成整组，用来证明等价用例真的有牙（见字段注释）。
+// 不做可见性过滤：id 已经是可见代表集（与适配器契约一致）。
+func (f *fakeModels) TagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
+	f.mu.Lock()
+	f.tagsCalls++
+	hook, failure, whole := f.tagsHook, f.tagsErr, f.tagsWholeGroup
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if failure != nil {
+		return nil, failure
+	}
+	out := make(map[domain.ModelID][]domain.Tag, len(ids))
+	for _, id := range ids {
+		m := f.byID[id]
+		if m == nil {
+			continue
+		}
+		if whole {
+			// 变异：把一个代表的标签"放大"成整组所有版本的标签（含重复标签 = 出现次数）。
+			for _, member := range f.groupMembers(id) {
+				out[id] = append(out[id], member.tags...)
+			}
+			continue
+		}
+		if len(m.tags) > 0 {
+			out[id] = append([]domain.Tag(nil), m.tags...)
+		}
+	}
+	return out, nil
 }
 
 // ByIDs 复刻适配器契约（设计稿 §11.2 第 3 步）：只回**当前可见**的行，

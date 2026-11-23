@@ -119,6 +119,14 @@ type CursorPosition struct {
 	Offset int `json:"offset,omitempty"`
 }
 
+// FacetLimit 是**单个分面类型**返回的计数条目上限（防止自定义标签过多时无界返回）。
+//
+// 为什么放在 domain 而不是各适配器里各写一个常量：分面现在有两条实现路径——适配器里的
+// SQL 聚合，以及无分面筛选时应用层的单遍聚合（设计稿 §13.2）。两条路径必须给出**逐字段
+// 相等**的结果（含截断），上限只能有一个定义；各自写一个 200 就会在某次调整后一条改、
+// 一条没改，表现为"翻到某个标签多的库时分面条数忽然不一样"。
+const FacetLimit = 200
+
 // FacetCount 是分面计数条目。
 type FacetCount struct {
 	TagID TagID   `json:"tagId"`

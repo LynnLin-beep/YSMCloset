@@ -10,9 +10,6 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
 
-// facetLimit 是单个分面返回的计数条目上限（防止自定义标签过多时无界返回）。
-const facetLimit = 200
-
 // groupKeyExpr 是组收敛的分组键：有组的按组，无组的每条自成一组。
 //
 // "model:<id>" 与 domain.ModelSummary.GroupKey 的未分组约定一致（ADR 0003 §3）：
@@ -562,14 +559,21 @@ func (r *modelRepo) facets(ctx context.Context, vis domain.VisibilityFilter, spe
 func (r *modelRepo) facetCounts(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, typ domain.TagType) ([]domain.FacetCount, error) {
 	// skip=typ：本分面忽略自身筛选（其余条件不变）。
 	set, args := visibleSetSQL(vis, spec, &typ, visibleSetOpts{})
+	// 末尾的 LIMIT ? 由 tagCounts 追加参数（它是分面/联想共用的辅助）。
+	//
+	// 这里原来**没有** LIMIT ——tagCounts 每次都追加上限参数，但这条 SQL 里没有占位符，
+	// 参数被驱动静默忽略，于是 SQLite 的分面从来不截断（MariaDB 侧一直按 ROW_NUMBER
+	// 截到 domain.FacetLimit）。§13 的单遍等价用例（201 个同类型标签）把这条既有缺陷
+	// 照了出来：两条后端对同一个库返回不同的条数。补上占位符后两边口径一致。
 	query := `SELECT t.id, t.type, t.name, COUNT(DISTINCT mt.model_id) AS c
 	          FROM tags t JOIN model_tags mt ON mt.tag_id = t.id
 	          WHERE t.type = ?
 	            AND mt.model_id IN (SELECT v.id FROM ` + set + ` v)
 	          GROUP BY t.id, t.type, t.name
-	          ORDER BY c DESC, t.name ASC`
+	          ORDER BY c DESC, t.name ASC
+	          LIMIT ?`
 	qargs := append([]any{string(typ)}, args...)
-	return r.tagCounts(ctx, query, qargs, facetLimit)
+	return r.tagCounts(ctx, query, qargs, domain.FacetLimit)
 }
 
 // SuggestVisible 返回可见集合内的标签联想。
@@ -734,18 +738,73 @@ func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-// tagsForModels 批量读取多个模型的标签，避免 N+1 查询。
+// tagsForModelsBatch 是 TagsForModels 单条 IN 查询的 id 上限（设计稿 §13.2 第 2 步）。
+//
+// 为什么要分批：50k 逐版本库的代表 id 有 5 万条，而 SQLite 的绑定参数上限是
+// SQLITE_MAX_VARIABLE_NUMBER = 32766（modernc.org/sqlite 未重编译放大它），一条 IN
+// 会直接以 "too many SQL variables" 失败——单遍路径于是每次都退路，比不做还慢。
+// 分批不改变结果（每个 id 只落在一批里），也不改变"按 model_id 索引驱动"的形状，
+// 只是把一次大 IN 拆成若干次小 IN。
+//
+// 每批 10000：既远低于 32766 的参数上限（留足余量给未来可能新增的绑定参数），
+// 又不至于让 50k 逐版本库变成 50 次往返——MariaDB 基准库实测每批 1000 时十次往返
+// 比一次多花 ~40 ms（抖动区间 20–70 ms）。
+const tagsForModelsBatch = 10000
+
+// TagsForModels 批量返回若干模型的标签（设计稿 §13.2 第 2 步）。
+//
+// 与 tagsForModels 同一条扫描实现（同一个 SELECT/JOIN/IN 形状），只有两处区别：
+//
+//  1. **不带 ORDER BY**：分面聚合只数数，标签顺序不影响结果。列表路径仍走带排序的
+//     tagsForModels（那里需要稳定的 JSON 顺序）；分面路径没有理由付这笔排序
+//     （MariaDB 基准库实测有可观成本，见 mariadb/search.go 的同名注释）。
+//  2. **按批**发（见 tagsForModelsBatch）：逐版本大库超过绑定参数上限会让整次重建退路。
+//
+// 口径与 FacetsVisible 严丝合缝（见 ports.go 的契约）：一个 (model_id, tag_id) 一行、
+// 不做可见性过滤、不存在的 id 自然缺席。适配器层有"与 FacetsVisible 逐字段相等"的对照用例。
+func (r *modelRepo) TagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
+	out := make(map[domain.ModelID][]domain.Tag, len(ids))
+	for start := 0; start < len(ids); start += tagsForModelsBatch {
+		end := start + tagsForModelsBatch
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part, err := r.scanTagsForModels(ctx, ids[start:end], false)
+		if err != nil {
+			return nil, err
+		}
+		for id, tags := range part {
+			out[id] = tags
+		}
+	}
+	return out, nil
+}
+
+// tagsForModels 批量读取多个模型的标签，避免 N+1 查询（列表路径专用）。
+//
+// ordered=true：列表条目里的 Tags 需要一个稳定顺序（同一行在两次请求里 JSON 一致）。
 func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
+	return r.scanTagsForModels(ctx, ids, true)
+}
+
+// scanTagsForModels 是"按 id 批量取标签"的**唯一**扫描实现（列表与分面单遍共用）。
+//
+// ordered 只决定要不要 `ORDER BY t.type, t.canonical`，不改变取到的行：
+//   - 列表路径（buildSummaries）要稳定顺序，否则同一行的 Tags 可能每次请求不一样；
+//   - 分面聚合（TagsForModels）**不需要**顺序——计数与标签顺序无关。分面路径因此省掉
+//     这条排序（MariaDB 基准库实测它有可观成本，见 mariadb/search.go 的同名注释）。
+func (r *modelRepo) scanTagsForModels(ctx context.Context, ids []domain.ModelID, ordered bool) (map[domain.ModelID][]domain.Tag, error) {
 	out := map[domain.ModelID][]domain.Tag{}
 	if len(ids) == 0 {
 		return out, nil
 	}
-	args := idArgs(ids)
-	rows, err := r.q.QueryContext(ctx,
-		`SELECT mt.model_id, t.id, t.type, t.name, t.canonical
+	query := `SELECT mt.model_id, t.id, t.type, t.name, t.canonical
 		 FROM model_tags mt JOIN tags t ON t.id = mt.tag_id
-		 WHERE mt.model_id IN (`+placeholders(len(ids))+`)
-		 ORDER BY t.type ASC, t.canonical ASC`, args...)
+		 WHERE mt.model_id IN (` + placeholders(len(ids)) + `)`
+	if ordered {
+		query += ` ORDER BY t.type ASC, t.canonical ASC`
+	}
+	rows, err := r.q.QueryContext(ctx, query, idArgs(ids)...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: tags for models: %w", err)
 	}
