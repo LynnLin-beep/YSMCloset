@@ -56,6 +56,8 @@ func main() {
 		err = runExplain(ctx, args)
 	case "keysweep":
 		err = runKeySweep(ctx, args)
+	case "snapbytes":
+		err = runSnapBytes(ctx, args)
 	case "cachewatch":
 		err = runCacheWatch(ctx, args)
 	case "-h", "--help", "help":
@@ -714,7 +716,7 @@ func runKeySweep(ctx context.Context, args []string) error {
 				totalsStr += fmt.Sprintf("%d×%d ", v, c)
 			}
 			rows = append(rows, row{
-				label: k.label, firstMS: first, hitP50MS: s.P50ms,
+				label: fmt.Sprintf("p%d:%s", pass, k.label), firstMS: first, hitP50MS: s.P50ms,
 				hits: sh1 - sh0, misses: sm1 - sm0, evictions: (fe1 - fe0) + (se1 - se0),
 				total: total, totalsStr: totalsStr, snapBytes: sb1,
 			})
@@ -746,6 +748,130 @@ func runKeySweep(ctx context.Context, args []string) error {
 			"swr":    map[string]int64{"staleServed": st, "backgroundRefreshes": rb, "backgroundErrors": re},
 			"errors": totErr,
 		})
+	}
+	return nil
+}
+
+// ---- snapbytes -------------------------------------------------------------
+//
+// 审计 `App.SnapshotStats().bytes` 的口径：它到底是"当前存活快照的 sizeOf 之和"
+// 还是"最后一份"或"累计"。做法是把 9 个已知规模的键按 LRU 顺序放进去：
+//
+//  1. 收敛模式无筛选（≈可见集大小，25k 组）
+//  2. 逐版本无筛选（≈模型数，50k 行）
+//     3-8) 六个小键（关键词/单分面，规模 = 该查询的 TotalEstimate）
+//  9. 第 9 个键 → 容量 8 已满，淘汰最旧的那一份
+//
+// 每一步都把 `SnapshotStats().bytes` 与**按源码公式**算出的期望值比对：
+// internal/app/searchcache.go 的 `idSnapshot.sizeOf()` =
+// 96 + 28*len(ids) + Σlen(id)，本数据集 id 形如 `model-0000001`（13 字符）。
+// 这不是第二份真相：公式只用来审计计数器，断言点仍是"实测 vs 期望差 ≤5%"。
+func runSnapBytes(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("snapbytes", flag.ExitOnError)
+	o := commonFlags(fs)
+	fs.Parse(args)
+
+	db, dsn, err := openExisting(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	meta, err := loadMeta(ctx, dsn, o.dbName)
+	if err != nil {
+		return err
+	}
+	warn := func(f string, a ...any) { fmt.Fprintf(os.Stderr, f+"\n", a...) }
+	grouped, err := openAppRunner(dsn, meta, false, 0, warn)
+	if err != nil {
+		return err
+	}
+	// 逐版本臂复用**同一个 App**（缓存挂在 App 上），只把 Ungrouped 置真：
+	// 这样两份快照进同一份 LRU，容量与字节计数才是同一套。
+	perVersion := *grouped
+	perVersion.Ungrouped = true
+
+	// sizeOf 是 internal/app/searchcache.go 的估算公式（审计用，不改生产代码）。
+	sizeOf := func(n int, idLen int) int64 {
+		return 96 + int64(n)*28 + int64(n*idLen)
+	}
+	const idLen = len("model-0000001")
+
+	type step struct {
+		label string
+		total int
+		want  int64
+		got   int64
+		evict int64
+	}
+	steps := make([]step, 0, 9)
+	_, _, _, _ = grouped.SnapshotStats()
+	do := func(label string, r *perf.AppRunner, query string, f domain.Filters) error {
+		total, err := r.RawSearch(ctx, query, f, perf.PageSize)
+		if err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		_, _, ev, b := grouped.SnapshotStats()
+		steps = append(steps, step{label: label, total: total, want: sizeOf(total, idLen), got: b, evict: ev})
+		fmt.Printf("%-18s total=%-6d 期望 sizeOf=%-9d 实测 bytes=%-9d 淘汰累计=%d\n",
+			label, total, sizeOf(total, idLen), b, ev)
+		return nil
+	}
+
+	// 1) 收敛、无筛选（最大的那份）
+	if err := do("1:grouped/all", grouped, "", domain.Filters{}); err != nil {
+		return err
+	}
+	// 2) 逐版本、无筛选（更大：一行一个版本）
+	if err := do("2:ungrouped/all", &perVersion, "", domain.Filters{}); err != nil {
+		return err
+	}
+	// 3-8) 六个小键
+	small := []struct {
+		label string
+		q     string
+		f     domain.Filters
+	}{
+		{"3:kw:sak", "sak", domain.Filters{}},
+		{"4:kw:miku", "miku", domain.Filters{}},
+		{"5:f:author0", "", domain.Filters{Author: []domain.TagID{meta.Authors[0]}}},
+		{"6:f:work3", "", domain.Filters{Work: []domain.TagID{meta.Works[3]}}},
+		{"7:f:custom0", "", domain.Filters{Custom: []domain.TagID{meta.Customs[0]}}},
+		{"8:f:char4", "", domain.Filters{Character: []domain.TagID{meta.Characters[4]}}},
+	}
+	for _, s := range small {
+		if err := do(s.label, grouped, s.q, s.f); err != nil {
+			return err
+		}
+	}
+
+	// 断言 1：8 个键放满后，bytes ≈ 8 份 sizeOf 之和（差 ≤5%）
+	var sum int64
+	for _, s := range steps[:8] {
+		sum += s.want
+	}
+	got8 := steps[7].got
+	diff := float64(got8-sum) / float64(sum) * 100
+	fmt.Printf("\n[8 键] 期望合计=%d 实测=%d 差=%+.2f%%\n", sum, got8, diff)
+
+	// 9) 第 9 个键：容量 8 已满 → 淘汰最旧那份（第 1 步）
+	if err := do("9:kw:yuki", grouped, "yuki", domain.Filters{}); err != nil {
+		return err
+	}
+	got9 := steps[8].got
+	evicted := steps[0].want
+	drop := float64(got8-got9) / float64(evicted) * 100
+	fmt.Printf("[9 键] 淘汰后 bytes=%d（回落 %d，= 被淘汰那份 %d 的 %.1f%%），淘汰计数=%d\n",
+		got9, got8-got9, evicted, drop, steps[8].evict-steps[7].evict)
+
+	okBytes := diff > -5 && diff < 5
+	okEvict := drop > 95 && drop < 105
+	fmt.Printf("\n判定：8 键字节口径 %v（差 %+.2f%%）；第 9 键淘汰回落 %v（%.1f%%）\n",
+		okBytes, diff, okEvict, drop)
+	if !okBytes || !okEvict {
+		return fmt.Errorf("snapbytes: 字节口径与源码公式不一致（8 键差 %+.2f%%，9 键回落 %.1f%%）", diff, drop)
+	}
+	if o.out != "" {
+		return writeJSON(o.out, map[string]any{"steps": steps, "sum8": sum, "got8": got8, "got9": got9, "diffPct": diff, "dropPct": drop})
 	}
 	return nil
 }
