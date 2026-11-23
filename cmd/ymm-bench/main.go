@@ -364,6 +364,7 @@ func runCacheWatch(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("cachewatch", flag.ExitOnError)
 	o := commonFlags(fs)
 	grouped := fs.Bool("grouped", true, "true = 默认组收敛；false = 逐版本")
+	hideHead := fs.Bool("hide-head", false, "改标签时同时给该头挂上只允许另一组读的受限标签（制造 H 非空）")
 	fs.Parse(args)
 
 	db, dsn, err := openExisting(ctx, o)
@@ -442,7 +443,7 @@ func runCacheWatch(ctx context.Context, args []string) error {
 			return err
 		}
 		_, err = tx.Models().PatchMetadata(ctx, hit.FirstID, m.RowVersion,
-			domain.MetadataPatch{AddTags: []domain.TagID{added}}, time.Now())
+			domain.MetadataPatch{AddTags: patchTags(added, *hideHead)}, time.Now())
 		return err
 	})
 	if err != nil {
@@ -1025,4 +1026,14 @@ func wrapSQL(sql string) string {
 		line += len(f)
 	}
 	return b.String()
+}
+
+// patchTags 组装本次"改标签"的标签列表：普通 author 标签，可再加上只允许另一组读的
+// 受限标签（`perf.CustomHidden`），用来制造"组头被挡"（回退集 H 非空）的场景。
+func patchTags(author domain.TagID, hideHead bool) []domain.TagID {
+	out := []domain.TagID{author}
+	if hideHead {
+		out = append(out, perf.CustomHidden)
+	}
+	return out
 }
