@@ -340,12 +340,12 @@ func seedBulkModels(t *testing.T, db *DB, n int) {
 			end = n
 		}
 		var (
-			srcVals  []string
-			srcArgs  []any
-			mdlVals  []string
-			mdlArgs  []any
-			mtVals   []string
-			mtArgs   []any
+			srcVals []string
+			srcArgs []any
+			mdlVals []string
+			mdlArgs []any
+			mtVals  []string
+			mtArgs  []any
 		)
 		for i := start; i < end; i++ {
 			id := fmt.Sprintf("bulk-%07d", i)

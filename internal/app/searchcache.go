@@ -1142,6 +1142,7 @@ func MergeFacetCounts(batches [][]domain.FacetCount) domain.Facets {
 	}
 	return out
 }
+
 // storeCaches 把一次构建的结果**一起**写入两份缓存。
 //
 // 顺序（快照先、分面后）与"必须一起"的理由见 searchLead 里的注释：中间的窗口里

@@ -1705,8 +1705,8 @@ func TestSearchCacheSWRBackgroundPanicDoesNotKillProcess(t *testing.T) {
 func seedFacetLibrary(t *testing.T, ta *testApp) {
 	t.Helper()
 	var (
-		miku    = domain.Tag{ID: "tag-author-miku", Type: domain.TagAuthor, Name: "Hatsune Miku", Canonical: "hatsune miku"}
-		luka    = domain.Tag{ID: "tag-author-luka", Type: domain.TagAuthor, Name: "Luka", Canonical: "luka"}
+		miku = domain.Tag{ID: "tag-author-miku", Type: domain.TagAuthor, Name: "Hatsune Miku", Canonical: "hatsune miku"}
+		luka = domain.Tag{ID: "tag-author-luka", Type: domain.TagAuthor, Name: "Luka", Canonical: "luka"}
 		// alpha 的计数（1）低于 miku（3），但名字排在它前面：用来钉住"先按 count DESC、
 		// 再按 name ASC"，而不是只按名字排。缺了它，把排序写成 name ASC 单键也能全绿。
 		alpha   = domain.Tag{ID: "tag-author-alpha", Type: domain.TagAuthor, Name: "Alpha", Canonical: "alpha"}
