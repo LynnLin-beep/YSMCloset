@@ -188,13 +188,26 @@ func TestIDSnapshotConfigDefaults(t *testing.T) {
 	if defaults.IdSnapshotSize != 8 {
 		t.Fatalf("IdSnapshotSize = %d, want 8（设计稿 §11.1）", defaults.IdSnapshotSize)
 	}
-	if defaults.IdSnapshotMaxBytes != 16<<20 {
-		t.Fatalf("IdSnapshotMaxBytes = %d, want 16 MiB（设计稿 §11.1；实测 8 份 25k 组 ≈ 10.3 MiB）", defaults.IdSnapshotMaxBytes)
+	if defaults.IdSnapshotMaxBytes != 32<<20 {
+		t.Fatalf("IdSnapshotMaxBytes = %d, want 32 MiB（设计稿 §11.1；实测逐版本一份 25k 组 ≈ 1.90 MiB，"+
+			"8 份 ≈ 15.9 MiB 已是旧默认 16 MiB 的 99%%，没有余量）", defaults.IdSnapshotMaxBytes)
 	}
-	// 与 §10 的预算相互独立：改其中一边不得影响另一边。
-	if defaults.IdSnapshotMaxBytes == defaults.CacheMaxBytes {
-		t.Fatalf("两份缓存的字节预算被配成了同一个值（%d）：§11.1 要求容量独立",
-			defaults.IdSnapshotMaxBytes)
+	// 与 §10 的预算**相互独立**：改其中一边不得影响另一边。
+	//
+	// 原来的断言是"两边的数值不相等"，那只是独立性的**代理**，而 round22 把快照预算
+	// 调到 32 MiB 后两者恰好同值（都 32 MiB），代理失效。这里改成真断言：
+	// 显式改一边，另一边必须纹丝不动（两条 normalized 分支彼此不影响）。
+	tuned := DefaultConfig()
+	tuned.CacheMaxBytes = 1 << 20
+	if got := tuned.normalized().IdSnapshotMaxBytes; got != defaults.IdSnapshotMaxBytes {
+		t.Fatalf("改 CacheMaxBytes 影响了 IdSnapshotMaxBytes（%d → %d）：两份缓存必须独立",
+			defaults.IdSnapshotMaxBytes, got)
+	}
+	tuned2 := DefaultConfig()
+	tuned2.IdSnapshotMaxBytes = 1 << 20
+	if got := tuned2.normalized().CacheMaxBytes; got != defaults.CacheMaxBytes {
+		t.Fatalf("改 IdSnapshotMaxBytes 影响了 CacheMaxBytes（%d → %d）：两份缓存必须独立",
+			defaults.CacheMaxBytes, got)
 	}
 
 	cases := []struct {

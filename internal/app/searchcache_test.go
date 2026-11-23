@@ -961,7 +961,7 @@ func TestSearchSnapshotTooLargeKeepsSection10Hit(t *testing.T) {
 	}
 }
 
-// TestIDSnapshotByteBudget 是 §11.5 的内存项：默认预算（16 MiB）必须**真装得下**
+// TestIDSnapshotByteBudget 是 §11.5 的内存项：默认预算（32 MiB）必须**真装得下**
 // IdSnapshotSize 份（8 份）25k 组的快照，同时条数上限与字节上限都要各自生效。
 //
 // 为什么强调"真装得下"：4 MiB 时实测 8 份装不下（单份 1318 KiB × 8 ≈ 10.3 MiB），

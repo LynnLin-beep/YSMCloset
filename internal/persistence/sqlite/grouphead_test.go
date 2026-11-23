@@ -723,3 +723,164 @@ func queryIDs(t *testing.T, db *DB, query string, args []any) map[domain.ModelID
 	}
 	return out
 }
+
+// TestGroupHeadCorrectionOverflow 钉住"回退集 H 超量"时的**安全行为**（设计稿 §14.2）。
+//
+// H 有硬上限（groupHeadCorrectionLimit，512 组）。超限时本实现**显式退化**到现算收敛
+// （collapsedGroupsSQL），而不是截断 H——截断会漏掉"头不可见需要替换"的组，结果是
+// **静默少返回**（那些组从列表里消失），属于安全缺陷而不是性能问题。
+//
+// 用例用两个规模覆盖两侧：
+//   - 500 组（阈值内）：物化路径真的要处理 500 个纠正组，结果必须与现算逐字段相等；
+//   - 520 组（超阈值）：必须走现算（SQL 形状可见 `GROUP BY v.gk`），且结果**一条不少**。
+//
+// 数据集形状：每组两个版本，头（version_sort 大）是 pending_review ⇒ 对任何主体不可见，
+// 次版本 published ⇒ 可见。于是每个组都需要"次高可见版本当代表"，H 的大小 = 组数。
+func TestGroupHeadCorrectionOverflow(t *testing.T) {
+	cases := []struct {
+		name         string
+		groups       int
+		wantFallback bool
+	}{
+		{"阈值内（500 组）：物化路径处理", 500, false},
+		{"超阈值（520 组）：显式退化到现算", groupHeadCorrectionLimit + 8, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db := openTestDB(t)
+			seedInvisibleHeadGroups(t, db, c.groups)
+			vis := domain.VisibilityFilter{
+				UserID: "user-overflow", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1,
+			}
+
+			// 1) 安全底线 + 不静默少返回：逐页走完必须一条不少，且不含任何不可见头。
+			// 注意单页上限是 500（normalizeLimit），所以"一条不少"要用翻页来证明，
+			// 而不是靠一次 limit=groups+10 的请求——那样只会证明分页正常。
+			db.SetGroupHead(true)
+			ids, counts := walkSearch(t, db, vis, domain.SearchSpec{}, 100)
+			if len(ids) != c.groups {
+				t.Fatalf("翻页合计 %d 条, want %d（H 超量必须退化，不能截断）", len(ids), c.groups)
+			}
+			seen := make(map[domain.ModelID]struct{}, len(ids))
+			for i, id := range ids {
+				if _, dup := seen[id]; dup {
+					t.Fatalf("%s 在翻页里出现了两次", id)
+				}
+				seen[id] = struct{}{}
+				if strings.HasSuffix(string(id), "-head") {
+					t.Fatalf("出现了不可见的头: %s", id)
+				}
+				if counts[i] != 1 {
+					t.Fatalf("%s 的 versionCount = %d, want 1（只有次版本可见）", id, counts[i])
+				}
+			}
+			var res *domain.SearchResult
+			if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
+				var err error
+				res, err = atx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 10})
+				return err
+			}); err != nil {
+				t.Fatalf("SearchVisible: %v", err)
+			}
+			if res.TotalEstimate != c.groups {
+				t.Fatalf("TotalEstimate = %d, want %d", res.TotalEstimate, c.groups)
+			}
+
+			// 2) 与关掉物化的精确路径逐字段相等（说明是退化而不是"少返回几条也对"）。
+			assertSamePaths(t, db, vis, domain.SearchSpec{Limit: 100})
+
+			// 3) 退化必须是**显式**的：看代表 id 快照那条查询（不受分面影响——
+			//    分面本来就一直走现算，见 §14.2）。超阈值时它能看见现算的分组聚合。
+			rec := &recordingQuerier{}
+			if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
+				sqltx, ok := atx.(*tx)
+				if !ok {
+					t.Fatalf("unexpected Tx implementation %T", atx)
+				}
+				rec.querier = sqltx.q
+				_, _, _, err := (&modelRepo{q: rec}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+				return err
+			}); err != nil {
+				t.Fatalf("ListRepresentativeIDs(recording): %v", err)
+			}
+			gotFallback := rec.countMatching(`GROUP BY v.gk`) > 0
+			if gotFallback != c.wantFallback {
+				t.Fatalf("走了现算分组聚合 = %t, want %t（超阈值必须显式退化，阈值内必须走物化）",
+					gotFallback, c.wantFallback)
+			}
+		})
+	}
+}
+
+// seedInvisibleHeadGroups 造 n 个组，每组两个版本：
+//
+//	mg-bulk-%04d-head ：version_sort=10、state=pending_review（任何主体都不可见）⇒ 组头
+//	mg-bulk-%04d-tail ：version_sort=1 、state=published        ⇒ 唯一可见版本
+//
+// 直接批量写库（而不是走 3n 次仓储调用）：本用例要的是"组数跨越 H 阈值"的形状，
+// 数据本身没有语义价值，走仓储只会把 520 组的准备时间拖到分钟级。
+// 两列物化列在这里**手写**成 (1/0, 2)：本用例测的是读路径，写维护另有专门用例。
+func seedInvisibleHeadGroups(t *testing.T, db *DB, n int) {
+	t.Helper()
+	const batch = 200
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow})
+	}); err != nil {
+		t.Fatalf("seed root: %v", err)
+	}
+	base := testNow.UnixMicro()
+	for start := 0; start < n; start += batch {
+		end := start + batch
+		if end > n {
+			end = n
+		}
+		var (
+			groupVals []string
+			groupArgs []any
+			srcVals   []string
+			srcArgs   []any
+			mdlVals   []string
+			mdlArgs   []any
+		)
+		for i := start; i < end; i++ {
+			gid := fmt.Sprintf("mg-bulk-%04d", i)
+			groupVals = append(groupVals, "(?, ?, ?, ?, ?)")
+			groupArgs = append(groupArgs, gid, gid, gid, 0, base+int64(i))
+			for _, kind := range []string{"head", "tail"} {
+				mid := fmt.Sprintf("%s-%s", gid, kind)
+				srcVals = append(srcVals, "(?, ?, ?, ?, ?, ?, ?)")
+				srcArgs = append(srcArgs, "src-"+mid, "root", mid, string(domain.FileDir),
+					string(domain.SourceActive), base, base)
+				state := string(domain.ModelPublished)
+				sort := int64(1)
+				head := 0
+				if kind == "head" {
+					state = string(domain.ModelPendingReview)
+					sort = 10
+					head = 1
+				}
+				mdlVals = append(mdlVals, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+				mdlArgs = append(mdlArgs, mid, "src-"+mid, mid, mid, state, base+int64(i*2), base+int64(i*2),
+					gid, sort, head, 2)
+			}
+		}
+		if _, err := db.sql.ExecContext(context.Background(),
+			`INSERT INTO model_groups (id, group_key, title, manual, created_at) VALUES `+
+				strings.Join(groupVals, ","), groupArgs...); err != nil {
+			t.Fatalf("seed groups: %v", err)
+		}
+		if _, err := db.sql.ExecContext(context.Background(),
+			`INSERT INTO sources (id, root_id, rel_path, file_kind, status, created_at, updated_at) VALUES `+
+				strings.Join(srcVals, ","), srcArgs...); err != nil {
+			t.Fatalf("seed sources: %v", err)
+		}
+		// 列顺序：id, source_id, display_name, search_key, state, created_at, updated_at,
+		//           group_id, version_sort, is_group_head, group_version_count
+		if _, err := db.sql.ExecContext(context.Background(),
+			`INSERT INTO models (id, source_id, display_name, search_key, state, created_at, updated_at,
+			                     group_id, version_sort, is_group_head, group_version_count) VALUES `+
+				strings.Join(mdlVals, ","), mdlArgs...); err != nil {
+			t.Fatalf("seed models: %v", err)
+		}
+	}
+}

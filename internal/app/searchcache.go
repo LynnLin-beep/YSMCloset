@@ -44,15 +44,19 @@ const (
 	// defaultIDSnapshotEntries 是代表 id 快照的条数上限（8 份，§11.1）。
 	// 快照按"可见集签名 + 筛选组合"分键，热门浏览通常只有个位数组合。
 	defaultIDSnapshotEntries = 8
-	// defaultIDSnapshotMaxBytes 是代表 id 快照的字节预算（16 MiB，§11.1）。
+	// defaultIDSnapshotMaxBytes 是代表 id 快照的字节预算（32 MiB，§11.1）。
 	//
-	// 实测口径（见 round17-b 报告 §4）：一份 25k 组的快照 ≈ 1318 KiB（26 字符的 id），
-	// 8 份 ≈ 10.3 MiB。预算取 16 MiB 是为了让**条数上限 8 与字节上限同时可达**：
-	// 4 MiB 只装得下 3 份，等于把 §11.1 写的"8 份"悄悄降级，热门筛选组合一轮转就互相淘汰、
-	// 退回 §10 的命中路径（不算错，只是白做了 §11）。
+	// 实测口径（round22 追加测量，50k 库 / 25k 组、26 字符 id）：
+	//   - **收敛**（默认）一份 25k 组 ≈ 1.00 MiB，8 份 ≈ 7.8 MiB；
+	//   - **逐版本**（?grouped=false）一份 ≈ 1.90 MiB —— 行数翻倍（50k 行），8 份 ≈ 15.9 MiB，
+	//     正好是旧默认值 16 MiB 的 99%。
+	//
+	// 所以 16 MiB 对"逐版本热组合"等于**没有余量**：多一个热键、或多出几百条模型，
+	// 就会开始互相淘汰，把 §11 的命中率打回 §10 的水位。32 MiB 下逐版本 8 份只占 48%，
+	// 收敛形态 8 份占 24%；预算是**上限**而不是预分配，空闲时不占实际内存。
 	// 装不下的库/组合数照样按 LRU 淘汰，淘汰后退回 §10，不会给出错误结果。
 	// 更大规模（>30k 组）或更多热门组合请调 YMM_ID_SNAPSHOT_MAX_BYTES。
-	defaultIDSnapshotMaxBytes int64 = 16 << 20
+	defaultIDSnapshotMaxBytes int64 = 32 << 20
 	// swrRefreshTimeout 是后台刷新（§12.2）的硬超时：见 refreshInBackground 的注释。
 	//
 	// 30 s 与默认 TTL 同量级：一次正常重建在 50k 上 ≈ 0.4 s，30 s 已经远超"慢"的范畴，
@@ -209,7 +213,7 @@ func newSearchCache(cfg Config) *searchCache {
 		func(s facetSnapshot) int64 { return snapshotBytes(s.facets) })
 }
 
-// newIDCache 构造「代表 id 快照」缓存（容量独立：§11.1 要求单列 8 份 / 16 MiB）。
+// newIDCache 构造「代表 id 快照」缓存（容量独立：§11.1 要求单列 8 份 / 32 MiB）。
 func newIDCache(cfg Config) *idCache {
 	return newLRU(cfg.CacheTTL, staleMaxOf(cfg), cfg.IdSnapshotSize, cfg.IdSnapshotMaxBytes,
 		func(s idSnapshot) int64 { return s.sizeOf() })
