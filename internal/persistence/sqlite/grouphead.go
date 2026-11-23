@@ -490,13 +490,19 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 //
 //	groups   —— 去重后的组键（真实组 id 或未分组伪组键）；
 //	byModel  —— 模型 id → 组键（对照用例按模型 id 比较补集用）；
-//	exceeded —— 去重后的组数超过 limit（limit<=0 表示不截断）。
+//	exceeded —— **这一份回退集不可信**：某一分支被 LIMIT 截断，或去重后的组数超过 limit。
 //
 // 为什么逐分支发查询、而不是拼成一条 UNION ALL：两个后端都**不允许**"带 LIMIT 的
 // SELECT 直接参与 UNION ALL"（除非整条包在括号里，而 SQLite 又只接受特定位置的括号），
 // 拼一条就得为方言差异写两套。逐分支发反而更简单，且每个分支天然只读它自己的
-// k+1 行；一旦攒够超限的组，立刻返回、连剩下的分支都不发——这比"一条 UNION 把
-// 所有分支都跑完"更早停止。
+// k+1 行；一旦发现不可信，立刻返回、连剩下的分支都不发。
+//
+// **截断判定必须看"返回行数"，不能只看"去重后的组数"**（Fix round 1 的安全修复）：
+// 每条分支都带 `LIMIT limit+1`，一条分支完全可能"不匹配行很多、但摊到的组很少"——
+// 例如 260 个组、每组 2 条不匹配版本 ⇒ 520 行只覆盖 260 个组，`len(seen)=260 ≤ 512`，
+// 旧实现据此判"没超限"，于是**静默少算 260 行里被截掉的那部分组**。后果不是变慢，
+// 而是主查询（不带可见性）里那些组不被替换 ⇒ 不可见头直接进结果与分面（ACL 泄漏）。
+// 因此：任一分支返回 `limit+1` 行即视为"被截断 ⇒ 这一份 H 不完整"，整条请求退回现算。
 func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismatchBranch, limit int) ([]string, map[domain.ModelID]string, bool, error) {
 	seen := make(map[string]struct{}, 16)
 	byModel := make(map[domain.ModelID]string, 16)
@@ -511,6 +517,7 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("sqlite: group head corrections: %w", err)
 		}
+		rowsRead := 0
 		for rows.Next() {
 			var (
 				mid domain.ModelID
@@ -522,13 +529,16 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 			}
 			byModel[mid] = gid
 			seen[gid] = struct{}{}
+			rowsRead++
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
 			return nil, nil, false, fmt.Errorf("sqlite: iterate group head corrections: %w", err)
 		}
 		rows.Close()
-		if limit > 0 && len(seen) > limit {
+		// 截断（本分支读满了 limit+1 行）与超量（跨分支去重后超过 limit）都意味着
+		// "这份 H 不完整"——两者的后果相同，处理也相同：退回现算。
+		if limit > 0 && (rowsRead > limit || len(seen) > limit) {
 			return nil, nil, true, nil
 		}
 	}

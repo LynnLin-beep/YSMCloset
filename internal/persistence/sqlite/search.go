@@ -483,6 +483,11 @@ func (r *modelRepo) ListRepresentativeIDs(ctx context.Context, vis domain.Visibi
 			return nil, nil, nil, err
 		}
 		if ok {
+			// 空结果返回 **nil** 而不是空切片：现算路径那边是 `var ids []domain.ModelID`，
+			// 端口的两条路径必须给出同一种"空"（reflect.DeepEqual 与 JSON 都区分 nil/[]）。
+			if len(heads) == 0 {
+				return nil, nil, nil, nil
+			}
 			ids := make([]domain.ModelID, len(heads))
 			counts := make([]int32, len(heads))
 			micros := make([]int64, len(heads))

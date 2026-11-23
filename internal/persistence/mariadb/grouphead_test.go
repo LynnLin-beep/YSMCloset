@@ -647,6 +647,8 @@ func TestMismatchBranchesAreComplementOfWhere(t *testing.T) {
 	f := newHeadFixture(t)
 	// 造出"部分成员不可见"的形状：给 a-1.10 与 b-1.0 挂受限标签，主体不属于授权组。
 	restrictModels(t, f, "a-1.10", "b-1.0")
+	// 再补两行"只有 state / source 分支才抓得到"的数据（Fix round 1 的覆盖要求）。
+	addMismatchEdgeRows(t, f.db)
 	vis := f.vis()
 	vis.GroupIDs = nil
 
@@ -664,6 +666,7 @@ func TestMismatchBranchesAreComplementOfWhere(t *testing.T) {
 			where, whereArgs := searchWhere(vis, c.spec, nil)
 			var (
 				unmatched map[domain.ModelID]string
+				exceeded  bool
 			)
 			if err := withTx(t, f.db, func(ctx context.Context, atx app.Tx) error {
 				sqltx, ok := atx.(*tx)
@@ -671,12 +674,18 @@ func TestMismatchBranchesAreComplementOfWhere(t *testing.T) {
 					t.Fatalf("unexpected Tx implementation %T", atx)
 				}
 				repo := &modelRepo{q: sqltx.q}
-				// limit=0：不截断，把分支并集当成完整的"不匹配集合"来核对。
-				_, byModel, _, err := repo.collectMismatchGroups(ctx, groupHeadMismatchBranches(vis, c.spec), 0)
-				unmatched = byModel
+				// 用**生产阈值**而不是 0：这样会真的经过"每分支 LIMIT limit+1 + 截断判定"
+				// 那条路径（limit=0 时分支根本不带 LIMIT，截断逻辑等于没被覆盖）。
+				// 数据集远小于阈值，因此不应触发截断。
+				_, byModel, over, err := repo.collectMismatchGroups(ctx,
+					groupHeadMismatchBranches(vis, c.spec), groupHeadCorrectionLimit)
+				unmatched, exceeded = byModel, over
 				return err
 			}); err != nil {
 				t.Fatalf("collectMismatchGroups: %v", err)
+			}
+			if exceeded {
+				t.Fatal("小数据集不该被判超限（否则这条用例核对的是不完整集合）")
 			}
 
 			matched := queryIDs(t, f.db, `SELECT m.id FROM models m JOIN sources s ON s.id = m.source_id WHERE `+where, whereArgs)
@@ -881,6 +890,309 @@ func seedInvisibleHeadGroups(t *testing.T, db *DB, n int) {
 			                     group_id, version_sort, is_group_head, group_version_count) VALUES `+
 				strings.Join(mdlVals, ","), mdlArgs...); err != nil {
 			t.Fatalf("seed models: %v", err)
+		}
+	}
+}
+
+// seedSyntheticGroups 造 n 个组、每组 `versions` 个版本；版本号最高的 `invisible` 个版本
+// 置为 pending_review（对任何主体都不可见），其余 published。
+//
+// 两组用例共用它：
+//   - 截断用例：260 组 × 4 版、每 2 版不可见 ⇒ 不匹配**行** 520 条但只摊到 260 个组，
+//     这正是"分支级截断"的形状（组数没超限，行数超了）；
+//   - 跨页用例：组数少（H 远小于阈值）但 H 非空。
+//
+// secretTag 非空时给每个**不可见**版本打上该标签（只挂不可见版本 ⇒ 收敛后分面里应为 0，
+// 用它可以一眼看出"不可见头漏进分面"的泄漏）。
+func seedSyntheticGroups(t *testing.T, db *DB, n, versions, invisible int, secretTag domain.TagID) {
+	t.Helper()
+	const batch = 100
+	base := testNow.UnixMicro()
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		if err := tx.Roots().Create(ctx, domain.Root{ID: "root", Path: "/library", CreatedAt: testNow}); err != nil {
+			return err
+		}
+		if secretTag != "" {
+			return tx.Tags().Create(ctx, domain.Tag{
+				ID: secretTag, Type: domain.TagCustom, Name: "Secret", Canonical: "secret",
+			})
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed root/tag: %v", err)
+	}
+
+	for start := 0; start < n; start += batch {
+		end := start + batch
+		if end > n {
+			end = n
+		}
+		var (
+			groupVals []string
+			groupArgs []any
+			srcVals   []string
+			srcArgs   []any
+			mdlVals   []string
+			mdlArgs   []any
+			tagVals   []string
+			tagArgs   []any
+		)
+		for i := start; i < end; i++ {
+			gid := fmt.Sprintf("mg-syn-%04d", i)
+			groupVals = append(groupVals, "(?, ?, ?, ?, ?)")
+			groupArgs = append(groupArgs, gid, gid, gid, 0, base+int64(i))
+			for v := 1; v <= versions; v++ {
+				mid := fmt.Sprintf("%s-v%02d", gid, v)
+				srcVals = append(srcVals, "(?, ?, ?, ?, ?, ?, ?)")
+				srcArgs = append(srcArgs, "src-"+mid, "root", mid, string(domain.FileDir),
+					string(domain.SourceActive), base, base)
+				state := string(domain.ModelPublished)
+				// 版本号从高到低：v=versions 最高。最高的 invisible 个版本不可见。
+				isInvisible := v > versions-invisible
+				if isInvisible {
+					state = string(domain.ModelPendingReview)
+				}
+				head := 0
+				if v == versions {
+					head = 1
+				}
+				mdlVals = append(mdlVals, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+				mdlArgs = append(mdlArgs, mid, "src-"+mid, mid, mid, state,
+					base+int64(i*100+v), base+int64(i*100+v), gid, int64(v*10), head, versions)
+				if isInvisible && secretTag != "" {
+					tagVals = append(tagVals, "(?, ?)")
+					tagArgs = append(tagArgs, mid, string(secretTag))
+				}
+			}
+		}
+		if _, err := db.sql.ExecContext(context.Background(),
+			`INSERT INTO model_groups (id, group_key, title, manual, created_at) VALUES `+
+				strings.Join(groupVals, ","), groupArgs...); err != nil {
+			t.Fatalf("seed groups: %v", err)
+		}
+		if _, err := db.sql.ExecContext(context.Background(),
+			`INSERT INTO sources (id, root_id, rel_path, file_kind, status, created_at, updated_at) VALUES `+
+				strings.Join(srcVals, ","), srcArgs...); err != nil {
+			t.Fatalf("seed sources: %v", err)
+		}
+		if _, err := db.sql.ExecContext(context.Background(),
+			`INSERT INTO models (id, source_id, display_name, search_key, state, created_at, updated_at,
+			                     group_id, version_sort, is_group_head, group_version_count) VALUES `+
+				strings.Join(mdlVals, ","), mdlArgs...); err != nil {
+			t.Fatalf("seed models: %v", err)
+		}
+		if len(tagVals) > 0 {
+			if _, err := db.sql.ExecContext(context.Background(),
+				`INSERT INTO model_tags (model_id, tag_id) VALUES `+strings.Join(tagVals, ","),
+				tagArgs...); err != nil {
+				t.Fatalf("seed model_tags: %v", err)
+			}
+		}
+	}
+}
+
+// TestGroupHeadCorrectionTruncated 是 Fix round 1 的**安全用例**：分支级截断必须被识别。
+//
+// 形状（评审实测复现）：260 个组、每组 4 个版本，版本号最高的 2 版是 `pending_review`
+// ⇒ 不匹配**行** = 520 条，但只摊到 **260 个组**。旧实现用"去重后的组数"判超限
+// （260 ≤ 512），于是把被 LIMIT（513）截掉的那部分静默当成"没有"：
+//   - 主查询（不带可见性）里那些组的头不会被替换 ⇒ 不可见头直接出现在
+//     `ListRepresentativeIDs` 与分面里（ACL 泄漏），
+//   - 关键词结果被污染，`versionCount` 也会出现"共 3 个版本却只列 1 个"。
+//
+// 现在：任一分支读满 limit+1 行即判"这份 H 不完整"⇒ 整条退回现算。
+// 断言三件事：① 真的退化了（SQL 形状）；② 与关掉物化逐字段相等；③ 分面与快照都不含
+// 不可见头（用只挂在不可见版本上的 secretTag 做探针）。
+func TestGroupHeadCorrectionTruncated(t *testing.T) {
+	const (
+		groups    = 300 // 2 条不匹配行/组 ⇒ 600 行 > 513，但组数 300 < 512（缺口 43 组）
+		versions  = 4
+		invisible = 2
+	)
+	db := openTestDB(t)
+	secret := domain.TagID("tag-secret-draft")
+	seedSyntheticGroups(t, db, groups, versions, invisible, secret)
+	vis := domain.VisibilityFilter{UserID: "anon", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+
+	// ① 退化必须是显式的：代表 id 快照那条查询里出现现算的分组聚合。
+	rec := &recordingQuerier{}
+	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
+		sqltx, ok := atx.(*tx)
+		if !ok {
+			t.Fatalf("unexpected Tx implementation %T", atx)
+		}
+		rec.querier = sqltx.q
+		_, _, _, err := (&modelRepo{q: rec}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+		return err
+	}); err != nil {
+		t.Fatalf("ListRepresentativeIDs: %v", err)
+	}
+	if rec.countMatching(`GROUP BY v.gk`) == 0 {
+		t.Fatal("分支被 LIMIT 截断时没有退化到现算（仍在用不完整的回退集）——ACL 泄漏风险")
+	}
+
+	// ② 快照：每个组一条代表（可见的最低版本之一），不含任何不可见头。
+	ids, counts, _ := listRepIDs(t, db, vis, domain.SearchSpec{}, 0)
+	if len(ids) != groups {
+		t.Fatalf("快照 %d 条, want %d（截断会让组凭空消失）", len(ids), groups)
+	}
+	visible := versions - invisible
+	for i, id := range ids {
+		if strings.Contains(string(id), "-v03") || strings.Contains(string(id), "-v04") {
+			t.Fatalf("快照里出现不可见版本: %s", id)
+		}
+		if counts[i] != int32(visible) {
+			t.Fatalf("%s 的 versionCount = %d, want %d（可见版本数）", id, counts[i], visible)
+		}
+	}
+
+	// ③ 分面不泄漏：secretTag 只挂在不可见版本上，收敛后分面里必须是 0。
+	var res *domain.SearchResult
+	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
+		var err error
+		res, err = atx.Models().SearchVisible(ctx, vis, domain.SearchSpec{Limit: 50})
+		return err
+	}); err != nil {
+		t.Fatalf("SearchVisible: %v", err)
+	}
+	if got := facetCount(res.Facets.Custom, secret); got != 0 {
+		t.Fatalf("分面里出现只挂在不可见版本上的标签：count=%d（ACL 泄漏）", got)
+	}
+	if res.TotalEstimate != groups {
+		t.Fatalf("TotalEstimate = %d, want %d", res.TotalEstimate, groups)
+	}
+
+	// ⑤ 分面泄漏的**真实路径**：§13 的单遍分面吃的是这份快照 ids
+	// （app 层 FacetCountsForModels(ids) → MergeFacetCounts）。若快照里混进不可见头，
+	// 只挂在它们身上的 secretTag 就会出现在分面计数里——评审实测的正是这条路
+	// （旧实现在 300 组形状下报 SecretDraft=43，现算 0）。
+	var batches [][]domain.FacetCount
+	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
+		for start := 0; start < len(ids); start += app.FacetCountBatch {
+			endIdx := start + app.FacetCountBatch
+			if endIdx > len(ids) {
+				endIdx = len(ids)
+			}
+			part, err := atx.Models().FacetCountsForModels(ctx, ids[start:endIdx])
+			if err != nil {
+				return err
+			}
+			batches = append(batches, part)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("FacetCountsForModels: %v", err)
+	}
+	if got := facetCount(app.MergeFacetCounts(batches).Custom, secret); got != 0 {
+		t.Fatalf("单遍分面（按快照 ids 聚合）里出现不可见版本的标签：count=%d（ACL 泄漏）", got)
+	}
+	// ④ 与关掉物化的精确路径逐字段相等（含分面）。
+	assertSamePaths(t, db, vis, domain.SearchSpec{Limit: 50})
+}
+
+// TestGroupHeadCursorPagingWithCorrections 钉住"回退集非空 + 游标翻页"。
+//
+// 既有的跨页用例（TestMaterializedHeadMatchesCollapsed/游标翻页）里 H 恒为空，
+// 所以"H 里的行在游标处被错误保留/丢弃"这类 bug 抓不到。这里让每个组的头都不可见
+// （H 非空但远小于阈值 ⇒ 仍走物化路径），再逐页走完：
+//   - 无重复、无缺口（每页的游标既不回退也不跳行）；
+//   - 与整份现算序列逐条相同（ids 与 counts）；
+//   - 任何一页都不含不可见头。
+func TestGroupHeadCursorPagingWithCorrections(t *testing.T) {
+	const (
+		groups    = 40
+		versions  = 3
+		invisible = 1
+		pageSize  = 5
+	)
+	db := openTestDB(t)
+	seedSyntheticGroups(t, db, groups, versions, invisible, "")
+	vis := domain.VisibilityFilter{UserID: "anon", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
+
+	// 物化路径（默认）逐页走完。
+	db.SetGroupHead(true)
+	gotIDs, gotCounts := walkSearch(t, db, vis, domain.SearchSpec{}, pageSize)
+	// 现算路径逐页走完。
+	db.SetGroupHead(false)
+	wantIDs, wantCounts := walkSearch(t, db, vis, domain.SearchSpec{}, pageSize)
+	db.SetGroupHead(true)
+
+	if !reflect.DeepEqual(gotIDs, wantIDs) || !reflect.DeepEqual(gotCounts, wantCounts) {
+		t.Fatalf("翻页序列与现算不一致：\n物化 ids=%v counts=%v\n现算 ids=%v counts=%v",
+			gotIDs, gotCounts, wantIDs, wantCounts)
+	}
+	if len(gotIDs) != groups {
+		t.Fatalf("翻页合计 %d 条, want %d（无缺口）", len(gotIDs), groups)
+	}
+	seen := map[domain.ModelID]struct{}{}
+	for _, id := range gotIDs {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("%s 在翻页里出现了两次（游标回退）", id)
+		}
+		seen[id] = struct{}{}
+		if strings.HasSuffix(string(id), "-v03") {
+			t.Fatalf("翻页里出现不可见的头: %s", id)
+		}
+	}
+}
+
+// addMismatchEdgeRows 给补集护栏 fixture 补两行"只有特定分支才抓得到"的数据：
+//
+//	edge-inactive：来源 status='missing'（可见性里的 s.status='active' 不成立）
+//	edge-pending ：state='pending_review'
+//
+// 少了它们，`state<>'published'` 或 `sources.status<>'active'` 这两条分支即使被删掉，
+// 补集用例也照样绿——这正是 Fix round 1 要求补的覆盖。
+// 两行各放进一个**新建的单成员组**，这样物化两列（head=1/count=1）本身就是自洽的，
+// 不会给 doctor 自检留下噪声。
+func addMismatchEdgeRows(t *testing.T, db *DB) {
+	t.Helper()
+	base := testNow.UnixMicro()
+	rows := []struct {
+		mid, gid, src, status, state string
+	}{
+		{"edge-inactive", "mg-edge-inactive", "src-edge-inactive", string(domain.SourceMissing), string(domain.ModelPublished)},
+		{"edge-pending", "mg-edge-pending", "src-edge-pending", string(domain.SourceActive), string(domain.ModelPendingReview)},
+	}
+	for _, r := range rows {
+		if _, err := db.sql.Exec(
+			`INSERT INTO model_groups (id, group_key, title, manual, created_at) VALUES (?, ?, ?, 0, ?)`,
+			r.gid, r.gid, r.gid, base); err != nil {
+			t.Fatalf("insert group %s: %v", r.gid, err)
+		}
+		if _, err := db.sql.Exec(
+			`INSERT INTO sources (id, root_id, rel_path, file_kind, status, created_at, updated_at)
+			 VALUES (?, 'root', ?, 'dir', ?, ?, ?)`,
+			r.src, r.mid, r.status, base, base); err != nil {
+			t.Fatalf("insert source %s: %v", r.src, err)
+		}
+		if _, err := db.sql.Exec(
+			`INSERT INTO models (id, source_id, display_name, search_key, state, created_at, updated_at,
+			                     group_id, version_sort, is_group_head, group_version_count)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 1)`,
+			r.mid, r.src, r.mid, r.mid, r.state, base+7, base+7, r.gid); err != nil {
+			t.Fatalf("insert model %s: %v", r.mid, err)
+		}
+	}
+}
+
+// TestListRepresentativeIDsEmptyIsNil 钉住端口形状：**空结果必须是 nil 切片**。
+//
+// 两条读路径（物化 / 现算）对"空"必须给出同一个值：`reflect.DeepEqual(nil, []T{})` 是 false，
+// JSON 里一个是 null 一个是 []。app 层用 `len(ids) >= limit` 判"快照太大"、用 nil-ness
+// 判"这条键没有快照内容"，两边不一致会让"空结果"和"没有结果"混成同一件事。
+// 物化路径曾经在空结果时返回 `make([]T, 0)`（因为它是按 len(heads) 分配的），
+// 这条用例把差异钉住。
+func TestListRepresentativeIDsEmptyIsNil(t *testing.T) {
+	f := newHeadFixture(t)
+	vis := f.vis()
+	spec := domain.SearchSpec{PrefixTerms: []string{"zzzz-no-such-model"}}
+
+	for _, materialized := range []bool{true, false} {
+		ids, counts, micros := repIDsWith(t, f.db, vis, spec, 0, materialized)
+		if ids != nil || counts != nil || micros != nil {
+			t.Fatalf("materialized=%t: 空结果必须是 nil，实得 ids=%v counts=%v micros=%v",
+				materialized, ids, counts, micros)
 		}
 	}
 }
