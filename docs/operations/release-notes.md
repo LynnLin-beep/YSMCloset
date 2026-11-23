@@ -540,3 +540,19 @@ bin/ymm groups list | head                         # 4) 复核
 
 **已知限制**：写后第一个请求 317–443 ms（仍 >300）；`hits/misses` 在并发下会把"单飞等待者"记成 miss，
 **不能用来算命中率**（要用 `refreshes` 与请求数的比例）；bench 的字节口径与代码估算不一致，待修。
+
+## 31. 物化组头（2026-11-24）
+
+`models` 增 `is_group_head` / `group_version_count` 两列（+ `(is_group_head, updated_at, id)` 索引、`sources(status)` 索引），
+由写路径在既有事务内维护；读路径改为"索引序扫头 + 回退集 H"。
+
+**50k×2 实测**：写后重建 **443.5 → 207.8 ms**（快照聚合 202 → 19.6 ms）；命中 2.4 ms；10 并发 p95 30.4 ms。
+**旧库可升级**：`schema_migrations` 5 → 6，回填 50k 行 ≈3.6 s，`doctor` 的 `groupHeadMismatch=0`。
+
+**安全边界（评审抓到的 Critical，已修）**：回退集 H 的分支曾用 `LIMIT k+1` 却不感知截断，
+导致"不匹配行数 > 上限但组数 < 上限"时 43 个不可见头混进快照与分面（实测 `SecretDraft=43`）。
+现在**任一分支读满上限即判定 H 不完整并整条退回现算**，并补了三类用例（截断形状、游标+H 非空、state/source 分支）
+与四条变异。`groupHeadCorrectionLimit` 默认 **4096**（`YMM_GROUP_HEAD_LIMIT` 可调）。
+
+**已知限制**：写后重建 207.8 ms 比 200 ms 目标高 3.9%（2 vCPU 机器，最快一次 194.7 已达标；**4 vCPU 目标机未验证**）；
+分面是现在的最大单项（≈122 ms）；迁移回填是 50k 行 3.6 s 的全扫，大库升级窗口未测。
