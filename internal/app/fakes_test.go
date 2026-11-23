@@ -176,21 +176,23 @@ type fakeModels struct {
 	// （把后台刷新卡在中间，好让"刷新期间到来的请求"有窗口可测）；err 让分面查询直接失败
 	// （后台刷新失败路径——响应必须照旧返回旧快照）。
 	//
-	// §13 之后"分面是谁算的"有两种可能（单遍 / FacetsVisible），所以另有 tagsHook/tagsErr：
-	// SWR 用例要求"整次重建失败"，两条路径都得能被注入，否则只注入一侧会命中另一侧的退路。
+	// §13 之后"分面是谁算的"有两种可能（单遍 / FacetsVisible），所以另有
+	// facetCountsHook/facetCountsErr：SWR 用例要求"整次重建失败"，两条路径都得能被注入，
+	// 否则只注入一侧会命中另一侧的退路。
 	facetsHook func()
 	facetsErr  error
-	// tagsCalls 数 TagsForModels（单遍路径的批量取标签）被调用的次数。
+	// facetCountsCalls 数 FacetCountsForModels（单遍路径的**每批**聚合查询）被调用的次数。
 	//
 	// 它与 facetsCalls 的比例是"这次重建走了哪条路径"的直接证据：无分面筛选 → 单遍
-	// （tags +1、facets 不变）；有筛选或单遍失败退路 → facets +1。
-	tagsCalls int
-	tagsHook  func()
-	tagsErr   error
-	// tagsWholeGroup 是 §13 等价用例的**变异开关**：为真时 TagsForModels 返回**整组所有
-	// 版本**的标签（而不是只返回传入的代表版本）。这就等于"按标签出现次数计数、不去重到
-	// 版本"——分面必须只数代表版本，于是等价用例必须因此变红（见 TestFacetsOnePassMutation）。
-	tagsWholeGroup bool
+	// （facetCounts >= 1、facets 不变）；有筛选或单遍失败退路 → facets +1。
+	facetCountsCalls int
+	facetCountsHook  func()
+	facetCountsErr   error
+	// countsWholeGroup 是 §13 等价用例的**变异开关**：为真时 FacetCountsForModels 按
+	// **整组所有版本**计数（而不是只数传入的代表版本）。这就等于"按标签出现次数计数、
+	// 不去重到版本"——分面必须只数代表版本，于是等价用例必须因此变红
+	// （见 TestFacetsOnePassMutationCountsEveryVersion）。
+	countsWholeGroup bool
 	// hiddenByID 让 ByIDs 对这些 id "取不回"：模拟快照建好后行被删/不可见，
 	// 用来单独钉住"行数不匹配 ⇒ 快照失效"这条路径（不必真的改数据）。
 	hiddenByID map[domain.ModelID]bool
@@ -305,36 +307,36 @@ func (f *fakeModels) setFacetsErr(err error) {
 func (f *fakeModels) setFacetBuildHook(fn func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.facetsHook, f.tagsHook = fn, fn
+	f.facetsHook, f.facetCountsHook = fn, fn
 }
 
 // setFacetBuildErr 让"重建分面"整体失败：两条路径都注入同一个错误（理由同上）。
 func (f *fakeModels) setFacetBuildErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.facetsErr, f.tagsErr = err, err
+	f.facetsErr, f.facetCountsErr = err, err
 }
 
-// setTagsErr 让 TagsForModels 以给定错误失败（nil 恢复正常行为）：钉住 §13 的退路
-// "单遍出错 → 退回 FacetsVisible，结果不变"。
-func (f *fakeModels) setTagsErr(err error) {
+// setFacetCountsErr 让 FacetCountsForModels 以给定错误失败（nil 恢复正常行为）：钉住 §13 的
+// 退路"单遍出错 → 退回 FacetsVisible，结果不变"。
+func (f *fakeModels) setFacetCountsErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.tagsErr = err
+	f.facetCountsErr = err
 }
 
-// setTagsWholeGroup 打开 §13 等价用例的变异开关（见 tagsWholeGroup 字段注释）。
-func (f *fakeModels) setTagsWholeGroup(on bool) {
+// setCountsWholeGroup 打开 §13 等价用例的变异开关（见 countsWholeGroup 字段注释）。
+func (f *fakeModels) setCountsWholeGroup(on bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.tagsWholeGroup = on
+	f.countsWholeGroup = on
 }
 
-// tagsCallCount 返回 TagsForModels（单遍取标签）被调用的次数。
-func (f *fakeModels) tagsCallCount() int {
+// facetCountsCallCount 返回 FacetCountsForModels（单遍聚合，按批）被调用的次数。
+func (f *fakeModels) facetCountsCallCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.tagsCalls
+	return f.facetCountsCalls
 }
 
 // matchesKeywords 复刻适配器关键词谓词的**可用子集**（§13 等价用例需要"关键词真的
@@ -757,15 +759,16 @@ func (f *fakeModels) FacetsVisible(ctx context.Context, vis domain.VisibilityFil
 	return f.facetsForVisible(vis, spec), nil
 }
 
-// TagsForModels 复刻适配器契约（设计稿 §13.2 第 2 步）：按 id 批量返回标签。
+// FacetCountsForModels 复刻适配器契约（设计稿 §13.2 第 2 步）：返回**这一批** id 的
+// 标签计数（(tag_id,type,name) → 该批里挂着它的 id 数）。
 //
-// 只返回**传入 id 自己的**标签（不是整组）：分面数的是代表版本。变异开关
-// tagsWholeGroup 会故意改成整组，用来证明等价用例真的有牙（见字段注释）。
-// 不做可见性过滤：id 已经是可见代表集（与适配器契约一致）。
-func (f *fakeModels) TagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
+// 只数**传入 id 自己的**标签（不是整组）：分面数的是代表版本。变异开关 countsWholeGroup
+// 会故意改成整组，用来证明等价用例真的有牙（见字段注释）。
+// 不做截断、不做可见性过滤：与端口契约一致（合并/截断在 app.MergeFacetCounts 里）。
+func (f *fakeModels) FacetCountsForModels(ctx context.Context, ids []domain.ModelID) ([]domain.FacetCount, error) {
 	f.mu.Lock()
-	f.tagsCalls++
-	hook, failure, whole := f.tagsHook, f.tagsErr, f.tagsWholeGroup
+	f.facetCountsCalls++
+	hook, failure, whole := f.facetCountsHook, f.facetCountsErr, f.countsWholeGroup
 	f.mu.Unlock()
 	if hook != nil {
 		hook()
@@ -773,7 +776,14 @@ func (f *fakeModels) TagsForModels(ctx context.Context, ids []domain.ModelID) (m
 	if failure != nil {
 		return nil, failure
 	}
-	out := make(map[domain.ModelID][]domain.Tag, len(ids))
+	byTag := make(map[domain.TagID]*domain.FacetCount, 64)
+	inc := func(tag domain.Tag) {
+		if c, ok := byTag[tag.ID]; ok {
+			c.Count++
+			return
+		}
+		byTag[tag.ID] = &domain.FacetCount{TagID: tag.ID, Type: tag.Type, Name: tag.Name, Count: 1}
+	}
 	for _, id := range ids {
 		m := f.byID[id]
 		if m == nil {
@@ -782,13 +792,19 @@ func (f *fakeModels) TagsForModels(ctx context.Context, ids []domain.ModelID) (m
 		if whole {
 			// 变异：把一个代表的标签"放大"成整组所有版本的标签（含重复标签 = 出现次数）。
 			for _, member := range f.groupMembers(id) {
-				out[id] = append(out[id], member.tags...)
+				for _, tag := range member.tags {
+					inc(tag)
+				}
 			}
 			continue
 		}
-		if len(m.tags) > 0 {
-			out[id] = append([]domain.Tag(nil), m.tags...)
+		for _, tag := range m.tags {
+			inc(tag)
 		}
+	}
+	out := make([]domain.FacetCount, 0, len(byTag))
+	for _, c := range byTag {
+		out = append(out, *c)
 	}
 	return out, nil
 }

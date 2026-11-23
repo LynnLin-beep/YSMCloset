@@ -1001,24 +1001,42 @@ func (a *App) buildCaches(ctx context.Context, tx Tx, vis domain.VisibilityFilte
 //
 // 路径选择（§13.1 有意收窄）：
 //
+// facetsFor 计算一次重建所需的分面（设计稿 §13）。
+//
+// 路径选择（§13.1 有意收窄）：
+//
 //   - **没有分面筛选**（spec.Filters 为空）→ 单遍：代表 id 已经在手（ListRepresentativeIDs
-//     的结果），批量取它们的标签（TagsForModels），在应用层聚合（FacetsFromTags）。
+//     的结果），把它们按 FacetCountBatch 分批交给 FacetCountsForModels **在数据库里**
+//     聚合，Go 侧只做跨批合并 + 排序 + 截断（MergeFacetCounts）。
 //     关键词不影响这个判断——它只是同一个 WHERE 条件，代表 id 列表里已经体现了。
 //   - **有分面筛选** → 保持 FacetsVisible：每个类型要看"忽略自己"的集合，无法共享一次
 //     扫描；这时硬套单遍只能给出一份错的（或需要多次扫描的）分面。
 //
-// 退路（§13.4）：单遍的批量取标签失败时退回 FacetsVisible。正确性不依赖加速手段，
+// 退路（§13.4）：单遍的某一批失败时退回 FacetsVisible。正确性不依赖加速手段，
 // 因此这里**不**把错误上抛；但也不静默——记一次退路计数并打一条 Warn（按"重建"频率，
 // 不是按请求频率，不会刷屏）。若不计数，"单遍一直失败"只能表现为"写后首个请求一直慢"，
-// 而那正是本节要修的症状本身。
+// 而那正是本节要修的症状本身。**已算完的批次直接丢弃**：半份计数不能当分面用。
 //
 // ids 来自快照（**整份**代表列表，不是本页窗口）：分面是整份可见集的聚合，与分页无关。
 func (a *App) facetsFor(ctx context.Context, tx Tx, vis domain.VisibilityFilter,
 	spec domain.SearchSpec, ids []domain.ModelID) (domain.Facets, error) {
 	if spec.Filters.IsEmpty() {
-		tags, err := tx.Models().TagsForModels(ctx, ids)
+		batches := make([][]domain.FacetCount, 0, (len(ids)+FacetCountBatch-1)/FacetCountBatch)
+		var err error
+		for start := 0; start < len(ids); start += FacetCountBatch {
+			end := start + FacetCountBatch
+			if end > len(ids) {
+				end = len(ids)
+			}
+			var part []domain.FacetCount
+			part, err = tx.Models().FacetCountsForModels(ctx, ids[start:end])
+			if err != nil {
+				break
+			}
+			batches = append(batches, part)
+		}
 		if err == nil {
-			return FacetsFromTags(ids, tags), nil
+			return MergeFacetCounts(batches), nil
 		}
 		// 只有缓存重建会走到这里（searchLead / refreshInBackground），而那时 flight 必然
 		// 存在（缓存关闭时整条缓存路径不存在，见 New）；判空是为了让直接调 buildCaches 的
@@ -1027,46 +1045,60 @@ func (a *App) facetsFor(ctx context.Context, tx Tx, vis domain.VisibilityFilter,
 			a.flight.recordFacetFallback()
 		}
 		a.log.Warn("search: one-pass facet rebuild failed; falling back to facet query",
-			"err", err, "ids", len(ids))
+			"err", err, "ids", len(ids), "batches", len(batches))
 	}
 	return tx.Models().FacetsVisible(ctx, vis, spec)
 }
 
-// FacetsFromTags 在 Go 里把「代表版本 id + 它们的标签」聚合成五个分面（设计稿 §13.2 第 3 步）。
+// FacetCountBatch 是单遍重建时每批交给 FacetCountsForModels 的代表 id 数。
 //
-// 口径必须与适配器的 FacetsVisible（SQL 聚合）**逐字段一致**，适配器层有对照用例：
+// 为什么是 1000：
+//   - 绑定参数上限：SQLite 的 SQLITE_MAX_VARIABLE_NUMBER 是 32766，逐版本 50k 库若一条
+//     IN 到底会直接 "too many SQL variables"（整次重建退路，比不做还慢）；
+//   - 往返 vs 临时表：每批的 IN 列表会被物化成临时表再做 1000 次主键范围探测。批太大
+//     （一条 5 万）临时表与语句解析变重，批太小（100）往返与临时表开销占比过高；
+//     20k/10k 组基准库实测（Fix round 1 报告）：批 1000 与批 10000 的分面段总耗时差
+//     在 1–2 ms 内，而批 1000 的单批临时表只有 1000 行、峰值内存更平滑。
 //
-//   - 每个**代表版本**对自己挂的每个标签各计 1：非代表版本的标签不计（§4.6 记录在案的
-//     "只挂非代表版本的标签在徽标里显示 0"正是这条的直接后果）；
-//   - 同一类型内按 count DESC、name ASC 排序，每类型截断到 domain.FacetLimit 条
-//     （与 SQL 的 `ORDER BY c DESC, t.name ASC` + 每类型截断同一口径）；
-//   - 空类型返回**空切片**而不是 nil：与两个适配器的分面输出一致（JSON 里是 [] 不是 null，
-//     reflect.DeepEqual 下也能与 SQL 路径逐字段对比）；
-//   - 未知类型直接丢弃：SQL 侧只查 domain.FacetTypes 这五类，不可能多出来。
+// 导出是为了让适配器对照用例与基准按**同一个**口径切批：批大小一旦写进两处，
+// "用例绿但线上换了批大小"就会变成没人测过的组合。
+const FacetCountBatch = 1000
+
+// MergeFacetCounts 把**若干批**标签计数合并成五类分面（设计稿 §13.2 第 3 步的 Go 侧）。
 //
-// 并列次序（count 与 name 都相同）在 SQL 里是未定义的；这里按 TagID 补足确定性，
-// 否则 map 迭代序会让结果随机。它只可能影响"恰好卡在 200 条截断边界上的并列组"，
-// 而那一组的取舍在 SQL 侧本来也不确定。
+// 三件事，顺序不能变：
+//  1. **跨批相加**：同一个 tag_id 在不同批里各有一段计数（数据库按批 GROUP BY），
+//     必须相加。写成"后一批覆盖前一批"会把计数压成最后一批的数——批量大时表现为
+//     "徽标数字少了一大截"，而单批数据集（小库、用例假件）完全看不出来；
+//  2. 按 count DESC、name ASC 排序（name 并列时按 TagID 补足确定性；SQL 侧对并列
+//     顺序未定义，这一条只影响卡在截断边界上的并列组）；
+//  3. 每类型截断到 domain.FacetLimit 条——**只能在合并之后做**，否则跨批计数会变少。
+//
+// 空类型返回**空切片**而不是 nil：与两个适配器的分面输出一致（JSON 里是 [] 不是 null，
+// reflect.DeepEqual 下也能与 SQL 路径逐字段对比）。未知类型直接丢弃（SQL 侧只数
+// domain.FacetTypes 这五类）。
+//
+// 内存：入口只持有"每批几百条"的计数切片，合并后的 map 以**标签种类数**为上界
+// （不是关联行数）——这正是 Fix round 1 要消掉的那 28 MB。
 //
 // 为什么导出：适配器层的等价用例要拿它和**真实 SQL** 的分面逐字段对照。在用例里复刻
-// 一份聚合逻辑等于让"实现"和"校验"一起漂——这正是 §13 最需要避免的分叉。
-func FacetsFromTags(ids []domain.ModelID, tagsByModel map[domain.ModelID][]domain.Tag) domain.Facets {
+// 一份合并/排序/截断逻辑等于让"实现"和"校验"一起漂。
+func MergeFacetCounts(batches [][]domain.FacetCount) domain.Facets {
 	type tagAcc struct {
 		name  string
 		typ   domain.TagType
 		count int
 	}
-	// 预分配一个"标签种类量级"的容量（常见几千到几十万关联、几百个标签）：
-	// 不预估时 map 会反复扩容，而这一步在 25k 组上要跑 12.5 万次。
 	acc := make(map[domain.TagID]*tagAcc, 256)
-	for _, id := range ids {
-		for _, tag := range tagsByModel[id] {
-			a := acc[tag.ID]
-			if a == nil {
-				a = &tagAcc{name: tag.Name, typ: tag.Type}
-				acc[tag.ID] = a
+	for _, batch := range batches {
+		for _, c := range batch {
+			a, ok := acc[c.TagID]
+			if !ok {
+				acc[c.TagID] = &tagAcc{name: c.Name, typ: c.Type, count: c.Count}
+				continue
 			}
-			a.count++
+			// 同一标签在另一批里出现：**累加**（不是覆盖）。见函数注释第 1 条。
+			a.count += c.Count
 		}
 	}
 	out := domain.Facets{
@@ -1110,7 +1142,6 @@ func FacetsFromTags(ids []domain.ModelID, tagsByModel map[domain.ModelID][]domai
 	}
 	return out
 }
-
 // storeCaches 把一次构建的结果**一起**写入两份缓存。
 //
 // 顺序（快照先、分面后）与"必须一起"的理由见 searchLead 里的注释：中间的窗口里

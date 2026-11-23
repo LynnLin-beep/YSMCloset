@@ -127,26 +127,29 @@ type ModelRepo interface {
 	// 口径必须与 SearchVisible 返回的 Facets **逐字段相等**：同一份可见集（含"库里没有组
 	// 就跳过收敛"的探测）、同一套分面忽略自身筛选的规则。适配器层有同数据集对照用例。
 	FacetsVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (domain.Facets, error)
-	// TagsForModels 批量返回这些模型**当前挂载**的标签（按键 = 传入的 id，值 = 标签列表；
-	// 没有标签的 id 可以不出现在 map 里）。设计稿 §13.2 第 2 步：单遍重建用它一次取回
-	// 全部代表版本的标签，让分面能在应用层聚合，省掉 FacetsVisible 对可见集的又一次全扫。
+	// FacetCountsForModels 在**数据库里**聚合这一批模型的标签计数（设计稿 §13.2 第 2/3 步）：
 	//
-	// 契约（与 FacetsVisible 的口径必须严丝合缝，适配器层有对照用例）：
-	//   - **一个 (model_id, tag_id) 关联只出现一次**（model_tags 的主键保证；重复会让
-	//     应用层把计数放大成"出现次数"而不是"代表版本数"）；
-	//   - 标签字段取 tags 表的当前值（type/name），按 FacetsVisible 的同一列扫描；
-	//   - **顺序不作保证**：分面聚合与标签顺序无关，实现可以为省掉排序而打乱它
-	//     （MariaDB 基准库实测那条 `ORDER BY type, canonical` 比取数本身还贵）；
-	//   - **不做可见性过滤**：id 是调用方给的（来自 ListRepresentativeIDs，已经是可见代表集），
-	//     这里只是按 id 批量取关联；不存在的 id 自然取不到（与 SQL 的 IN 语义一致）。
+	//	SELECT t.type, t.id, t.name, COUNT(*)
+	//	  FROM model_tags mt JOIN tags t ON t.id = mt.tag_id
+	//	 WHERE mt.model_id IN (<这一批>)
+	//	 GROUP BY t.id, t.type, t.name
+	//
+	// 为什么是"计数"而不是"每个模型的标签列表"（Fix round 1 的裁决）：把 12.5 万行关联
+	// 搬回 Go 要 ~28 MB 分配 / 每次重建（每行 ~1.3 µs），而分面只是计数——聚合下推后每批
+	// 只回几百行（按标签数，不按关联数），Go 侧只剩"跨批相加 + 排序 + 截断"。
+	//
+	// 契约：
+	//   - 粒度 (tag_id, type, name)：一个标签一条，Count = 这一批里挂着它的 id 数
+	//     （model_tags 主键 (model_id, tag_id) 保证同一 id 同一标签只算一次）；
+	//   - **不做截断**：调用方要把多批相加，任何一批先截断都会让跨批计数变少。
+	//     每类型上限在**合并之后**由调用方施加（domain.FacetLimit）；
+	//   - **不做可见性过滤**：id 由调用方给（已来自 ListRepresentativeIDs 的可见代表集）。
 	//     可见性判定只发生在"哪些 id 进来"这一步，两条分面路径因此不可能分叉；
-	//   - 空 ids 不发查询（返回空 map）——空快照的重建因此连一条 SQL 都不付；
-	//     返回的 map **必须非 nil**（"所有 id 都没有标签"用空 map 表达）：应用层把
-	//     "非 nil 的空 map"当作合法结果直接聚合成空分面，nil 则只可能来自违约实现。
-	//   - 实现可以按驱动的绑定参数上限**分批**查（同一事务内顺序执行）：SQLite 的
-	//     SQLITE_MAX_VARIABLE_NUMBER 是 32766，50k 逐版本库的一条 IN 会直接报错。
-	//     分批不改变结果（每个 id 只出现在一批里），也不改变"按 model_id 索引取关联"的形状。
-	TagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error)
+	//   - 顺序不作保证（调用方合并后自己排序：count DESC, name ASC）；
+	//   - 空 ids 不发查询，返回空结果（空快照的重建因此零 SQL）；
+	//   - **语义上按"一批"定义**：调用方按 app.FacetCountBatch 切分并在 Go 侧相加；
+	//     同一个 id 只能出现在一批里（否则会被重复计数）。
+	FacetCountsForModels(ctx context.Context, ids []domain.ModelID) ([]domain.FacetCount, error)
 	// SuggestVisible 返回可见集合内的标签联想。
 	//
 	// 计数口径跟随默认收敛模式；无关键词/分面筛选时与分面一致（同一套可见性 +

@@ -738,73 +738,17 @@ func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-// tagsForModelsBatch 是 TagsForModels 单条 IN 查询的 id 上限（设计稿 §13.2 第 2 步）。
-//
-// 为什么要分批：50k 逐版本库的代表 id 有 5 万条，而 SQLite 的绑定参数上限是
-// SQLITE_MAX_VARIABLE_NUMBER = 32766（modernc.org/sqlite 未重编译放大它），一条 IN
-// 会直接以 "too many SQL variables" 失败——单遍路径于是每次都退路，比不做还慢。
-// 分批不改变结果（每个 id 只落在一批里），也不改变"按 model_id 索引驱动"的形状，
-// 只是把一次大 IN 拆成若干次小 IN。
-//
-// 每批 10000：既远低于 32766 的参数上限（留足余量给未来可能新增的绑定参数），
-// 又不至于让 50k 逐版本库变成 50 次往返——MariaDB 基准库实测每批 1000 时十次往返
-// 比一次多花 ~40 ms（抖动区间 20–70 ms）。
-const tagsForModelsBatch = 10000
-
-// TagsForModels 批量返回若干模型的标签（设计稿 §13.2 第 2 步）。
-//
-// 与 tagsForModels 同一条扫描实现（同一个 SELECT/JOIN/IN 形状），只有两处区别：
-//
-//  1. **不带 ORDER BY**：分面聚合只数数，标签顺序不影响结果。列表路径仍走带排序的
-//     tagsForModels（那里需要稳定的 JSON 顺序）；分面路径没有理由付这笔排序
-//     （MariaDB 基准库实测有可观成本，见 mariadb/search.go 的同名注释）。
-//  2. **按批**发（见 tagsForModelsBatch）：逐版本大库超过绑定参数上限会让整次重建退路。
-//
-// 口径与 FacetsVisible 严丝合缝（见 ports.go 的契约）：一个 (model_id, tag_id) 一行、
-// 不做可见性过滤、不存在的 id 自然缺席。适配器层有"与 FacetsVisible 逐字段相等"的对照用例。
-func (r *modelRepo) TagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
-	out := make(map[domain.ModelID][]domain.Tag, len(ids))
-	for start := 0; start < len(ids); start += tagsForModelsBatch {
-		end := start + tagsForModelsBatch
-		if end > len(ids) {
-			end = len(ids)
-		}
-		part, err := r.scanTagsForModels(ctx, ids[start:end], false)
-		if err != nil {
-			return nil, err
-		}
-		for id, tags := range part {
-			out[id] = tags
-		}
-	}
-	return out, nil
-}
-
-// tagsForModels 批量读取多个模型的标签，避免 N+1 查询（列表路径专用）。
-//
-// ordered=true：列表条目里的 Tags 需要一个稳定顺序（同一行在两次请求里 JSON 一致）。
+// tagsForModels 批量读取多个模型的标签，避免 N+1 查询。
 func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (map[domain.ModelID][]domain.Tag, error) {
-	return r.scanTagsForModels(ctx, ids, true)
-}
-
-// scanTagsForModels 是"按 id 批量取标签"的**唯一**扫描实现（列表与分面单遍共用）。
-//
-// ordered 只决定要不要 `ORDER BY t.type, t.canonical`，不改变取到的行：
-//   - 列表路径（buildSummaries）要稳定顺序，否则同一行的 Tags 可能每次请求不一样；
-//   - 分面聚合（TagsForModels）**不需要**顺序——计数与标签顺序无关。分面路径因此省掉
-//     这条排序（MariaDB 基准库实测它有可观成本，见 mariadb/search.go 的同名注释）。
-func (r *modelRepo) scanTagsForModels(ctx context.Context, ids []domain.ModelID, ordered bool) (map[domain.ModelID][]domain.Tag, error) {
 	out := map[domain.ModelID][]domain.Tag{}
 	if len(ids) == 0 {
 		return out, nil
 	}
-	query := `SELECT mt.model_id, t.id, t.type, t.name, t.canonical
+	rows, err := r.q.QueryContext(ctx,
+		`SELECT mt.model_id, t.id, t.type, t.name, t.canonical
 		 FROM model_tags mt JOIN tags t ON t.id = mt.tag_id
-		 WHERE mt.model_id IN (` + placeholders(len(ids)) + `)`
-	if ordered {
-		query += ` ORDER BY t.type ASC, t.canonical ASC`
-	}
-	rows, err := r.q.QueryContext(ctx, query, idArgs(ids)...)
+		 WHERE mt.model_id IN (`+placeholders(len(ids))+`)
+		 ORDER BY t.type ASC, t.canonical ASC`, idArgs(ids)...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: tags for models: %w", err)
 	}
@@ -821,6 +765,64 @@ func (r *modelRepo) scanTagsForModels(ctx context.Context, ids []domain.ModelID,
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: iterate model tags: %w", err)
+	}
+	return out, nil
+}
+
+// FacetCountsForModels 在**数据库里**聚合这一批模型的标签计数（设计稿 §13.2 第 2/3 步）。
+//
+//	SELECT t.type, t.id, t.name, g.c FROM (
+//	    SELECT mt.tag_id AS tid, COUNT(*) AS c
+//	      FROM model_tags mt
+//	     WHERE mt.model_id IN (<这一批>)
+//	     GROUP BY mt.tag_id) g
+//	  JOIN tags t ON t.id = g.tid
+//
+// 为什么把聚合下推到库里（Fix round 1）：把标签行搬回 Go 再数，代价是"每行一次 Scan +
+// 一个切片 append"——20k/10k 组实测 5 万行 ~64 ms / 28 MB 分配；而这里每批只回几百行
+// （按**标签**数，不按关联数），Go 侧只剩跨批相加与排序。省掉的正是"搬运"本身。
+//
+//   - **先只按 mt.tag_id 分组、再 JOIN tags 补 type/name**：把 JOIN 放进分组内会让
+//     GROUP BY 的三列都变成字符串（含 t.name），MariaDB 侧实测要多做一次长键 filesort
+//     （1000 个 id 从 5.6 ms 涨到 10.5 ms，Fix round 1）；SQLite 跟随同一形状，两个后端的
+//     结果与执行形状保持同构；
+//   - COUNT(*) 与 COUNT(DISTINCT mt.model_id) 等价：(model_id, tag_id) 是主键，
+//     同一标签下 model_id 天然唯一，前者省掉去重开销；
+//   - **不带 ORDER BY / LIMIT**：合并在跨批相加之后做，这里先排序只会每批白付一次
+//     filesort，先截断则会让跨批计数变少（本方法按"一批"定义，必须返回该批全部计数）；
+//   - 不做可见性过滤：id 已来自可见代表集（见 ports.go 的契约）。
+//
+// 与 MariaDB 版的差异只在方言：这里用 `IN (SELECT v.id FROM <可见集>)` 的同一套写法
+// 不适用——本方法不碰可见集，只看传入的 id，所以两侧 SQL 逐字同构。
+func (r *modelRepo) FacetCountsForModels(ctx context.Context, ids []domain.ModelID) ([]domain.FacetCount, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.q.QueryContext(ctx,
+		`SELECT t.type, t.id, t.name, g.c FROM (
+		     SELECT mt.tag_id AS tid, COUNT(*) AS c
+		       FROM model_tags mt
+		      WHERE mt.model_id IN (`+placeholders(len(ids))+`)
+		      GROUP BY mt.tag_id) g
+		   JOIN tags t ON t.id = g.tid`, idArgs(ids)...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: facet counts for models: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.FacetCount, 0, 64)
+	for rows.Next() {
+		var (
+			c domain.FacetCount
+			n int
+		)
+		if err := rows.Scan(&c.Type, &c.TagID, &c.Name, &n); err != nil {
+			return nil, fmt.Errorf("sqlite: scan facet count: %w", err)
+		}
+		c.Count = n
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate facet counts: %w", err)
 	}
 	return out, nil
 }

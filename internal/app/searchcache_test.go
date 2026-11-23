@@ -367,8 +367,8 @@ func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 	if got := cached.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1", got)
 	}
-	if got := cached.models.tagsCallCount(); got != 1 {
-		t.Fatalf("批量取标签次数 = %d, want 1（无分面筛选 → 单遍重建，§13.1）", got)
+	if got := cached.models.facetCountsCallCount(); got != 1 {
+		t.Fatalf("单遍聚合查询次数 = %d, want 1（无分面筛选 → 单遍重建，§13.1）", got)
 	}
 	if got := cached.models.facetsCallCount(); got != 0 {
 		t.Fatalf("分面 SQL 次数 = %d, want 0（无筛选时不许再发 FacetsVisible）", got)
@@ -399,8 +399,8 @@ func TestSearchCacheHitSkipsAggregates(t *testing.T) {
 	if got := cached.models.facetsCallCount(); got != 0 {
 		t.Fatalf("分面 SQL 次数 = %d, want 0（命中不许再算分面）", got)
 	}
-	if got := cached.models.tagsCallCount(); got != 1 {
-		t.Fatalf("批量取标签次数 = %d, want 1（命中不许重建：单遍那次是 miss 时唯一的）", got)
+	if got := cached.models.facetCountsCallCount(); got != 1 {
+		t.Fatalf("单遍聚合查询次数 = %d, want 1（命中不许重建：单遍那次是 miss 时唯一的）", got)
 	}
 
 	// 逐字段等价：以"关掉缓存的同一份数据"为权威口径。
@@ -668,8 +668,8 @@ func TestSearchCacheSingleflight(t *testing.T) {
 	if got := ta.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1（单飞失效：%d 个并发请求各建了一份）", got, n)
 	}
-	if got := ta.models.tagsCallCount(); got != 1 {
-		t.Fatalf("批量取标签次数 = %d, want 1（同键首批并发只构建一次，§13 单遍）", got)
+	if got := ta.models.facetCountsCallCount(); got != 1 {
+		t.Fatalf("单遍聚合查询次数 = %d, want 1（同键首批并发只构建一次，§13 单遍）", got)
 	}
 	if got := ta.models.facetsCallCount(); got != 0 {
 		t.Fatalf("分面 SQL 次数 = %d, want 0（无筛选 → 单遍）", got)
@@ -1110,8 +1110,10 @@ func TestSearchSnapshotEmptyResultIsCached(t *testing.T) {
 	if got := ta.models.repCallCount(); got != 1 {
 		t.Fatalf("快照构建次数 = %d, want 1（空快照命中后不该重建）", got)
 	}
-	if got := ta.models.tagsCallCount(); got != 1 {
-		t.Fatalf("批量取标签次数 = %d, want 1（空快照重建一次，命中后不该再算分面）", got)
+	// 空 ids 切不出任何一批：单遍聚合与分面 SQL 都**一条不发**（§13 对空结果的收益），
+	// 命中之后更是不会再碰数据库。
+	if got := ta.models.facetCountsCallCount(); got != 0 {
+		t.Fatalf("单遍聚合查询次数 = %d, want 0（空 ids 没有批可发）", got)
 	}
 	if got := ta.models.facetsCallCount(); got != 0 {
 		t.Fatalf("分面 SQL 次数 = %d, want 0（空 ids 走单遍，连一条 SQL 都不该发）", got)
@@ -1676,11 +1678,11 @@ func TestSearchCacheSWRBackgroundPanicDoesNotKillProcess(t *testing.T) {
 // 单遍重建（设计稿 §13）
 // ---------------------------------------------------------------------------
 //
-// 这一节钉住「无分面筛选时，一次重建 = ListRepresentativeIDs + TagsForModels + Go 聚合」：
+// 这一节钉住「无分面筛选时，一次重建 = ListRepresentativeIDs + FacetCountsForModels（按批，库里聚合）+ Go 合并」：
 //
 //   - **等价（最重要）**：同一数据集上，单遍聚合出来的 Facets/TotalEstimate/versionCount/
 //     Items 与「FacetsVisible + 快照」那条路径逐字段相等（含每类型的顺序与截断）；
-//   - **形状**：无筛选时不发 FacetsVisible；有筛选时发 FacetsVisible 且不发 TagsForModels
+//   - **形状**：无筛选时不发 FacetsVisible；有筛选时发 FacetsVisible 且不发 FacetCountsForModels
 //     （§13.1 的适用范围是刻意收窄的：有筛选时每个类型要看"忽略自己"的集合，无法共享一次扫描）；
 //   - **退路**：单遍取标签出错 → 退回 FacetsVisible，结果不变，且记一次退路计数；
 //   - **变异**：把"数代表版本"改成"数标签出现次数（整组所有版本）"→ 等价用例必须红。
@@ -1921,8 +1923,8 @@ func TestFacetsOnePassPathSelection(t *testing.T) {
 		if _, err := ta.Search(context.Background(), userRegular, SearchRequest{Limit: 10}); err != nil {
 			t.Fatalf("Search: %v", err)
 		}
-		if got := ta.models.tagsCallCount(); got != 1 {
-			t.Fatalf("TagsForModels 次数 = %d, want 1（无筛选 → 单遍）", got)
+		if got := ta.models.facetCountsCallCount(); got != 1 {
+			t.Fatalf("FacetCountsForModels 次数 = %d, want 1（无筛选 → 单遍）", got)
 		}
 		if got := ta.models.facetsCallCount(); got != 0 {
 			t.Fatalf("FacetsVisible 次数 = %d, want 0（无筛选时不许再扫一遍可见集）", got)
@@ -1936,8 +1938,8 @@ func TestFacetsOnePassPathSelection(t *testing.T) {
 		if _, err := ta.Search(context.Background(), userRegular, req); err != nil {
 			t.Fatalf("Search: %v", err)
 		}
-		if got := ta.models.tagsCallCount(); got != 0 {
-			t.Fatalf("TagsForModels 次数 = %d, want 0（有筛选时每个类型要看忽略自己的集合，不能共享一次扫描）", got)
+		if got := ta.models.facetCountsCallCount(); got != 0 {
+			t.Fatalf("FacetCountsForModels 次数 = %d, want 0（有筛选时每个类型要看忽略自己的集合，不能共享一次扫描）", got)
 		}
 		if got := ta.models.facetsCallCount(); got != 1 {
 			t.Fatalf("FacetsVisible 次数 = %d, want 1", got)
@@ -1947,7 +1949,7 @@ func TestFacetsOnePassPathSelection(t *testing.T) {
 
 // TestFacetsOnePassFallsBackToFacetQuery 钉住 §13.4 的退路：
 //
-// 批量取标签失败 → 退回 FacetsVisible，结果与不注入错误时**逐字段相等**，
+// 单遍聚合失败 → 退回 FacetsVisible，结果与不注入错误时**逐字段相等**，
 // 且退路计数 +1（生产上同时打一条 Warn，避免"单遍静默失效、性能白给"）。
 func TestFacetsOnePassFallsBackToFacetQuery(t *testing.T) {
 	errInjected := errors.New("onepass: injected tags failure")
@@ -1960,7 +1962,7 @@ func TestFacetsOnePassFallsBackToFacetQuery(t *testing.T) {
 
 	ta := newTestApp(t)
 	seedFacetLibrary(t, ta)
-	ta.models.setTagsErr(errInjected)
+	ta.models.setFacetCountsErr(errInjected)
 
 	got, err := ta.Search(context.Background(), userRegular, SearchRequest{Limit: 10})
 	if err != nil {
@@ -1972,8 +1974,8 @@ func TestFacetsOnePassFallsBackToFacetQuery(t *testing.T) {
 	if got.TotalEstimate != 4 || len(got.Items) != 4 {
 		t.Fatalf("退路结果 = %d 条/总数 %d, want 4/4", len(got.Items), got.TotalEstimate)
 	}
-	if n := ta.models.tagsCallCount(); n != 1 {
-		t.Fatalf("TagsForModels 次数 = %d, want 1（先试单遍再退路）", n)
+	if n := ta.models.facetCountsCallCount(); n != 1 {
+		t.Fatalf("FacetCountsForModels 次数 = %d, want 1（先试单遍再退路）", n)
 	}
 	if n := ta.models.facetsCallCount(); n != 1 {
 		t.Fatalf("FacetsVisible 次数 = %d, want 1（退路必须补一次分面查询）", n)
@@ -1985,7 +1987,7 @@ func TestFacetsOnePassFallsBackToFacetQuery(t *testing.T) {
 
 // TestFacetsOnePassMutationCountsEveryVersion 是等价用例的**变异自检**：
 //
-// 让 TagsForModels 返回整组所有版本的标签（= 按标签出现次数计数、不去重到版本），
+// 让 FacetCountsForModels 按整组所有版本计数（= 按标签出现次数计数、不去重到版本），
 // 单遍分面必须**不再等于** FacetsVisible 的分面，且差异正好落在"只挂在非代表版本上的
 // 标签"上（oldonly：正确 0，变异后 2）。
 //
@@ -1994,7 +1996,7 @@ func TestFacetsOnePassFallsBackToFacetQuery(t *testing.T) {
 func TestFacetsOnePassMutationCountsEveryVersion(t *testing.T) {
 	ta := newTestApp(t)
 	seedFacetLibrary(t, ta)
-	ta.models.setTagsWholeGroup(true)
+	ta.models.setCountsWholeGroup(true)
 
 	single, oracle, _, _ := rebuildOnce(t, ta, userRegular, SearchRequest{Limit: 10})
 	if reflect.DeepEqual(single, oracle) {
@@ -2021,5 +2023,124 @@ func newFacetApps(t *testing.T) (cached, plain *testApp) {
 	cfg.CacheDisabled = true
 	plain = newTestAppDeps(t, fixedClock{}, cfg, func(*fakeAuthorizer) {})
 	seedFacetLibrary(t, plain)
+	return cached, plain
+}
+
+// TestMergeFacetCountsSumsAcrossBatches 钉住 §13.2 第 3 步的"跨批**累加**"：
+//
+// 同一个 tag_id 在不同批里各有一段计数（数据库按批 GROUP BY），合并时必须相加。
+// 写成"后一批覆盖前一批"会把计数压成最后一批的数——**单批数据集完全看不出来**
+// （小库与假件的小数据集都只有一批），所以这条用纯函数直接喂两批。
+//
+// 变异自检：把 MergeFacetCounts 里的 `a.count += c.Count` 改成 `a.count = c.Count`
+// → 下面的 5/3/2 会变成 3/3/2，立刻红。
+func TestMergeFacetCountsSumsAcrossBatches(t *testing.T) {
+	batches := [][]domain.FacetCount{
+		{
+			{TagID: "tag-shared", Type: domain.TagCustom, Name: "Shared", Count: 2},
+			{TagID: "tag-only-first", Type: domain.TagCustom, Name: "Only First", Count: 3},
+		},
+		{
+			{TagID: "tag-shared", Type: domain.TagCustom, Name: "Shared", Count: 3},
+		},
+	}
+	got := MergeFacetCounts(batches)
+	if c := facetCountOf(got.Custom, "tag-shared"); c != 5 {
+		t.Fatalf("tag-shared = %d, want 5（两批 2+3 必须相加，不能覆盖）", c)
+	}
+	if c := facetCountOf(got.Custom, "tag-only-first"); c != 3 {
+		t.Fatalf("tag-only-first = %d, want 3（只出现在第一批）", c)
+	}
+	// 顺序：count DESC（shared 5 > only-first 3）。
+	if len(got.Custom) != 2 || got.Custom[0].TagID != "tag-shared" {
+		t.Fatalf("custom 顺序 = %+v, want [tag-shared(5), tag-only-first(3)]", got.Custom)
+	}
+}
+
+// TestFacetsOnePassAcrossMultipleBatches 是"分批"的端到端用例：
+// 1200 个代表 > FacetCountBatch（1000），于是重建必须发**两批**，且同一个标签跨批出现时
+// 计数相加（bulk 在 1000+200 两批里都有 ⇒ 1200；若覆盖则只剩 200）。
+//
+// 为什么需要它（纯函数用例不够）：分批循环本身（切片边界、把每批结果收集起来）只在
+// "超过一批"的数据上才会执行；等价用例的小数据集（4 个代表）永远只有一批。
+func TestFacetsOnePassAcrossMultipleBatches(t *testing.T) {
+	const n = 1200
+	cached, plain := newBulkApps(t, n)
+
+	req := SearchRequest{Limit: 10}
+	single, oracle, ids, _ := rebuildOnce(t, cached, userRegular, req)
+	if len(ids) != n {
+		t.Fatalf("代表版本 = %d, want %d", len(ids), n)
+	}
+	if !reflect.DeepEqual(single, oracle) {
+		t.Fatalf("跨批单遍分面 != FacetsVisible 分面:\n single = %+v\n oracle = %+v", single, oracle)
+	}
+	wantBatches := (n + FacetCountBatch - 1) / FacetCountBatch
+	if got := cached.models.facetCountsCallCount(); got != wantBatches {
+		t.Fatalf("单遍聚合批次数 = %d, want %d（%d 个代表按 %d 切批）",
+			got, wantBatches, n, FacetCountBatch)
+	}
+	if c := facetCountOf(single.Custom, "tag-bulk"); c != n {
+		t.Fatalf("tag-bulk = %d, want %d（跨批必须相加）", c, n)
+	}
+	if c := facetCountOf(single.Custom, "tag-even"); c != n/2 {
+		t.Fatalf("tag-even = %d, want %d（偶数下标）", c, n/2)
+	}
+
+	got, err := cached.Search(context.Background(), userRegular, req)
+	if err != nil {
+		t.Fatalf("cached Search: %v", err)
+	}
+	want, err := plain.Search(context.Background(), userRegular, req)
+	if err != nil {
+		t.Fatalf("plain Search: %v", err)
+	}
+	if got.TotalEstimate != want.TotalEstimate || !sameItems(got.Items, want.Items) ||
+		!reflect.DeepEqual(got.Facets, want.Facets) {
+		t.Fatalf("跨批重建与回源不一致:\n got %+v/%d\nwant %+v/%d",
+			got.Facets, got.TotalEstimate, want.Facets, want.TotalEstimate)
+	}
+}
+
+// seedBulkLibrary 造 n 个未分组模型（每个都是一个代表），标签规则：
+//
+//	tag-bulk：全部模型都挂（跨批计数 = n）
+//	tag-even：偶数下标挂（= n/2）
+//	tag-first：只有第一个挂（= 1）
+//
+// updated_at 按下标递减，保证顺序唯一（游标/快照不依赖并列）。
+func seedBulkLibrary(t *testing.T, ta *testApp, n int) {
+	t.Helper()
+	bulk := domain.Tag{ID: "tag-bulk", Type: domain.TagCustom, Name: "Bulk", Canonical: "bulk"}
+	even := domain.Tag{ID: "tag-even", Type: domain.TagCustom, Name: "Even", Canonical: "even"}
+	first := domain.Tag{ID: "tag-first", Type: domain.TagCustom, Name: "First", Canonical: "first"}
+	for i := 0; i < n; i++ {
+		tags := []domain.Tag{bulk}
+		if i%2 == 0 {
+			tags = append(tags, even)
+		}
+		if i == 0 {
+			tags = append(tags, first)
+		}
+		ta.models.add(&fakeModel{
+			id: domain.ModelID(fmt.Sprintf("bulk-%05d", i)), displayName: fmt.Sprintf("Bulk %05d", i),
+			state: domain.ModelPublished, rowVersion: 1,
+			updatedAt: fixedNow.Add(-time.Duration(i) * time.Minute),
+			tags:      tags,
+		})
+	}
+	ta.models.setComputeSearch()
+}
+
+// newBulkApps 造一对数据相同的实例（开缓存 / 关缓存），都带 n 个模型的分批数据集。
+func newBulkApps(t *testing.T, n int) (cached, plain *testApp) {
+	t.Helper()
+	cached = newTestApp(t)
+	seedBulkLibrary(t, cached, n)
+
+	cfg := DefaultConfig()
+	cfg.CacheDisabled = true
+	plain = newTestAppDeps(t, fixedClock{}, cfg, func(*fakeAuthorizer) {})
+	seedBulkLibrary(t, plain, n)
 	return cached, plain
 }
