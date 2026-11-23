@@ -158,3 +158,68 @@ func BenchmarkGroupHeadRebuild50k(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkGroupHeadFilteredRequest50k 量的是"带筛选的请求"在物化路径上的**退化代价**。
+//
+// 为什么需要单独量：阈值语义是"**不匹配行数** > 512 ⇒ 整条退回现算"。带关键词/分面筛选时，
+// "不匹配这个筛选的行"几乎就是全库（50k 行），所以这类请求在分组库上**基本都会退化**——
+// 结果正确、路径退回 collapsedGroupsSQL，但会先付一遍"各分支读到 513 行就停"的探测成本。
+// 这条基准就是那个探测成本的量级：对比同一请求在 `YMM_GROUP_HEAD=0`（直接现算）下的耗时。
+func BenchmarkGroupHeadFilteredRequest50k(b *testing.B) {
+	db := openBench50k(b)
+	defer db.Close()
+
+	ctx := context.Background()
+	vis := domain.VisibilityFilter{
+		UserID:       "bench",
+		Role:         domain.RoleViewer,
+		GroupIDs:     []domain.GroupID{"grp-trusted", "grp-other"},
+		PolicyEpoch:  1,
+		CatalogEpoch: 1,
+	}
+	list := func(spec domain.SearchSpec, materialized bool) (int, int) {
+		db.SetGroupHead(materialized)
+		var (
+			ids    []domain.ModelID
+			counts []int32
+		)
+		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+			var err error
+			ids, counts, _, err = tx.Models().ListRepresentativeIDs(ctx, vis, spec, 0)
+			return err
+		}); err != nil {
+			b.Fatalf("ListRepresentativeIDs(materialized=%t): %v", materialized, err)
+		}
+		db.SetGroupHead(true)
+		return len(ids), sumInt32(counts)
+	}
+
+	cases := []struct {
+		name string
+		spec domain.SearchSpec
+	}{
+		// 前缀命中 834 个模型（约 417 组）：够选择性，但不至于全库。
+		{"关键词", domain.SearchSpec{PrefixTerms: []string{"miku"}}},
+		// 分面命中 1,504 个模型（受限标签 tag-custom-nsfw）。
+		{"分面", domain.SearchSpec{Filters: domain.Filters{Custom: []domain.TagID{"tag-custom-nsfw"}}}},
+	}
+	for _, c := range cases {
+		nRef, sumRef := list(c.spec, false)
+		nMat, sumMat := list(c.spec, true)
+		if nRef != nMat || sumRef != sumMat {
+			b.Fatalf("%s: 两条路径不等（%d/%d vs %d/%d）", c.name, nRef, sumRef, nMat, sumMat)
+		}
+		b.Run(c.name+"_现算（YMM_GROUP_HEAD=0）", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				list(c.spec, false)
+			}
+		})
+		b.Run(c.name+"_物化尝试（必然退化）", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				list(c.spec, true)
+			}
+		})
+	}
+}
