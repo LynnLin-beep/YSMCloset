@@ -26,16 +26,29 @@ const visibleFrom = ` FROM models m JOIN sources s ON s.id = m.source_id`
 // 该表达式可同时用于 WHERE 与 SELECT（ListPending 用它判断是否需要脱敏），
 // 参数为 vis.GroupIDs。
 func restrictedClause(vis domain.VisibilityFilter) (string, []any) {
+	expr, args := restrictedMismatchExpr(vis)
+	return `NOT (` + expr + `)`, args
+}
+
+// restrictedMismatchExpr 返回「该模型有至少一个当前主体不可读的受限标签」的布尔表达式。
+//
+// 为什么把它拆出来：可见性谓词现在有两个使用者——
+//   - restrictedClause：`NOT (<expr>)`，正常读路径；
+//   - searchMismatchWhere（§14.2 的回退集 H）：`<expr>` 本身，即它的**补**。
+//
+// 两处必须引用同一份表达式，否则"哪些行因为标签不可见"会出现两个答案，
+// 而 H 漏掉一个组就等于该组从列表里消失。
+func restrictedMismatchExpr(vis domain.VisibilityFilter) (string, []any) {
 	if len(vis.GroupIDs) == 0 {
 		// 主体没有任何组：任何受限标签都不满足。
 		// 这里刻意避免生成 `IN ()`（SQLite 语法错误），改为直接判断是否存在受限标签。
-		return `NOT EXISTS (
+		return `EXISTS (
 			SELECT 1 FROM model_tags vmt
 			JOIN tag_policies vtp ON vtp.tag_id = vmt.tag_id
 			WHERE vmt.model_id = m.id
 		)`, nil
 	}
-	clause := `NOT EXISTS (
+	return `EXISTS (
 			SELECT 1 FROM model_tags vmt
 			JOIN tag_policies vtp ON vtp.tag_id = vmt.tag_id
 			WHERE vmt.model_id = m.id
@@ -44,8 +57,7 @@ func restrictedClause(vis domain.VisibilityFilter) (string, []any) {
 				WHERE vpg.tag_id = vtp.tag_id
 				  AND vpg.group_id IN (` + placeholders(len(vis.GroupIDs)) + `)
 			  )
-		)`
-	return clause, idArgs(vis.GroupIDs)
+		)`, idArgs(vis.GroupIDs)
 }
 
 // visibleClause 返回完整的可读条件（发布状态 + 来源有效 + 受限标签全部满足）。

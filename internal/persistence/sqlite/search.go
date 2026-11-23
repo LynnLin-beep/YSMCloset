@@ -180,8 +180,90 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 //     （NextCursor 由 search 包的游标编解码器生成，持久层不持有该逻辑）。
 //   - spec.SkipFacets / spec.SkipTotal 是分面/总数缓存命中路径的产物（设计稿 §10.5）：
 //     置真时**根本不发**对应的查询（分面查询 / 计数），Facets 与 TotalEstimate 返回零值，
-//     只返回 Items。形状用例 TestSearchSkipFlagsIssueOnlyListQuery 钉住这一点。
+//
+// 两条读路径（§14.2）：
+//   - **物化组头**（默认）：resolveGroupHeads 用 is_group_head 索引取代表版本，
+//     回退集 H 兜住"头不可见"的组；
+//   - **现算收敛**（collapsedGroupsSQL，YMM_GROUP_HEAD=0 或 H 过大时）：改动前的唯一实现，
+//     保留为参考实现与退化路径。
+//
+// 两条路径**结果逐字段相等**是硬要求（§14.2 的正确性不变量），适配器层有同一数据集上的
+// 对照用例（TestMaterializedHeadMatchesCollapsed）。
 func (r *modelRepo) SearchVisible(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
+	if !spec.Ungrouped && !r.noGroupHead {
+		res, ok, err := r.searchVisibleMaterialized(ctx, vis, spec)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return res, nil
+		}
+	}
+	return r.searchVisibleCollapsed(ctx, vis, spec)
+}
+
+// searchVisibleMaterialized 是物化组头形态的 SearchVisible。
+//
+// 与现算路径的关系：条目、总数都来自同一次 resolveGroupHeads（代表版本 + 可见计数），
+// 整行按 id 回表（仍带可见性谓词，纵深防御），分面仍走 r.facets（那条路径本来就在
+// 代表版本集合上聚合，与这里的代表集合按定义相同）。
+//
+// 返回 ok=false 表示"这条请求不适合物化路径"（H 过大，或按 id 回表少了行），
+// 调用方退回现算。**绝不**在 ok=false 时返回部分结果。
+func (r *modelRepo) searchVisibleMaterialized(ctx context.Context, vis domain.VisibilityFilter,
+	spec domain.SearchSpec) (*domain.SearchResult, bool, error) {
+	limit := normalizeLimit(spec.Limit)
+	// limit+1：与现算路径同一条"多取一条判有没有下一页"的约定。
+	heads, total, ok, err := r.resolveGroupHeads(ctx, vis, spec, spec.After, limit+1, !spec.SkipTotal)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+
+	ids := make([]domain.ModelID, len(heads))
+	counts := make(map[domain.ModelID]int32, len(heads))
+	for i, h := range heads {
+		ids[i] = h.id
+		counts[h.id] = h.count
+	}
+	rows, err := r.scannedRowsByIDs(ctx, vis, ids)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) != len(ids) {
+		// 同一事务快照下取不回某一行说明前提不成立（并发改了可见性 / 行被删）。
+		// 这时宁可退回现算，也不返回"少一行"的页——少一行会被调用方当成末页。
+		return nil, false, nil
+	}
+	for i := range rows {
+		rows[i].versions = int(counts[rows[i].row.model.ID])
+	}
+	items, err := r.buildSummaries(ctx, rows)
+	if err != nil {
+		return nil, false, err
+	}
+	// SkipFacets 是缓存命中路径（§10.5）：分面由缓存层回填，这里一条分面查询都不发。
+	var facets domain.Facets
+	if !spec.SkipFacets {
+		facets, err = r.facets(ctx, vis, spec)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return &domain.SearchResult{
+		Items:         items,
+		Facets:        facets,
+		TotalEstimate: total,
+		PolicyEpoch:   vis.PolicyEpoch,
+	}, true, nil
+}
+
+// searchVisibleCollapsed 是现算收敛（collapsedGroupsSQL）形态的 SearchVisible。
+//
+// 这是 §14 之前唯一的实现，现在保留为：YMM_GROUP_HEAD=0 的退化路径、回退集过大时的退路，
+// 以及对照用例里的参考实现（§14.2："结果必须与逐版本可见集 + 收敛逐字段相等"）。
+//
+//	只返回 Items。形状用例 TestSearchSkipFlagsIssueOnlyListQuery 钉住这一点。
+func (r *modelRepo) searchVisibleCollapsed(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
 	// 探测只在"本来要收敛"时才做：spec.Ungrouped 已经为真（?grouped=false）时不需要
 	// 知道库里有没有组——那本来就是逐版本路径。与 MariaDB 版同形：两个原因，一是省掉
 	// 这条快路径上一次多余的往返，二是不让一次**与本次请求无关**的探测失败把旧快路径
@@ -392,6 +474,24 @@ func representativeIDsSQL(vis domain.VisibilityFilter, spec domain.SearchSpec) (
 // 边界上算一次，命中路径按游标下标切片（见 app/searchcache.go）。仍然复刻 SearchVisible
 // 的同一条"库里没有组就跳过收敛"探测：那时收敛是恒等映射，白付一次 GROUP BY。
 func (r *modelRepo) ListRepresentativeIDs(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec, limit int) ([]domain.ModelID, []int32, []int64, error) {
+	// 物化组头（§14.2）：默认路径。这里**不需要**"库里有没有组"的探测——未分组行
+	// 在物化列里就是 head=1/count=1，与现算收敛的 `model:<id>` 分组键结果一致。
+	// 回退集过大时 ok=false，退回下面的现算实现（结果相同，代价同改动前）。
+	if !spec.Ungrouped && !r.noGroupHead {
+		heads, _, ok, err := r.resolveGroupHeads(ctx, vis, spec, nil, limit, false)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if ok {
+			ids := make([]domain.ModelID, len(heads))
+			counts := make([]int32, len(heads))
+			micros := make([]int64, len(heads))
+			for i, h := range heads {
+				ids[i], counts[i], micros[i] = h.id, h.count, h.updated
+			}
+			return ids, counts, micros, nil
+		}
+	}
 	if !spec.Ungrouped {
 		grouped, err := r.hasAnyGroup(ctx)
 		if err != nil {
@@ -475,6 +575,19 @@ func (r *modelRepo) FacetsVisible(ctx context.Context, vis domain.VisibilityFilt
 //
 // 不带 ORDER BY：顺序由调用方按快照顺序重排（SQL 侧排序只会白付一次 filesort）。
 func (r *modelRepo) ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids []domain.ModelID) ([]domain.ModelSummary, error) {
+	rows, err := r.scannedRowsByIDs(ctx, vis, ids)
+	if err != nil {
+		return nil, err
+	}
+	return r.buildSummaries(ctx, rows)
+}
+
+// scannedRowsByIDs 按 id 批量取整行（保持**传入顺序**；取不回的 id 直接缺席）。
+//
+// 抽出来是因为有两个调用方要同一份扫描：ByIDs（快照命中路径）与
+// searchVisibleMaterialized（物化组头的一页）。后者必须保留"缺行"这个信号
+// （len(rows) != len(ids) ⇒ 判本次不适合物化路径），所以这里不做摘要装配。
+func (r *modelRepo) scannedRowsByIDs(ctx context.Context, vis domain.VisibilityFilter, ids []domain.ModelID) ([]searchedRow, error) {
 	// 空入参不发查询：游标越过末页时命中路径就是从这里返回空页。
 	if len(ids) == 0 {
 		return nil, nil
@@ -494,7 +607,7 @@ func (r *modelRepo) ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids 
 	}
 	defer rows.Close()
 
-	collected := make([]searchedRow, 0, len(ids))
+	byID := make(map[domain.ModelID]searchedRow, len(ids))
 	for rows.Next() {
 		var capabilities string
 		scanned, err := scanModelRow(rows, &capabilities)
@@ -502,12 +615,19 @@ func (r *modelRepo) ByIDs(ctx context.Context, vis domain.VisibilityFilter, ids 
 			return nil, fmt.Errorf("sqlite: scan model by id: %w", err)
 		}
 		// versions 留 0：组口径的版本数在这里算不出来（见 searchedRow 注释）。
-		collected = append(collected, searchedRow{row: scanned, capabilities: capabilities})
+		byID[scanned.model.ID] = searchedRow{row: scanned, capabilities: capabilities}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("sqlite: iterate models by ids: %w", err)
 	}
-	return r.buildSummaries(ctx, collected)
+	// 按传入顺序重排（IN 查询的行序由优化器决定，不能当契约用）。
+	out := make([]searchedRow, 0, len(byID))
+	for _, id := range ids {
+		if row, ok := byID[id]; ok {
+			out = append(out, row)
+		}
+	}
+	return out, nil
 }
 
 // countVisible 返回忽略游标的可见命中总数（分页总数估计）。

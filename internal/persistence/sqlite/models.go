@@ -10,7 +10,14 @@ import (
 )
 
 // modelRepo 覆盖目录、检索与分面。可见性 SQL 只经 visibility.go 组装。
-type modelRepo struct{ q querier }
+//
+// noGroupHead 是物化组头读路径的**反向**开关（设计稿 §14.2、`YMM_GROUP_HEAD=0`）：
+// 物化是默认路径，零值 = 用物化。反向布尔与 domain.SearchSpec.Ungrouped / app.Config.CacheDisabled
+// 同一裁决——任何忘记赋值的构造点都退回"生产默认"，而不是静默换掉检索口径。
+type modelRepo struct {
+	q           querier
+	noGroupHead bool
+}
 
 // previewUnavailableReason 是详情/列表里"可读但无预览"的稳定原因码（设计稿 §7.2）。
 const previewUnavailableReason = "PREVIEW_UNAVAILABLE"
@@ -140,8 +147,9 @@ func (r *modelRepo) Create(ctx context.Context, m domain.Model) (bool, error) {
 	}
 	res, err := r.q.ExecContext(ctx,
 		`INSERT INTO models (id, source_id, display_name, search_key, state,
-		                     published_revision_id, candidate_revision_id, row_version, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                     published_revision_id, candidate_revision_id, row_version, created_at, updated_at,
+		                     is_group_head, group_version_count)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
 		 ON CONFLICT (source_id) DO NOTHING`,
 		m.ID, m.SourceID, m.DisplayName, m.SearchKey, string(m.State),
 		nullableID(m.PublishedRevisionID), nullableID(m.CandidateRevisionID),
@@ -162,6 +170,12 @@ func (r *modelRepo) Create(ctx context.Context, m domain.Model) (bool, error) {
 // 受控标签（受限标签 / 年龄分级）是否可改由 catalog 用例判定——审核批准需要写入
 // 年龄分级，这条路径同样经过本方法，所以这里不做策略判定（见交付说明）。
 func (r *modelRepo) PatchMetadata(ctx context.Context, id domain.ModelID, expected int64, patch domain.MetadataPatch, now time.Time) (int64, error) {
+	// 物化组头（设计稿 §14.1 第 2 条）：updated_at 参与「同 version_sort 谁赢」的平局判定，
+	// 改它可能翻转本组代表版本（§9.2：改备注会动列表顺序）。先记组，UPDATE 之后就查不到了。
+	groupID, err := modelGroupID(ctx, r.q, id)
+	if err != nil {
+		return 0, err
+	}
 	res, err := r.q.ExecContext(ctx,
 		`UPDATE models SET row_version = row_version + 1, updated_at = ? WHERE id = ? AND row_version = ?`,
 		micro(now), id, expected)
@@ -205,6 +219,10 @@ func (r *modelRepo) PatchMetadata(ctx context.Context, id domain.ModelID, expect
 	}
 	// 目录变更（显示名或标签）会让旧游标失效：与写入同事务递增 catalog_epoch。
 	if err := bumpEpoch(ctx, r.q, keyCatalogEpoch); err != nil {
+		return 0, err
+	}
+	// 时间戳已变：重算本组的头与计数（同一事务，失败即整体回滚）。
+	if err := refreshGroupHeads(ctx, r.q, []string{groupID}); err != nil {
 		return 0, err
 	}
 	return r.modelRowVersion(ctx, id)
@@ -256,6 +274,11 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 	if !validModelState(state) {
 		return domain.NewValidation(domain.FieldError{Field: "state", Reason: "unknown model state"})
 	}
+	// 与 PatchMetadata 同一条理由：updated_at 变化会改平局胜负，先记组再写。
+	groupID, err := modelGroupID(ctx, r.q, id)
+	if err != nil {
+		return err
+	}
 	res, err := r.q.ExecContext(ctx,
 		`UPDATE models SET state = ?, published_revision_id = ?, candidate_revision_id = ?,
 		                   row_version = row_version + 1, updated_at = ?
@@ -266,6 +289,9 @@ func (r *modelRepo) SetState(ctx context.Context, id domain.ModelID, state domai
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound
+	}
+	if err := refreshGroupHeads(ctx, r.q, []string{groupID}); err != nil {
+		return err
 	}
 	return bumpEpoch(ctx, r.q, keyCatalogEpoch)
 }
@@ -302,7 +328,7 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 	// 先读锁定标记：它决定后面每个分支的走法（锁定行绝不 Ensure），也顺带把
 	// "缺行 ⇒ ErrNotFound" 提到最前面（与 MariaDB 的顺序**逐条一致**，见
 	// internal/persistence/mariadb/models.go 的 AssignGroup）。
-	locked, err := r.groupLocked(ctx, modelID)
+	oldGroup, locked, err := r.groupInfo(ctx, modelID)
 	if err != nil {
 		return err
 	}
@@ -316,11 +342,19 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 		if locked {
 			return nil
 		}
-		return r.detachGroup(ctx, modelID)
+		if err := r.detachGroup(ctx, modelID); err != nil {
+			return err
+		}
+		// 旧组少了一个成员：头与计数都要重算（本行自己已在 detach 里写成 ungrouped 的 1/1）。
+		return refreshGroupHeads(ctx, r.q, []string{oldGroup})
 	}
 	if locked {
 		// 人工归属：只跟版本号，且**不 Ensure**（不给锁定模型造 0 成员的自动组）。
-		return r.updateVersionOnly(ctx, modelID, versionLabel, versionSort)
+		if err := r.updateVersionOnly(ctx, modelID, versionLabel, versionSort); err != nil {
+			return err
+		}
+		// version_sort 变了：同组内代表版本可能换人（§14.1 第 1 条）。
+		return refreshGroupHeads(ctx, r.q, []string{oldGroup})
 	}
 	if strings.TrimSpace(title) == "" {
 		// 标题缺省取组键：列表上至少要有可读的组标题，而不是空串。
@@ -344,23 +378,30 @@ func (r *modelRepo) AssignGroup(ctx context.Context, modelID domain.ModelID, gro
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return domain.ErrNotFound
 	}
-	return nil
+	// 旧组（可能为空 = 原本未分组）与新组都要重算：这是"加版本"的完整代价，
+	// 也是 §14.3 说的"每次组变化多 2 次小 UPDATE"。
+	return refreshGroupHeads(ctx, r.q, []string{oldGroup, string(group.ID)})
 }
 
-// groupLocked 读该行的人工锁定标记；行不存在返回 domain.ErrNotFound。
+// groupInfo 读该行的归属与人工锁定标记；行不存在返回 domain.ErrNotFound。
 //
-// 单独一次 SELECT 是"锁定行不建组"这条语义的代价：必须**先**知道锁没锁，才能决定是否
-// Ensure。回填是分批的（每批 500），多一次主键点查远小于一次多余的组插入。
-func (r *modelRepo) groupLocked(ctx context.Context, modelID domain.ModelID) (bool, error) {
-	var locked int
+// 两个值一次读出（而不是两次点查）：AssignGroup 的每个分支都要用组键决定"哪一组要重算"，
+// 而 group_locked 决定走哪个分支。单独一次 SELECT 是"锁定行不建组"这条语义的代价：
+// 必须**先**知道锁没锁，才能决定是否 Ensure。回填是分批的（每批 500），多一次主键点查
+// 远小于一次多余的组插入。
+func (r *modelRepo) groupInfo(ctx context.Context, modelID domain.ModelID) (string, bool, error) {
+	var (
+		gid    string
+		locked int
+	)
 	if err := r.q.QueryRowContext(ctx,
-		`SELECT group_locked FROM models WHERE id = ?`, modelID).Scan(&locked); err != nil {
+		`SELECT COALESCE(group_id, ''), group_locked FROM models WHERE id = ?`, modelID).Scan(&gid, &locked); err != nil {
 		if errNotFound(err) {
-			return false, domain.ErrNotFound
+			return "", false, domain.ErrNotFound
 		}
-		return false, fmt.Errorf("sqlite: read group lock of %s: %w", modelID, err)
+		return "", false, fmt.Errorf("sqlite: read group of %s: %w", modelID, err)
 	}
-	return locked != 0, nil
+	return gid, locked != 0, nil
 }
 
 // updateVersionOnly 只写版本号，用于人工锁定（group_locked=1）的行：归属与组表都不动。
@@ -398,7 +439,8 @@ func (r *modelRepo) updateVersionOnly(ctx context.Context, modelID domain.ModelI
 // 仍计入变更，所以那一支在 SQLite 侧不需要额外兜底（见 updateVersionOnly）。
 func (r *modelRepo) detachGroup(ctx context.Context, modelID domain.ModelID) error {
 	res, err := r.q.ExecContext(ctx,
-		`UPDATE models SET group_id = NULL, version_label = '', version_sort = 0
+		`UPDATE models SET group_id = NULL, version_label = '', version_sort = 0,
+		                   is_group_head = 1, group_version_count = 1
 		  WHERE id = ? AND group_locked = 0`, modelID)
 	if err != nil {
 		return fmt.Errorf("sqlite: detach group from %s: %w", modelID, err)

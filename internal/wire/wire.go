@@ -246,6 +246,15 @@ func CacheConfig() app.Config {
 	return cfg
 }
 
+// GroupHeadEnabled 报告物化组头读路径是否启用（设计稿 §14.2，默认启用）。
+//
+// 与 SWR 完全同一条裁决：默认开启的开关必须能区分"没配"与"显式关"，所以判 0/false/no/off
+// 而不是复用 envFlag（后者把"未设置"也读成 false）。
+//
+// 这个函数是**唯一**的读取点：适配器开关（openStore 里的 SetGroupHead）与 app.Config 的
+// 生效值都由它派生，doctor 也读同一个函数，不会出现"日志说启用、实际走现算"的分叉。
+func GroupHeadEnabled() bool { return envFlagDefaultOn("YMM_GROUP_HEAD") }
+
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
 	if opts.Backend() == "" {
@@ -375,6 +384,8 @@ func Build(opts Options) (*Runtime, error) {
 			IdSnapshotMaxBytes: cacheCfg.IdSnapshotMaxBytes,
 			CacheSWRDisabled:   cacheCfg.CacheSWRDisabled,
 			StaleMaxFactor:     cacheCfg.StaleMaxFactor,
+			// 物化组头（§14.2）：与 openStore 里 SetGroupHead 用的是同一个函数。
+			GroupHeadDisabled: !GroupHeadEnabled(),
 		},
 	})
 	if err != nil {
@@ -669,12 +680,16 @@ func openStore(opts Options) (Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("wire: open mariadb: %w", err)
 		}
+		// 物化组头（设计稿 §14.2）：默认开启；YMM_GROUP_HEAD=0 退回现算收敛。
+		db.SetGroupHead(GroupHeadEnabled())
 		return db, nil
 	case BackendSQLite:
 		db, err := sqlite.Open(opts.SQLitePath)
 		if err != nil {
 			return nil, fmt.Errorf("wire: open sqlite: %w", err)
 		}
+		// 与 MariaDB 同一条：默认用物化组头，YMM_GROUP_HEAD=0 退回现算。
+		db.SetGroupHead(GroupHeadEnabled())
 		return db, nil
 	default:
 		return nil, errors.New("wire: 需要存储后端：设置 DSN（MariaDB）或 SQLitePath（SQLite 备选）")

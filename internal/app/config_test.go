@@ -271,3 +271,22 @@ func TestSWRConfigDefaults(t *testing.T) {
 		t.Fatalf("CacheSWRDisabled=true 被归一成了开启")
 	}
 }
+
+// TestGroupHeadConfigDefaults 钉住物化组头开关的默认方向（设计稿 §14.2）。
+//
+// 为什么这条一定要有：`GroupHeadDisabled` 是**反向**布尔，若哪天被写成正向
+// （GroupHeadEnabled bool），零值会变成"关掉物化"——默认路径静默退回现算，
+// 结果仍然正确，只是性能回到 317 ms，任何等价性用例都发现不了。
+// 这里用"零值必须是启用"这一条把方向钉死。
+func TestGroupHeadConfigDefaults(t *testing.T) {
+	if !DefaultConfig().GroupHeadEnabled() {
+		t.Fatal("DefaultConfig() 关闭了物化组头：默认必须启用（§14.2）")
+	}
+	if !(Config{}).normalized().GroupHeadEnabled() {
+		t.Fatal("零值 Config 关闭了物化组头：反向布尔必须让零值 = 启用")
+	}
+	// 显式关闭必须原样生效（不做归一）：它是排障与对照测试的开关。
+	if (Config{GroupHeadDisabled: true}).normalized().GroupHeadEnabled() {
+		t.Fatal("GroupHeadDisabled=true 被归一成了启用")
+	}
+}

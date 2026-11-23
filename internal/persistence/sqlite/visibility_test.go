@@ -17,7 +17,9 @@ func TestVisibleClauseRejectsEmptyGroupSetWithoutEmptyInList(t *testing.T) {
 	if strings.Contains(strings.Join(strings.Fields(clause), " "), "IN ()") {
 		t.Fatalf("clause has an empty IN list: %s", clause)
 	}
-	for _, want := range []string{"m.state = 'published'", "s.status = 'active'", "tag_policies", "NOT EXISTS"} {
+	// 受限标签那一段现在是 `NOT (EXISTS (...))`：可见性谓词与回退集 H 共用同一份表达式
+	// （restrictedMismatchExpr），取反由调用方套上（见 visibility.go 的说明）。
+	for _, want := range []string{"m.state = 'published'", "s.status = 'active'", "tag_policies", "NOT (EXISTS ("} {
 		if !strings.Contains(clause, want) {
 			t.Fatalf("clause missing %q: %s", want, clause)
 		}

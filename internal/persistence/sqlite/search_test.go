@@ -784,7 +784,9 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 				t.Fatalf("unexpected Tx implementation %T", atx)
 			}
 			rec.querier = sqltx.q
-			repo := &modelRepo{q: rec}
+			// 物化组头（§14）是默认路径；本用例钉的是**现算收敛**那一条（YMM_GROUP_HEAD=0）
+			// 的 SQL 形状，所以显式关掉物化。物化路径的形状由 TestGroupHeadReadPathShape 钉住。
+			repo := &modelRepo{q: rec, noGroupHead: true}
 			_, err := repo.SearchVisible(ctx, vis, spec)
 			return err
 		}); err != nil {
@@ -981,7 +983,8 @@ func TestSearchSkipFlagsIssueOnlyListQuery(t *testing.T) {
 				extra(&spec)
 			}
 			var err error
-			res, err = (&modelRepo{q: rec}).SearchVisible(ctx, f.vis(), spec)
+			// 同上：这条用例钉现算收敛路径的形状（§14 的物化路径另有形状用例）。
+			res, err = (&modelRepo{q: rec, noGroupHead: true}).SearchVisible(ctx, f.vis(), spec)
 			return err
 		}); err != nil {
 			t.Fatalf("SearchVisible: %v", err)

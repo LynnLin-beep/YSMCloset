@@ -57,6 +57,8 @@ const (
 // DB 实现 app.Store。*DB 可直接传给 internal/app 组合根。
 type DB struct {
 	sql *sql.DB
+	// noGroupHead 是物化组头读路径的**反向**开关（零值 = 用物化，见 db_grouphead.go）。
+	noGroupHead bool
 }
 
 var _ app.Store = (*DB)(nil)
@@ -225,7 +227,7 @@ func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx)
 	if err != nil {
 		return fmt.Errorf("mariadb: begin: %w", err)
 	}
-	t := &tx{q: sqlTx, sqlTx: sqlTx}
+	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead}
 
 	// 无论以何种方式离开（正常返回、返回错误、panic、runtime.Goexit），
 	// 只要没提交就必须回滚。
@@ -274,13 +276,16 @@ type tx struct {
 	artifacts  *artifactRepo
 	audit      *auditRepo
 	settings   *settingsRepo
+
+	// noGroupHead 让事务内的 modelRepo 继承 DB 的物化组头开关（见 db_grouphead.go）。
+	noGroupHead bool
 }
 
 var _ app.Tx = (*tx)(nil)
 
 func (t *tx) Identities() app.IdentityRepo { return &identityRepo{q: t.q} }
 func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
-func (t *tx) Models() app.ModelRepo        { return &modelRepo{q: t.q} }
+func (t *tx) Models() app.ModelRepo        { return &modelRepo{q: t.q, noGroupHead: t.noGroupHead} }
 func (t *tx) Groups() app.GroupRepo        { return &groupRepo{q: t.q} }
 func (t *tx) Revisions() app.RevisionRepo  { return &revisionRepo{q: t.q} }
 func (t *tx) Tags() app.TagRepo            { return &tagRepo{q: t.q} }

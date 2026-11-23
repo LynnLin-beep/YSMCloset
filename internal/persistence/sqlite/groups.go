@@ -195,6 +195,11 @@ func (r *groupRepo) AssignMembers(ctx context.Context, groupID domain.ModelGroup
 		group = string(groupID)
 	}
 	for _, id := range modelIDs {
+		// 物化组头（§14.1 第 1 条）：先记旧组，写完重算旧组与新组。
+		oldGroup, err := modelGroupID(ctx, r.q, id)
+		if err != nil {
+			return err
+		}
 		res, err := r.q.ExecContext(ctx,
 			`UPDATE models SET group_id = ?, group_locked = ? WHERE id = ?`, group, lockedFlag, id)
 		if err != nil {
@@ -202,6 +207,17 @@ func (r *groupRepo) AssignMembers(ctx context.Context, groupID domain.ModelGroup
 		}
 		if n, err := res.RowsAffected(); err == nil && n == 0 {
 			return domain.ErrNotFound
+		}
+		// 移出到"独立"（group 为 nil）时该行自成一组，必须显式写成 (1, 1)，
+		// 否则它会既不在主查询里、也不在回退集里（见 models.go 的 detachGroup 注释）。
+		if group == nil {
+			if _, err := r.q.ExecContext(ctx,
+				`UPDATE models SET is_group_head = 1, group_version_count = 1 WHERE id = ?`, id); err != nil {
+				return fmt.Errorf("sqlite: reset group head of %s: %w", id, err)
+			}
+		}
+		if err := refreshGroupHeads(ctx, r.q, []string{oldGroup, string(groupID)}); err != nil {
+			return err
 		}
 	}
 	return nil

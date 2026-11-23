@@ -238,6 +238,15 @@ func (r *revisionRepo) Publish(ctx context.Context, id domain.RevisionID, expect
 		 WHERE id = ?`, string(id), micro(now), modelID); err != nil {
 		return fmt.Errorf("sqlite: publish revision model pointer: %w", err)
 	}
+	// 发布同样改 updated_at（§14.1 第 2 条：时间戳变化会改平局胜负），
+	// 因此该行所在组要重算头与计数。UPDATE 没有动 group_id，改完读一次即可。
+	groupID, err := modelGroupID(ctx, r.q, modelID)
+	if err != nil {
+		return err
+	}
+	if err := refreshGroupHeads(ctx, r.q, []string{groupID}); err != nil {
+		return err
+	}
 	return bumpEpoch(ctx, r.q, keyCatalogEpoch)
 }
 

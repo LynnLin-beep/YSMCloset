@@ -41,15 +41,27 @@ const visibleFrom = ` FROM models m JOIN sources s ON s.id = m.source_id`
 // 注意：`NOT IN` 在此是安全的——子查询只投影 model_tags.model_id，而它是主键列，
 // 不可能为 NULL（`x NOT IN (…NULL…)` 才是三值逻辑陷阱）。
 func restrictedClause(vis domain.VisibilityFilter) (string, []any) {
+	sub, args := restrictedModelIDs(vis)
+	return `m.id NOT IN (` + sub + `)`, args
+}
+
+// restrictedModelIDs 返回「因受限标签而不可读」的模型 ID 子查询（不含外层 IN / NOT IN）。
+//
+// 为什么把它单独拆出来：可见性谓词现在有两个使用者——
+//   - restrictedClause：`m.id NOT IN (<sub>)`，正常读路径；
+//   - searchMismatchWhere（§14.2 的回退集 H）：`m.id IN (<sub>)`，即它的**补**。
+//
+// 两处必须引用同一份子查询文本，否则"哪些行因为标签不可见"会出现两个答案——
+// 那正是 ACL 回退集最危险的失效方式（H 漏掉一个组 = 该组从列表里消失）。
+func restrictedModelIDs(vis domain.VisibilityFilter) (string, []any) {
 	if len(vis.GroupIDs) == 0 {
 		// 主体没有任何组：任何受限标签都不满足，因此带任一受限标签的模型都不可读。
 		// 刻意避免生成 `IN ()`（MariaDB 语法错误）。
-		return `m.id NOT IN (
+		return `
 			SELECT vmt.model_id FROM model_tags vmt
-			JOIN tag_policies vtp ON vtp.tag_id = vmt.tag_id
-		)`, nil
+			JOIN tag_policies vtp ON vtp.tag_id = vmt.tag_id`, nil
 	}
-	clause := `m.id NOT IN (
+	return `
 			SELECT vmt.model_id FROM model_tags vmt
 			WHERE vmt.tag_id IN (
 				SELECT vtp.tag_id FROM tag_policies vtp
@@ -58,9 +70,7 @@ func restrictedClause(vis domain.VisibilityFilter) (string, []any) {
 					WHERE vpg.tag_id = vtp.tag_id
 					  AND vpg.group_id IN (` + placeholders(len(vis.GroupIDs)) + `)
 				)
-			)
-		)`
-	return clause, idArgs(vis.GroupIDs)
+			)`, idArgs(vis.GroupIDs)
 }
 
 // visibleClause 返回完整的可读条件（发布状态 + 来源有效 + 受限标签全部满足）。

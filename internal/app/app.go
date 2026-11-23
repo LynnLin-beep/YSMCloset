@@ -146,6 +146,17 @@ type Config struct {
 	// 否则一次持续的故障会让浏览页永远停在某个快照上，且没有任何迹象。
 	// <=0 回落默认值：0 会让上限等于 0（等于把 SWR 静默关掉），负值同理。
 	StaleMaxFactor int
+
+	// GroupHeadDisabled 关闭「物化组头」读路径（设计稿 §14.2，`YMM_GROUP_HEAD=0`）。
+	//
+	// 反向布尔（与 CacheDisabled / CacheSWRDisabled 同一裁决）：物化是默认，零值 = 用物化；
+	// 任何忘记赋值的构造点（测试、嵌入方、新加的装配）都退回生产默认，而不是静默换口径。
+	// 关掉它的效果是**退回现算收敛**（collapsedGroupsSQL）：结果逐字段相同（§14.2 的正确性
+	// 不变量），只是把 §14 省下的那部分代价付回去——这是排障与对照测试的开关，不是常规配置。
+	//
+	// 真正的切换点在适配器上（persistence 包的 SetGroupHead：收敛发生在 SQL 里，形态由
+	// 适配器决定）；本字段是"生效配置"在 app 层的单一投影，供 doctor 与启动日志展示。
+	GroupHeadDisabled bool
 }
 
 // CacheEnabled 报告检索缓存是否生效（默认生效，见 Config.CacheDisabled 的说明）。
@@ -153,6 +164,11 @@ type Config struct {
 // 单独给一个方法而不是让调用方写 `!cfg.CacheDisabled`：正向语义只在这里出现一次，
 // 免得每个读配置的地方各写一遍取反（漏一个就变成"配置反着理解"）。
 func (c Config) CacheEnabled() bool { return !c.CacheDisabled }
+
+// GroupHeadEnabled 报告物化组头读路径是否生效（默认生效，见 Config.GroupHeadDisabled）。
+//
+// 与 CacheEnabled 同一条理由：正向语义只出现一次，免得每个读配置的地方各写一遍取反。
+func (c Config) GroupHeadEnabled() bool { return !c.GroupHeadDisabled }
 
 // SWREnabled 报告 stale-while-revalidate 是否生效（默认生效，见 Config.CacheSWRDisabled）。
 //

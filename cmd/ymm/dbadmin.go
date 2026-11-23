@@ -7,6 +7,7 @@ package main
 // 字符集/转义处理属于数据库工具的正确职责，不是本项目的核心逻辑。
 
 import (
+	"context"
 	"database/sql"
 
 	"errors"
@@ -18,6 +19,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
+	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
 )
 
 const (
@@ -331,6 +335,9 @@ func doctorMariaDB(report map[string]any, dsn string) {
 			report[name] = "n/a"
 		}
 	}
+	doctorGroupHeads(report, func() (int64, error) {
+		return mariadb.GroupHeadMismatches(context.Background(), db)
+	})
 }
 
 func doctorSQLite(report map[string]any, path string) {
@@ -368,6 +375,32 @@ func doctorSQLite(report map[string]any, path string) {
 			report[name] = "n/a"
 		}
 	}
+	// 物化组头自检（设计稿 §14.4）。库以只读方式打开（mode=ro），这条查询只读。
+	doctorGroupHeads(report, func() (int64, error) {
+		return sqlite.GroupHeadMismatches(context.Background(), db)
+	})
+}
+
+// doctorGroupHeads 往 report 里填「物化组头与现算不一致」的自检结果（设计稿 §14.4）。
+//
+// 口径（写进输出，避免被误读）：**全量精确**，按行计——把窗口函数现算出的
+// (代表身份, 组内版本数) 与 models.is_group_head / group_version_count 逐行比较，
+// 任一项不等计 1 行。50k 行一次全扫（几十毫秒级），doctor 是离线自检，不在请求路径上。
+//
+// 为什么不分批/抽样：这两列的失效方式是"某条写路径漏了重算"，症状集中在少数刚被
+// 改过的组；抽样会正好漏掉它们，而全量的代价可以忽略。
+//
+// 0 = 一致；>0 = 有写路径漏维护（或有人绕过仓储直接改库）——修法见 runbook：
+// 先定位漏维护的路径，再手工执行 0005/0007 迁移里的回填 SQL（那条 SQL 是幂等的）。
+func doctorGroupHeads(report map[string]any, count func() (int64, error)) {
+	n, err := count()
+	if err != nil {
+		// 老库没跑过 0005/0007（列不存在）时这里是 n/a，而不是让 doctor 失败：
+		// doctor 的价值在于"库连不上也能报出原因"，自检项不能把它拖垮。
+		report["groupHeadMismatch"] = "n/a: " + err.Error()
+		return
+	}
+	report["groupHeadMismatch"] = fmt.Sprintf("%d 行（口径：全量精确，按行比较 is_group_head 与 group_version_count；0 表示与现算收敛一致）", n)
 }
 
 // trimSpace 是 strings.TrimSpace 的本地别名，减少调用点噪声。
