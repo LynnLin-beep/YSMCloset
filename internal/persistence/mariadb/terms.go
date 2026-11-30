@@ -107,11 +107,65 @@ func termSetForText(normalized string) []string {
 // sortStrings 只是 sort.Strings 的别名：保持调用点语义清晰，并让输出确定。
 func sortStrings(s []string) { sort.Strings(s) }
 
-// recomputeTerms 重算单个模型的词元（先删后插，调用方须在同一事务内）。
+// termsForRow 是「词元 = f(当前行)」的唯一实现：归一后的 display_name ∪ search_key。
 //
-// 索引文本 = 归一后的 display_name ∪ search_key。两段都取是因为 sqlite 的 FTS5
-// 同时索引 name 与 body：只要 PatchMetadata 改了显示名而 search_key 还没重算，
-// 旧检索键在新旧两个适配器里都应该继续命中（避免「改名后立刻搜不到」的假象）。
+// 两段都取是因为 sqlite 的 FTS5 同时索引 name 与 body：只要 PatchMetadata 改了
+// 显示名而 search_key 还没重算，旧检索键在新旧两个适配器里都应该继续命中
+// （避免「改名后立刻搜不到」的假象）。
+//
+// 单独成一个函数而不是内联进 recomputeTerms：差集重写要拿它跟"表里现有的"对比，
+// 而"应该是什么"必须只有一处定义（两边各写一遍迟早会漂）。
+func termsForRow(displayName, searchKey string) []string {
+	terms := termSetForText(textnorm.Normalize(displayName))
+	if searchKey != "" {
+		terms = mergeTerms(terms, termSetForText(textnorm.Normalize(searchKey)))
+	}
+	return terms
+}
+
+// readExistingTerms 读出该模型当前的词元，按字典序（utf8mb4_bin 的 ORDER BY 与
+// Go 的字符串比较同为字节序，因此可以直接与 termsForRow 的结果逐项对比、求差集）。
+func readExistingTerms(ctx context.Context, q querier, id domain.ModelID) ([]string, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT term FROM model_terms WHERE model_id = ? ORDER BY term ASC`, id)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: reindex model %s: read terms: %w", id, err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var term string
+		if err := rows.Scan(&term); err != nil {
+			return nil, fmt.Errorf("mariadb: reindex model %s: scan term: %w", id, err)
+		}
+		out = append(out, term)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mariadb: reindex model %s: iterate terms: %w", id, err)
+	}
+	return out, nil
+}
+
+// recomputeTerms 让词元表等于「按当前行重算的结果」（调用方须在同一事务内）。
+//
+// 不变量没变（词元恒等于 f(当前行)），变的是**达到它的写量**：先读出表里现有的，
+// 与目标集合求差，只写差集；两者相同则一条写语句都不发。
+//
+// 为什么不能继续"先删后插"（2026-11-30，真实死锁现场）：
+//
+//   - `DELETE FROM model_terms WHERE model_id = ?` 会在这段 PK 区间上加 next-key
+//     锁（锁住区间**以及两侧的间隙**），随后 INSERT 又要在索引尾部要 insert
+//     intention 锁。两个事务各自删插相邻 model_id 时，正是"你的间隙里有我要插的
+//     行、我的记录锁挡住你的插入"，InnoDB 直接判 1213；
+//   - 更糟的是这段重写在**根本不需要**的场合也在发生：只改标签/备注（词元集不变）、
+//     `reindexTagModels`（标签本就不进词元表，见文件头）、名字没变的重扫。实测
+//     一次标签编辑会重写约 200 行词元（两棵索引各一次），全属空转；
+//   - 空转的删插还抬高 1213 的概率：`WithTx` 的三次尝试在这种"每次都整段重来"的
+//     模式下一撞到底（ymm-bench gen：4 写手、200 模型/事务，约 2600 个模型处稳定复现）。
+//
+// 因此：**读一遍、比对、无变化就直接返回**（零写、零锁，只剩一次覆盖索引区间读）。
+// 这是"确认无变化"，不是"跳过维护"——若表里已经漂移（历史 bug、半截回滚），比对
+// 会发现不等并照常修回去。
 func recomputeTerms(ctx context.Context, q querier, id domain.ModelID) error {
 	var displayName, searchKey string
 	err := q.QueryRowContext(ctx,
@@ -123,16 +177,76 @@ func recomputeTerms(ctx context.Context, q querier, id domain.ModelID) error {
 		return fmt.Errorf("mariadb: reindex model %s: %w", id, err)
 	}
 
-	terms := termSetForText(textnorm.Normalize(displayName))
-	if searchKey != "" {
-		extra := termSetForText(textnorm.Normalize(searchKey))
-		terms = mergeTerms(terms, extra)
+	want := termsForRow(displayName, searchKey)
+	have, err := readExistingTerms(ctx, q, id)
+	if err != nil {
+		return err
 	}
+	removed, added := diffTermSets(have, want)
+	if len(removed) == 0 && len(added) == 0 {
+		return nil
+	}
+	if len(removed) > 0 {
+		if err := deleteTerms(ctx, q, id, removed); err != nil {
+			return err
+		}
+	}
+	if len(added) > 0 {
+		if err := insertTerms(ctx, q, id, added); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	if _, err := q.ExecContext(ctx, `DELETE FROM model_terms WHERE model_id = ?`, id); err != nil {
-		return fmt.Errorf("mariadb: reindex model %s: clear: %w", id, err)
+// diffTermSets 求两个**已排序**词元集合的差集：removed = have−want、added = want−have。
+func diffTermSets(have, want []string) (removed, added []string) {
+	i, j := 0, 0
+	for i < len(have) && j < len(want) {
+		switch {
+		case have[i] == want[j]:
+			i++
+			j++
+		case have[i] < want[j]:
+			removed = append(removed, have[i])
+			i++
+		default:
+			added = append(added, want[j])
+			j++
+		}
 	}
-	return insertTerms(ctx, q, id, terms)
+	removed = append(removed, have[i:]...)
+	added = append(added, want[j:]...)
+	return removed, added
+}
+
+// deleteTerms 按**精确键**删除词元（每批 termBatch 个）。
+//
+// 用 `model_id = ? AND term IN (...)` 而不是 `WHERE model_id = ?`：后者要扫整段
+// 区间（并给区间加 next-key 锁），前者对每个存在的 term 只做一次主键点查——
+// 差集通常很小（改名只涉及几个词），点查的锁足迹也就只覆盖真正要删的行。
+func deleteTerms(ctx context.Context, q querier, id domain.ModelID, terms []string) error {
+	const termBatch = 200
+	for start := 0; start < len(terms); start += termBatch {
+		end := start + termBatch
+		if end > len(terms) {
+			end = len(terms)
+		}
+		chunk := terms[start:end]
+		var b strings.Builder
+		b.WriteString(`DELETE FROM model_terms WHERE model_id = ? AND term IN (`)
+		b.WriteString(placeholders(len(chunk)))
+		b.WriteString(`)`)
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, string(id))
+		for _, term := range chunk {
+			args = append(args, term)
+		}
+		if _, err := q.ExecContext(ctx, b.String(), args...); err != nil {
+			return fmt.Errorf("mariadb: reindex model %s: delete stale terms: %w", id, err)
+		}
+	}
+	return nil
 }
 
 // insertTerms 批量写入词元（每批 termBatch 行），幂等。

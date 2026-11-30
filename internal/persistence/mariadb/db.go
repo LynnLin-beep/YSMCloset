@@ -23,8 +23,8 @@
 //  8. 时间戳仍是 UTC 微秒整数（BIGINT），micro/fromMicro 语义与 sqlite 相同。
 //  9. WithTx 仍禁止嵌套（尽早暴露「事务里再开事务」的 bug），但允许连接池并发。
 //  10. 死锁重试在**事务边界**：InnoDB 的 1213 会回滚整个事务，因此 WithTx 对
-//     1213/1205 重跑整个回调（最多 3 次），而不是在事务内重试单条语句。
-//     代价是回调必须「可安全重跑」——不要在回调里做不可撤销的外部副作用。
+//     1213/1205 重跑整个回调（最多 txRetryAttempts 次，带抖动退避），而不是在事务内
+//     重试单条语句。代价是回调必须「可安全重跑」——不要在回调里做不可撤销的外部副作用。
 //
 // 事务隔离沿用 InnoDB 默认 REPEATABLE READ，不改全局隔离级别；Claim 与入队去重
 // 回查使用锁定读（FOR UPDATE [SKIP LOCKED]），因为快照读可能看不到并发事务刚提交的行。
@@ -35,6 +35,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -133,22 +134,45 @@ func (db *DB) Stats() sql.DBStats { return db.sql.Stats() }
 type txCtxKey struct{}
 
 const (
-	// txRetryAttempts 是事务的总尝试次数（含首次）：InnoDB 死锁是预期行为，但重试
-	// 次数越多锁竞争越容易放大，3 次（首次 + 2 次重试）足够吃掉一次性冲突。
-	txRetryAttempts = 3
-	// txRetryBaseDelay 是退避基数：第 1 次重试前 10ms、第 2 次前 20ms。
+	// txRetryAttempts 是事务的总尝试次数（含首次）。
+	//
+	// 原为 3（首次 + 2 次重试），2026-11-30 实测不够（见 docs/adr/0004 的现场：
+	// ymm-bench 4 写手灌库在 2,600 模型处三次尝试全撞死，整次灌库中断）。用
+	// .toolchain/tmp/deadlocklab 在真实表上复刻"整段删 + 整段插"的写负载（8 写手 ×
+	// 40 事务 × 25 模型 × 50 词元，3 轮）后，两种失败率的对比是决定性的：
+	//
+	//	attempts=3 无抖动：失败 16/960（1.67%），首轮 1213 命中 72 次
+	//	attempts=3 抖动10ms：失败 7/960（0.73%），首轮 43 次
+	//	attempts=5 无抖动：失败 0/960，首轮 28 次
+	//	attempts=5 抖动10ms：失败 0/960，首轮 22 次
+	//
+	// 5 次且带抖动是唯一"零失败"且死锁次数最少的组合；墙钟与 3 次无抖动相同
+	// （7.31 s vs 7.34 s）——重试只在真发生冲突时付费，不拖慢正常写。
+	txRetryAttempts = 5
+	// txRetryBaseDelay 是退避基数：第 1 次重试前 10ms、第 2 次前 20ms……最多 40ms。
 	txRetryBaseDelay = 10 * time.Millisecond
+	// txRetryJitter 是退避抖动上界：实际等待 = retry×base + rand(0..jitter)。
+	//
+	// 为什么必须有抖动：没有它时**输家会同步重撞**——N 个写手同时拿到 1213，
+	// 都睡 10ms，再同时醒来抢同一批行，于是第二次尝试又撞。抖动把重撞概率摊开，
+	// 实测（同上）首轮死锁次数从 72 降到 43（3 次档）、28 降到 22（5 次档）。
+	txRetryJitter = 10 * time.Millisecond
 )
 
 // txRetryBackoff 返回第 retry 次重试前的等待时间（retry 从 1 开始）。
 //
-// 线性小退避而不是指数：死锁的双方都在等对方放锁，稍等即可让其中一方先跑完；
-// 退避过大只会把延迟直接加到请求上。
+// 线性小退避 + 抖动而不是指数退避：死锁的双方都在等对方放锁，稍等即可让其中一方
+// 先跑完；指数退避会把延迟直接加到请求上（第 4 次重试就要等 80ms）。抖动只影响
+// "谁先醒"，不影响单次等待的量级。
 func txRetryBackoff(retry int) time.Duration {
 	if retry < 1 {
 		retry = 1
 	}
-	return time.Duration(retry) * txRetryBaseDelay
+	d := time.Duration(retry) * txRetryBaseDelay
+	if txRetryJitter > 0 {
+		d += rand.N(txRetryJitter)
+	}
+	return d
 }
 
 // retryTx 是事务级重试驱动器：fn 每被调用一次就代表「一次完整的事务尝试」
