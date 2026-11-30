@@ -37,7 +37,7 @@ type DB struct {
 	sql *sql.DB
 	// noGroupHead 是物化组头读路径的**反向**开关（零值 = 用物化，见 db_grouphead.go）。
 	noGroupHead bool
-	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ 默认 4096，见 db_grouphead.go）。
+	// groupHeadLimit 是回退集 H 的每分支读行预算（0 ⇒ 默认 8192，见 db_grouphead.go）。
 	groupHeadLimit int
 }
 

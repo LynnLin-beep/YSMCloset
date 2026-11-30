@@ -737,7 +737,7 @@ func queryIDs(t *testing.T, db *DB, query string, args []any) map[domain.ModelID
 
 // TestGroupHeadCorrectionOverflow 钉住"回退集 H 超量"时的**安全行为**（设计稿 §14.2）。
 //
-// H 有可配上限（默认 defaultGroupHeadCorrectionLimit = 4096，可用 YMM_GROUP_HEAD_LIMIT
+// H 有可配上限（默认 defaultGroupHeadCorrectionLimit = 8192，可用 YMM_GROUP_HEAD_LIMIT
 // 覆盖）。超限时本实现**显式退化**到现算收敛（collapsedGroupsSQL），而不是截断 H——
 // 截断会漏掉"头不可见需要替换"的组，结果是**静默少返回**（那些组从列表里消失），
 // 属于安全缺陷而不是性能问题。

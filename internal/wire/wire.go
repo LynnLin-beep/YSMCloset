@@ -255,7 +255,10 @@ func CacheConfig() app.Config {
 // 生效值都由它派生，doctor 也读同一个函数，不会出现"日志说启用、实际走现算"的分叉。
 func GroupHeadEnabled() bool { return envFlagDefaultOn("YMM_GROUP_HEAD") }
 
-// GroupHeadLimit 返回回退集 H 的规模上限（`YMM_GROUP_HEAD_LIMIT`，默认 4096）。
+// GroupHeadLimit 返回回退集 H 的**每分支读行预算**（`YMM_GROUP_HEAD_LIMIT`，默认 8192）。
+//
+// 单位说明见 mariadb/grouphead.go 的 collectMismatchGroups：分支的每一行是一个不匹配成员，
+// 所以这个数实际限住"不匹配模型数"，H 的组数必然 ≤ 它（ADR 0007）。
 //
 // 未设置/非法/非正一律返回 0（交给适配器回落默认值）——与 envBytes/envDuration 同一裁决：
 // 一个手误不该让服务起不来，也不该把物化静默关掉。

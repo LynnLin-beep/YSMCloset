@@ -26,7 +26,7 @@ func (db *DB) SetGroupHead(enabled bool) {
 //
 // 为什么可配：这是**性能开关**，而不同部署的组规模差一个数量级（单机 5k 组 vs 50k 组）。
 // 写死的任何值都会在某一边翻车——Fix round 2 的 512 就是在 50k×2 + 3% 受限数据上
-// 把 736 个被挡头判成"超限"，于是每条请求都退回现算（重建 363.6 ms）。默认提到 4096，
+// 把 736 个被挡头判成"超限"，于是每条请求都退回现算（重建 363.6 ms）。默认提到 8192，
 // 并用 YMM_GROUP_HEAD_LIMIT 留给运维按自己的库调。
 func (db *DB) SetGroupHeadLimit(limit int) {
 	if db == nil {

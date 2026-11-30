@@ -322,3 +322,37 @@ func TestGenerateGroupedDataset(t *testing.T) {
 	}
 	t.Logf("可见 %d → 收敛 %d（组 %d，每 %d 个一组）", visible, collapsed, meta.Groups, groupSize)
 }
+
+// TestRestrictedPctKnob 钉住 gen -restricted-pct 的语义：它控制**带不可读标签的模型比例**，
+// 是造"大规模回退集 H"的唯一手段（ADR 0007 的四档数据集就靠它）。
+//
+// 为什么需要:这个旋钮是性能测量的输入。它一旦静默失效（例如 Shape 里又写回常量 3%），
+// 那次测量就会在"以为 H 很大"的前提下得出"H 很大时也不慢"的错误结论——而且没有任何
+// 断言会红，因为数据看起来完全正常。
+func TestRestrictedPctKnob(t *testing.T) {
+	for _, pct := range []int{0, 30} {
+		cfg := perf.Config{Models: 5000, Seed: 42, RestrictedPct: pct}
+		hidden := 0
+		for i := 0; i < cfg.Models; i++ {
+			if perf.ShapeOf(cfg, i).Hidden {
+				hidden++
+			}
+		}
+		wantPct := pct
+		if wantPct == 0 {
+			wantPct = perf.DefaultRestrictedPct // 0 ⇒ 历史默认 3%
+		}
+		// 5,000 个样本上允许 ±40% 的相对偏差（二项分布，3% 档的期望仅 150 个）。
+		got := float64(hidden) * 100 / float64(cfg.Models)
+		if got < float64(wantPct)*0.6 || got > float64(wantPct)*1.4 {
+			t.Fatalf("RestrictedPct=%d ⇒ 实测隐藏比例 %.1f%%（期望 %d%%）", pct, got, wantPct)
+		}
+	}
+	// 同一个模型必须稳定（与写入顺序无关）：这是整个数据集可复现的前提。
+	cfg := perf.Config{Models: 100, Seed: 7, RestrictedPct: 30}
+	for i := 0; i < cfg.Models; i++ {
+		if perf.ShapeOf(cfg, i).Hidden != perf.ShapeOf(cfg, i).Hidden {
+			t.Fatalf("ShapeOf(%d) 两次调用不一致", i)
+		}
+	}
+}

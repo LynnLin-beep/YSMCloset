@@ -110,6 +110,8 @@ func runGen(ctx context.Context, args []string) error {
 	revisions := fs.Bool("revisions", true, "为每个模型建已发布 revision")
 	root := fs.String("root", "/library", "roots.path")
 	groupSize := fs.Int("group-size", 0, "每 N 个模型一组（0 = 不分组）")
+	restrictedPct := fs.Int("restricted-pct", 0, "带受限标签（被测主体不可见）的模型百分比；0 = 默认 3。\n"+
+		"调大它用来造出大规模回退集 H（组头快路径的悬崖，见 docs/adr/0007）")
 	analyze := fs.Bool("analyze", true, "生成后 ANALYZE TABLE 刷新优化器统计")
 	fs.Parse(args)
 
@@ -122,7 +124,8 @@ func runGen(ctx context.Context, args []string) error {
 	cfg := perf.Config{
 		Models: *models, Seed: *seed, ChunkSize: *chunk, Workers: *workers,
 		RootPath: *root, WithRevisions: *revisions, GroupSize: *groupSize,
-		NoAnalyze: !*analyze,
+		RestrictedPct: *restrictedPct,
+		NoAnalyze:     !*analyze,
 	}
 	meta, err := perf.Generate(ctx, db, dsn, cfg, os.Stdout)
 	if err != nil {

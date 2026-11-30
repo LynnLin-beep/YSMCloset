@@ -22,24 +22,23 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// defaultGroupHeadCorrectionLimit 是**回退集 H** 的规模上限（按组计）的默认值。
+// defaultGroupHeadCorrectionLimit 是回退集的**每分支读行预算**的默认值（见
+// collectMismatchGroups：一行 = 一个不匹配成员，所以它实际限住"不匹配模型数"，
+// 而 H 的组数必然 ≤ 它）。
 //
-// 为什么要有上限：H 的每个组都要单独求一次"最高可见版本 + 可见计数"，这是一批
-// 随 H 线性增长的点查；一旦 H 大到"逐组点查比现算收敛更贵"，退回 collapsedGroupsSQL
-// 才是正确的（结果逐字段相同）。
+// **2026-11-30 四档数据集重测，从 4096 提到 8192**（50k×2，受限比例从 3% 到 30%）：
 //
-// **为什么是 4096 而不是 512**（Fix round 2 的实测裁决）：512 是拿"绝对组数"当
-// 性能开关，在目标规模上会翻转整条路径——50k×2 且约 3% 受限数据时，被 ACL 挡掉的
-// 头有 736 个（> 512），于是**每一条请求**都退回现算（slow_log 里 is_group_head
-// 出现 0 次、GROUP BY 出现 27 次），写后重建 363.6 ms（目标 ≤200）。这与上一轮
-// hiddenGroupCap=1024 是同一类病：上限必须放在"目标规模的典型值之上"，只用来挡住
-// 病理输入（例如带筛选的请求里全库都不匹配），而不是用来自动降级正常负载。
+//	受限比例  不匹配行  默认 4096 下              8192 下
+//	  3%       1,500    181 ms（快路径）           同（不触发）
+//	  6%       3,000    213 ms（快路径）           同（不触发）
+//	 15%       7,484    526 ms（**退回现算**）     **322 ms（快路径）**
+//	 30%      15,000    487 ms（**退回现算**）     同（仍退回，快路径只快 10%，不值得再放大）
 //
-// 4096 的量级依据：逐组点查约 1–3 µs/组（组内 2~3 行、走 idx_models_group_version），
-// 4096 组约 5–10 ms，仍远低于一次 50k 全扫聚合（160–200 ms）；而 4096 组已覆盖
-// 50k×2 下 8% 受限比例的极端形态。
+// 旧注释估算"逐组点查 1–3 µs/组、4096 组 5–10 ms"被实测推翻：真实约 **20 µs/组**
+// （7,478 组 143 ms），所以旧上限在"超过 4% 模型带不可读标签"的库上会把快路径整条关掉。
+// 代价是关键词请求多读约 4,000 行（52.3 → 58.3 ms）——详见 collectMismatchGroups 的表。
 // 可用 YMM_GROUP_HEAD_LIMIT 覆盖（见 wire.GroupHeadLimit / DB.SetGroupHeadLimit）。
-const defaultGroupHeadCorrectionLimit = 4096
+const defaultGroupHeadCorrectionLimit = 8192
 
 // correctionLimit 返回本仓储生效的回退集上限（0 ⇒ 默认值）。
 //
@@ -105,6 +104,21 @@ func modelGroupID(ctx context.Context, q querier, id domain.ModelID) (string, er
 	}
 	return gid, nil
 }
+
+// 一条注记（2026-11-30 两次实测否决）：
+//
+// 逐组补正（correctedGroupHeads）与取头 id（headIDsOfGroups）**都不切块**。
+// 起因是怀疑 `eq_range_index_dive_limit`（MariaDB 默认 200）：|H|=7,478 时两条语句的
+// IN 列表都远超它，补正那条还扫了 106,592 行（应 ~15,000）。但两组 A/B 都反向：
+//
+//	逐组补正 切成 200 一组：143 ms → **737 ms**（64 条语句，扫 1,008,264 行）
+//	取头 id  切成 200 一组：整次重建 436 ms → **523 ms**
+//
+// 也就是说"IN 列表越长计划越差"在这两条 SQL 上不成立：长列表反而让优化器选了
+// 只读匹配行的连接顺序，而小块每块都退化成"扫全部头再过滤"。结论：保持单语句，
+// 把 7,478 组的补正代价（143 ms）当作这一层的**已知成本**记录在案（§11.14），
+// 要再降只能换查询形状（例如把窗口函数改成"按组取 max(version_sort)"的索引序扫描），
+// 那是另一块工作，且要重新面对 §14 的 ACL 不变量。
 
 // groupHeadRow 是物化头路径解析出的一行代表版本（id + 可见版本数 + 排序键）。
 type groupHeadRow struct {
@@ -533,7 +547,26 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 // 例如 260 个组、每组 2 条不匹配版本 ⇒ 520 行只覆盖 260 个组，`len(seen)=260 ≤ 512`，
 // 旧实现据此判"没超限"，于是**静默少算 260 行里被截掉的那部分组**。后果不是变慢，
 // 而是主查询（不带可见性）里那些组不被替换 ⇒ 不可见头直接进结果与分面（ACL 泄漏）。
-// 因此：任一分支返回 `limit+1` 行即视为"被截断 ⇒ 这一份 H 不完整"，整条请求退回现算。
+// 因此：任一分支读满行上限即视为"被截断 ⇒ 这一份 H 不完整"，整条请求退回现算。
+//
+// **limit 的单位是"每个分支的读行预算"**（2026-11-30 用四档数据集校准）：
+//
+// 分支的每一行是"一个成员"（2 个版本的组，7,478 个组就有 14,932 行），所以
+// limit 实际上限住的是"不匹配**模型**数"，而 H（组数）必然 ≤ 它。文档与
+// YMM_GROUP_HEAD_LIMIT 一直把它写成"H 的上限（按组计）"，那个口径只在一个组只有 1 个
+// 成员时成立——这是个容易踩的误解，所以现在按实测的语义写清楚。
+//
+// 为什么不能只放大这个数（关键取舍，实测）：
+//
+//	上限      h15（|H|≈6,500 组 / 7,484 行）      关键词请求（h3 库，`mik`）
+//	 4,096    526 ms（**退回现算**）                52.3 ms
+//	 8,192    315 ms（快路径）                      58.3 ms（+6 ms）
+//	16,384    322 ms（快路径）                      95.3 ms（+43%）
+//
+// 也就是说：放大预算能救"很多模型带不可读标签"的库，但会**拖慢关键词请求**——
+// 带选择性关键词时几乎所有模型都"不匹配"，分支必须读满预算才敢判"太大"，
+// 每行约 2.4 µs。8,192 是两者的平衡点（关键词只贵 6 ms，而 6,500 组的库从
+// 退回现算（526 ms）变回快路径（315 ms））。再往上就变成拿最常见的检索形态去补贴极端形态。
 func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismatchBranch, limit int) ([]string, map[domain.ModelID]string, bool, error) {
 	seen := make(map[string]struct{}, 16)
 	byModel := make(map[domain.ModelID]string, 16)
@@ -567,9 +600,8 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 			return nil, nil, false, fmt.Errorf("mariadb: iterate group head corrections: %w", err)
 		}
 		rows.Close()
-		// 截断（本分支读满了 limit+1 行）与超量（跨分支去重后超过 limit）都意味着
-		// "这份 H 不完整"——两者的后果相同，处理也相同：退回现算。
-		if limit > 0 && (rowsRead > limit || len(seen) > limit) {
+		// 截断（本分支读满了 limit+1 行）意味着"这份 H 不完整"——退回现算。
+		if limit > 0 && rowsRead > limit {
 			return nil, nil, true, nil
 		}
 	}

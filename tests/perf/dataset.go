@@ -32,13 +32,13 @@ const (
 
 // 受限标签与组的固定 ID（可见性测量依赖它们，必须稳定）。
 const (
-	GroupTrusted   domain.GroupID = "grp-trusted"      // 被测主体的组
-	GroupOther     domain.GroupID = "grp-other"        // 另一个组（主体不在其中）
-	RatingRestID   domain.TagID   = "tag-rating-adult" // 受限：仅 GroupTrusted 可读
-	CustomHidden   domain.TagID   = "tag-custom-nsfw"  // 受限：仅 GroupOther 可读 → 被测主体不可见
-	RootID         domain.RootID  = "root-bench"
-	RestrictedPct                 = 3 // 3% 的模型带 CustomHidden（对被测主体不可见）
-	AdultRatingPct                = 2 // 2% 的模型评级为受限 adult（对被测主体可见）
+	GroupTrusted         domain.GroupID = "grp-trusted"      // 被测主体的组
+	GroupOther           domain.GroupID = "grp-other"        // 另一个组（主体不在其中）
+	RatingRestID         domain.TagID   = "tag-rating-adult" // 受限：仅 GroupTrusted 可读
+	CustomHidden         domain.TagID   = "tag-custom-nsfw"  // 受限：仅 GroupOther 可读 → 被测主体不可见
+	RootID               domain.RootID  = "root-bench"
+	DefaultRestrictedPct                = 3 // 默认 3% 的模型带 CustomHidden（对被测主体不可见）
+	AdultRatingPct                      = 2 // 2% 的模型评级为受限 adult（对被测主体可见）
 )
 
 // Config 描述一次数据生成的规模与并存度。
@@ -62,6 +62,21 @@ type Config struct {
 	// 默认 false（= 刷新统计）。只有"想测统计缺失时的坏计划"才置 true：
 	// 见 AnalyzeTables 的注释（2k 有组库 393 ms → 29 ms 就是统计造成的）。
 	NoAnalyze bool
+	// RestrictedPct 是带 CustomHidden（被测主体不可见）的模型百分比。
+	//
+	// 0 ⇒ DefaultRestrictedPct（3%，历史数据集不变）。调大它的唯一用途是造出**大规模
+	// 回退集 H**：组头的快路径要为"头不可见"的组逐个求最高可见版本，|H| 一旦超过
+	// groupHeadCorrectionLimit，整条快路径退回现算（§14.2 的安全阀）。默认 3% 在 50k
+	// 上只有 H≈736，看不出这条悬崖在哪；把它调到 30% 就能在 50k 上造出 H≈7.5k。
+	RestrictedPct int
+}
+
+// RestrictedPctEffective 返回生效的受限模型百分比（0 ⇒ 默认 3）。
+func (c Config) RestrictedPctEffective() int {
+	if c.RestrictedPct <= 0 {
+		return DefaultRestrictedPct
+	}
+	return c.RestrictedPct
 }
 
 // GroupRule 用一句话说明分组规则（报告里要写清楚，否则数字不可复现）。
@@ -395,7 +410,7 @@ func ShapeOf(cfg Config, i int) Shape {
 	if rng.Intn(100) < 10 {
 		s.Customs = []domain.TagID{domain.TagID(fmt.Sprintf("tag-custom-%03d", rng.Intn(CustomCount)))}
 	}
-	if rng.Intn(100) < RestrictedPct {
+	if rng.Intn(100) < cfg.RestrictedPctEffective() {
 		s.Hidden = true
 		s.Customs = append(s.Customs, CustomHidden)
 	}

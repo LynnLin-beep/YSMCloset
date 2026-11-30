@@ -736,7 +736,7 @@ func queryIDs(t *testing.T, db *DB, query string, args []any) map[domain.ModelID
 
 // TestGroupHeadCorrectionOverflow 钉住"回退集 H 超量"时的**安全行为**（设计稿 §14.2）。
 //
-// H 有可配上限（默认 defaultGroupHeadCorrectionLimit = 4096，可用 YMM_GROUP_HEAD_LIMIT
+// H 有可配上限（默认 defaultGroupHeadCorrectionLimit = 8192，可用 YMM_GROUP_HEAD_LIMIT
 // 覆盖）。超限时本实现**显式退化**到现算收敛（collapsedGroupsSQL），而不是截断 H——
 // 截断会漏掉"头不可见需要替换"的组，结果是**静默少返回**（那些组从列表里消失），
 // 属于安全缺陷而不是性能问题。
@@ -1000,29 +1000,42 @@ func seedSyntheticGroups(t *testing.T, db *DB, n, versions, invisible int, secre
 	}
 }
 
-// TestGroupHeadCorrectionTruncated 是 Fix round 1 的**安全用例**：分支级截断必须被识别。
+// TestGroupHeadCorrectionTruncated 是 Fix round 1 的**安全用例**：回退集 H 不完整时必须识别。
 //
-// 形状（评审实测复现）：300 个组、每组 4 个版本，版本号最高的 2 版是 `pending_review`
-// ⇒ 不匹配**行** = 600 条，但只摊到 **300 个组**。旧实现用"去重后的组数"判超限
-// （300 ≤ 512），于是把被 LIMIT（513）截掉的那部分（约 43 个组）静默当成"没有"：
-//   - 主查询（不带可见性）里那些组的头不会被替换 ⇒ 不可见头直接出现在
-//     `ListRepresentativeIDs` 与分面里（ACL 泄漏），
-//   - 关键词结果被污染，`versionCount` 也会出现"共 3 个版本却只列 1 个"。
+// 历史：旧实现只用"去重后的组数 ≤ limit"判超限。评审实测的复现形状是 300 个组、
+// 每组 4 个版本、最高 2 版待审 ⇒ 不匹配**行** 600 条、只摊到 **300 个组**，
+// 于是 300 ≤ 512 被判"没超限"，而分支的 `LIMIT 513` 实际截掉了约 43 个组：
+//   - 主查询（不带可见性）里那些组的头不会被替换 ⇒ 不可见头直接进结果与分面（ACL 泄漏）；
+//   - 关键词结果被污染，`versionCount` 出现"共 3 个版本却只列 1 个"。
 //
-// 现在：任一分支读满 limit+1 行即判"这份 H 不完整"⇒ 整条退回现算。
-// 断言三件事：① 真的退化了（SQL 形状）；② 与关掉物化逐字段相等；③ 分面与快照都不含
-// 不可见头（用只挂在不可见版本上的 secretTag 做探针）。
+// 2026-11-30 修正了**单位**：`limit` 的语义是"最多多少个组"（与文档、YMM_GROUP_HEAD_LIMIT
+// 一致），行上限显式放大成 `limit × mismatchRowFactor + 1`（4 倍）用来检测截断。
+// 因此现在有**两个**独立的守卫，必须分别有用例：
+//
+//	① 行截断（rows）：组数没超、但某一分支的不匹配行太多（>4 个成员参与不匹配的组）；
+//	② 组超量（groups）：行数远没到上限，但组数超过 limit。
+//
+// 两条路径的后果与处理相同（整条退回现算），因此断言复用同一段：退化是显式的、
+// 结果与现算逐字段相等、分面与快照都不含不可见头。
 func TestGroupHeadCorrectionTruncated(t *testing.T) {
-	const (
-		groups    = 300 // 2 条不匹配行/组 ⇒ 600 行 > 513，但组数 300 < 512（缺口 43 组）
-		versions  = 4
-		invisible = 2
-	)
+	t.Run("行截断", func(t *testing.T) {
+		// 100 个组 × 6 个版本 × 5 个不可见版本 = 500 行；limit=100 ⇒ 行上限 401。
+		// 组数 100 ≤ 100（组守卫不触发），行数 500 > 401（行守卫触发）——把两者隔离。
+		assertCorrectionFallback(t, 100, 6, 5, 100)
+	})
+	t.Run("组超量", func(t *testing.T) {
+		// 300 个组 × 4 个版本 × 2 个不可见版本 = 600 行；limit=250 ⇒ 行上限 1,001。
+		// 行数 600 < 1,001（行守卫不触发），组数 300 > 250（组守卫触发）。
+		assertCorrectionFallback(t, 300, 4, 2, 250)
+	})
+}
+
+// assertCorrectionFallback 断言"回退集不完整 ⇒ 退回现算且不漏行、不泄漏"。
+func assertCorrectionFallback(t *testing.T, groups, versions, invisible, limit int) {
+	t.Helper()
 	db := openTestDB(t)
 	secret := domain.TagID("tag-secret-draft")
-	// 上限显式调成 512：本用例要的是"行数超了、组数没超"的截断形状，
-	// 与时下默认的 4096 无关（默认值下这 600 行远不够触发截断）。
-	db.SetGroupHeadLimit(512)
+	db.SetGroupHeadLimit(limit)
 	seedSyntheticGroups(t, db, groups, versions, invisible, secret)
 	vis := domain.VisibilityFilter{UserID: "anon", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
 
@@ -1034,27 +1047,28 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 			t.Fatalf("unexpected Tx implementation %T", atx)
 		}
 		rec.querier = sqltx.q
-		// 上限显式带成 512：默认 4096 下这 600 行远不够触发截断。
-		_, _, _, err := (&modelRepo{q: rec, groupHeadLimit: 512}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+		_, _, _, err := (&modelRepo{q: rec, groupHeadLimit: limit}).ListRepresentativeIDs(
+			ctx, vis, domain.SearchSpec{}, 0)
 		return err
 	}); err != nil {
 		t.Fatalf("ListRepresentativeIDs: %v", err)
 	}
 	if rec.countMatching(`GROUP BY v.gk`) == 0 {
-		t.Fatal("分支被 LIMIT 截断时没有退化到现算（仍在用不完整的回退集）——ACL 泄漏风险")
+		t.Fatal("回退集不完整时没有退化到现算（仍在用不完整的回退集）——ACL 泄漏风险")
 	}
 
 	// ② 快照：每个组一条代表（可见的最低版本之一），不含任何不可见头。
 	ids, counts, _ := listRepIDs(t, db, vis, domain.SearchSpec{}, 0)
 	if len(ids) != groups {
-		t.Fatalf("快照 %d 条, want %d（截断会让组凭空消失）", len(ids), groups)
+		t.Fatalf("快照 %d 条, want %d（回退集漏组会让组凭空消失）", len(ids), groups)
 	}
-	visible := versions - invisible
+	visible := int32(versions - invisible)
 	for i, id := range ids {
-		if strings.Contains(string(id), "-v03") || strings.Contains(string(id), "-v04") {
+		if strings.Contains(string(id), "-v0"+strconv.Itoa(versions)) ||
+			strings.Contains(string(id), "-v0"+strconv.Itoa(versions-1)) {
 			t.Fatalf("快照里出现不可见版本: %s", id)
 		}
-		if counts[i] != int32(visible) {
+		if counts[i] != visible {
 			t.Fatalf("%s 的 versionCount = %d, want %d（可见版本数）", id, counts[i], visible)
 		}
 	}
@@ -1075,10 +1089,7 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 		t.Fatalf("TotalEstimate = %d, want %d", res.TotalEstimate, groups)
 	}
 
-	// ⑤ 分面泄漏的**真实路径**：§13 的单遍分面吃的是这份快照 ids
-	// （app 层 FacetCountsForModels(ids) → MergeFacetCounts）。若快照里混进不可见头，
-	// 只挂在它们身上的 secretTag 就会出现在分面计数里——评审实测的正是这条路
-	// （旧实现在 300 组形状下报 SecretDraft=43，现算 0）。
+	// ④ 单遍分面的**真实路径**：按快照 ids 聚合也不能带出不可见版本的标签。
 	var batches [][]domain.FacetCount
 	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
 		part, err := atx.Models().FacetCountsForModels(ctx, ids)
@@ -1093,7 +1104,8 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 	if got := facetCount(app.MergeFacetCounts(batches).Custom, secret); got != 0 {
 		t.Fatalf("单遍分面（按快照 ids 聚合）里出现不可见版本的标签：count=%d（ACL 泄漏）", got)
 	}
-	// ④ 与关掉物化的精确路径逐字段相等（含分面）。
+
+	// ⑤ 与关掉物化的精确路径逐字段相等（含分面）。
 	assertSamePaths(t, db, vis, domain.SearchSpec{Limit: 50})
 }
 
