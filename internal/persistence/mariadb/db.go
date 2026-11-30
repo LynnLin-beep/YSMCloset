@@ -159,7 +159,12 @@ func Open(dsn string) (*DB, error) {
 	n := defaultFacetParallelism
 	facetPool.SetMaxOpenConns(n)
 	facetPool.SetMaxIdleConns(n)
-	if err := facetPool.PingContext(ctx); err != nil {
+	// 分面池用**自己的**超时上下文：上面那个 ctx 已经带着主池的 deadline，
+	// 而迁移可能把这段时间花光（实测 11 s 的用例里它会过期），复用它会让 Open
+	// 在"主池好好的"情况下报 "ping facet pool: context deadline exceeded"。
+	fctx, fcancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer fcancel()
+	if err := facetPool.PingContext(fctx); err != nil {
 		_ = facetPool.Close()
 		_ = pool.Close()
 		return nil, fmt.Errorf("mariadb: ping facet pool: %w", err)

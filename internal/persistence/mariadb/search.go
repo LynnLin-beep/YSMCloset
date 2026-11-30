@@ -1046,6 +1046,10 @@ func (r *modelRepo) facetCountsParallel(ctx context.Context, ids []domain.ModelI
 	chunks := (len(ids) + facetChunk - 1) / facetChunk
 	parts := make([][]domain.FacetCount, chunks)
 	errs := make([]error, chunks)
+	// 把信号量取到局部：SetFacetParallelism 会整条替换 r.facetSem，若 defer 里再读
+	// 字段，release 就可能发到**新**通道上——新通道里没有对应的 acquire，`<-sem`
+	// 永远不返回（goroutine 泄漏 + 重建挂住）。获取与释放必须指向同一个通道。
+	sem := r.facetSem
 
 	var wg sync.WaitGroup
 	for i := 0; i < chunks; i++ {
@@ -1061,12 +1065,12 @@ func (r *modelRepo) facetCountsParallel(ctx context.Context, ids []domain.ModelI
 			// 不是"每次重建各开 4 个"。多个重建并发时它们共享这 4 个名额，因此不会因为
 			// "每个重建都要 4 条连接"而把池抽干（池是 16 条）。
 			select {
-			case r.facetSem <- struct{}{}:
+			case sem <- struct{}{}:
 			case <-ctx.Done():
 				errs[i] = ctx.Err()
 				return
 			}
-			defer func() { <-r.facetSem }()
+			defer func() { <-sem }()
 			parts[i], errs[i] = facetCountsChunk(ctx, r.pool, ids[start:end])
 		}(i, start, end)
 	}
