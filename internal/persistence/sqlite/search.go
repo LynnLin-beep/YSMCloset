@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -894,7 +895,7 @@ func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (ma
 	return out, nil
 }
 
-// FacetCountsForModels 在**数据库里**聚合这一批模型的标签计数（设计稿 §13.2 第 2/3 步）。
+// FacetCountsForModels 聚合**这些模型**的标签计数（设计稿 §13.2 第 2/3 步）。
 //
 //	SELECT t.type, t.id, t.name, g.c FROM (
 //	    SELECT mt.tag_id AS tid, COUNT(*) AS c
@@ -914,16 +915,44 @@ func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (ma
 //   - COUNT(*) 与 COUNT(DISTINCT mt.model_id) 等价：(model_id, tag_id) 是主键，
 //     同一标签下 model_id 天然唯一，前者省掉去重开销；
 //   - **不带 ORDER BY / LIMIT**：合并在跨批相加之后做，这里先排序只会每批白付一次
-//     filesort，先截断则会让跨批计数变少（本方法按"一批"定义，必须返回该批全部计数）；
+//     filesort，先截断则会让跨批计数变少；
 //   - 不做可见性过滤：id 已来自可见代表集（见 ports.go 的契约）。
 //
-// 与 MariaDB 版的差异只在方言：这里用 `IN (SELECT v.id FROM <可见集>)` 的同一套写法
-// 不适用——本方法不碰可见集，只看传入的 id，所以两侧 SQL 逐字同构。
+// **分批下沉到适配器**（与 MariaDB 版同一契约，见 ports.go）：调用方传整份 id，
+// 这里按 facetChunk 切批、跨批相加、按 (type,name,tagId) 输出。SQLite 没有并行收益
+// （单写者、读也走同一连接池），所以这里串行——但**切批与合并口径必须与 MariaDB 相同**，
+// 否则同一条请求在两个后端上会得到不同的分面（parity 会红）。
 func (r *modelRepo) FacetCountsForModels(ctx context.Context, ids []domain.ModelID) ([]domain.FacetCount, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := r.q.QueryContext(ctx,
+	acc := make(map[domain.TagID]domain.FacetCount, 64)
+	for start := 0; start < len(ids); start += facetChunk {
+		end := start + facetChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part, err := facetCountsChunk(ctx, r.q, ids[start:end])
+		if err != nil {
+			return nil, err
+		}
+		mergeFacetCounts(acc, part)
+	}
+	return sortedFacetCounts(acc), nil
+}
+
+// facetChunk 是分面分批的批大小：单批一次 IN 列表，批之间互不依赖。
+//
+// 为什么是 1000：
+//   - 绑定参数上限：SQLITE_MAX_VARIABLE_NUMBER 是 32766，逐版本 50k 库若一条 IN 到底
+//     会直接 "too many SQL variables"（整次重建退路，比不做还慢）；
+//   - 批 1000 的单批临时表只有 1000 行、峰值内存更平滑；批大小对总耗时几乎无影响
+//     （MariaDB 侧实测 1000 vs 2500 在 4 并发下 84.2 vs 86.4 ms）。
+const facetChunk = 1000
+
+// facetCountsChunk 算一批（一条 SQL，不带 ORDER BY / LIMIT）。
+func facetCountsChunk(ctx context.Context, q querier, ids []domain.ModelID) ([]domain.FacetCount, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT t.type, t.id, t.name, g.c FROM (
 		     SELECT mt.tag_id AS tid, COUNT(*) AS c
 		       FROM model_tags mt
@@ -950,4 +979,36 @@ func (r *modelRepo) FacetCountsForModels(ctx context.Context, ids []domain.Model
 		return nil, fmt.Errorf("sqlite: iterate facet counts: %w", err)
 	}
 	return out, nil
+}
+
+// mergeFacetCounts 把一批计数累加进 acc（同一个 tag 在不同批里各有一段计数）。
+func mergeFacetCounts(acc map[domain.TagID]domain.FacetCount, part []domain.FacetCount) {
+	for _, c := range part {
+		prev, ok := acc[c.TagID]
+		if !ok {
+			acc[c.TagID] = c
+			continue
+		}
+		prev.Count += c.Count
+		acc[c.TagID] = prev
+	}
+}
+
+// sortedFacetCounts 按 (type, name, tagId) 输出：适配器不定义语义顺序（截断与最终
+// 排序在 app.MergeFacetCounts），这里只为确定性。
+func sortedFacetCounts(acc map[domain.TagID]domain.FacetCount) []domain.FacetCount {
+	out := make([]domain.FacetCount, 0, len(acc))
+	for _, c := range acc {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Type != out[j].Type {
+			return out[i].Type < out[j].Type
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].TagID < out[j].TagID
+	})
+	return out
 }

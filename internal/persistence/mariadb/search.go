@@ -3,8 +3,10 @@ package mariadb
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
@@ -966,7 +968,7 @@ func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (ma
 	return out, nil
 }
 
-// FacetCountsForModels 在**数据库里**聚合这一批模型的标签计数（设计稿 §13.2 第 2/3 步）。
+// FacetCountsForModels 聚合**这些模型**的标签计数（设计稿 §13.2 第 2/3 步）。
 //
 //	SELECT t.type, t.id, t.name, g.c FROM (
 //	    SELECT mt.tag_id AS tid, COUNT(*) AS c
@@ -985,15 +987,105 @@ func (r *modelRepo) tagsForModels(ctx context.Context, ids []domain.ModelID) (ma
 //     10.5 ms（20k/10k 组基准库，Fix round 1）。分组后再 JOIN 只处理几百行。
 //   - COUNT(*) 与 COUNT(DISTINCT mt.model_id) 等价：(model_id, tag_id) 是主键，
 //     同一标签下 model_id 天然唯一，前者省掉去重开销（与 facetGroupCounts 同一裁决）；
-//   - **不带 ORDER BY / LIMIT**：合并与截断由调用方在跨批相加之后做。这里先排序只会
-//     每批白付一次 filesort（实测同样 1000 个 id，带 ORDER BY 的取标签 151 ms vs 64 ms），
-//     而先截断会让跨批计数变少（本方法按"一批"定义，调用方必须拿到该批的全部计数）；
+//   - **不带 ORDER BY / LIMIT**：截断由调用方在相加之后做。先截断会让计数变少；
+//     每批白付一次 filesort 也不值得（实测同样 1000 个 id，带 ORDER BY 151 ms vs 64 ms）；
 //   - 不做可见性过滤：id 已来自可见代表集（见 ports.go 的契约）。
+//
+// 分批与并行（2026-11-30，写后重建的分面段是最大单项）：
+//
+// 50k×2（25,000 个代表）实测分面段 267 ms，逐批拆开看每批 1000 个 id ≈9.8 ms，
+// 也就是**每个 id 一次覆盖索引点查**——25 批之间没有任何依赖，串行跑等于把 4 个核
+// 晾着。并行后（同一批 SQL、同样跨批相加）实测 84 ms；batch 大小对总耗时无影响
+// （1000 vs 2500 在 4 并发下 84.2 vs 86.4 ms），所以批大小维持 1000（临时表更小）。
+//
+// 并行批在**连接池的独立连接**上执行，因此不与调用方事务共用同一个 MVCC 快照。
+// 这是有意的、且不改变可见性：可见性由**传入的 id 集合**保证（只对这些 id 的标签行
+// 计数），快照差异只能让某个计数包含"毫秒之后才挂上的标签"，不可能把 id 集合之外的
+// 模型算进来。串行路径（单批、或没有池可用时）仍走调用方的连接。
 func (r *modelRepo) FacetCountsForModels(ctx context.Context, ids []domain.ModelID) ([]domain.FacetCount, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := r.q.QueryContext(ctx,
+	if len(ids) <= facetChunk || r.pool == nil || r.facetSem == nil {
+		return facetCountsSerial(ctx, r.q, ids)
+	}
+	return r.facetCountsParallel(ctx, ids)
+}
+
+// facetChunk 是分面分批的批大小：单批一次 IN 列表，批之间互不依赖。
+//
+// 为什么是 1000：
+//   - 绑定参数上限：SQLite 的 SQLITE_MAX_VARIABLE_NUMBER 是 32766，逐版本 50k 库若一条
+//     IN 到底会直接 "too many SQL variables"（整次重建退路，比不做还慢）；
+//   - 往返 vs 临时表：每批的 IN 列表会被物化成临时表再做 1000 次主键范围探测。批太大
+//     （一条 5 万）临时表与语句解析变重，批太小（100）往返与临时表开销占比过高；
+//     20k/10k 组基准库实测（Fix round 1 报告）：批 1000 与批 10000 的分面段总耗时差
+//     在 1–2 ms 内，而批 1000 的单批临时表只有 1000 行、峰值内存更平滑。
+const facetChunk = 1000
+
+// facetCountsSerial 逐批算完再相加（用调用方的连接：与调用方同一快照）。
+func facetCountsSerial(ctx context.Context, q querier, ids []domain.ModelID) ([]domain.FacetCount, error) {
+	acc := make(map[domain.TagID]domain.FacetCount, 64)
+	for start := 0; start < len(ids); start += facetChunk {
+		end := start + facetChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part, err := facetCountsChunk(ctx, q, ids[start:end])
+		if err != nil {
+			return nil, err
+		}
+		mergeFacetCounts(acc, part)
+	}
+	return sortedFacetCounts(acc), nil
+}
+
+// facetCountsParallel 把各批摊到 facetSem 限定的并发里；任一批失败即整体失败
+// （半份计数不能当分面用，见 app 层的退路）。
+func (r *modelRepo) facetCountsParallel(ctx context.Context, ids []domain.ModelID) ([]domain.FacetCount, error) {
+	chunks := (len(ids) + facetChunk - 1) / facetChunk
+	parts := make([][]domain.FacetCount, chunks)
+	errs := make([]error, chunks)
+
+	var wg sync.WaitGroup
+	for i := 0; i < chunks; i++ {
+		start := i * facetChunk
+		end := start + facetChunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		wg.Add(1)
+		go func(i, start, end int) {
+			defer wg.Done()
+			// facetSem 是**全库共享**的并发上限：限制的是同时在飞的批查询数（连接池占用），
+			// 不是"每次重建各开 4 个"。多个重建并发时它们共享这 4 个名额，因此不会因为
+			// "每个重建都要 4 条连接"而把池抽干（池是 16 条）。
+			select {
+			case r.facetSem <- struct{}{}:
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
+			defer func() { <-r.facetSem }()
+			parts[i], errs[i] = facetCountsChunk(ctx, r.pool, ids[start:end])
+		}(i, start, end)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	acc := make(map[domain.TagID]domain.FacetCount, 64)
+	for _, part := range parts {
+		mergeFacetCounts(acc, part)
+	}
+	return sortedFacetCounts(acc), nil
+}
+
+// facetCountsChunk 算一批（一条 SQL，不带 ORDER BY / LIMIT）。
+func facetCountsChunk(ctx context.Context, q querier, ids []domain.ModelID) ([]domain.FacetCount, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT t.type, t.id, t.name, g.c FROM (
 		     SELECT mt.tag_id AS tid, COUNT(*) AS c
 		       FROM model_tags mt
@@ -1020,4 +1112,41 @@ func (r *modelRepo) FacetCountsForModels(ctx context.Context, ids []domain.Model
 		return nil, fmt.Errorf("mariadb: iterate facet counts: %w", err)
 	}
 	return out, nil
+}
+
+// mergeFacetCounts 把一批计数累加进 acc（同一个 tag 在不同批里各有一段计数）。
+//
+// 写成"后一批覆盖前一批"会把计数压成最后一批的数——批量大时表现为"徽标数字少了
+// 一大截"，而单批数据集（小库、用例假件）完全看不出来。type/name 由 tags 表决定，
+// 各批必然相同；仍按"取到就写"处理，避免依赖"批之间一定一致"这个隐含前提。
+func mergeFacetCounts(acc map[domain.TagID]domain.FacetCount, part []domain.FacetCount) {
+	for _, c := range part {
+		prev, ok := acc[c.TagID]
+		if !ok {
+			acc[c.TagID] = c
+			continue
+		}
+		prev.Count += c.Count
+		acc[c.TagID] = prev
+	}
+}
+
+// sortedFacetCounts 按 (type, name, tagId) 输出：适配器不定义语义顺序（截断与最终
+// 排序在 app.MergeFacetCounts），这里只为确定性（同一份数据两次调用结果逐字节相同，
+// 便于对照用例与缓存指纹）。
+func sortedFacetCounts(acc map[domain.TagID]domain.FacetCount) []domain.FacetCount {
+	out := make([]domain.FacetCount, 0, len(acc))
+	for _, c := range acc {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Type != out[j].Type {
+			return out[i].Type < out[j].Type
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].TagID < out[j].TagID
+	})
+	return out
 }

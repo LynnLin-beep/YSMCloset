@@ -62,6 +62,51 @@ type DB struct {
 	noGroupHead bool
 	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ 默认 4096，见 db_grouphead.go）。
 	groupHeadLimit int
+	// facetParallel 是分面分批的并发上限（0 ⇒ 默认 4，见 SetFacetParallelism）。
+	facetParallel int
+	// facetSem 由 facetParallel 定容，全库共享（见 search.go 的分面并行）。
+	facetSem chan struct{}
+	// facetPool 是**独立**于事务池的分面并行连接池，容量恰好等于 facetParallel。
+	//
+	// 为什么必须独立（不是"从主池借"）：并行批在调用方**持有事务**时发出。若与事务
+	// 共用主池，并发重建达到池容量时会出现"每个重建都攥着一条事务连接、又都在等一条
+	// 空闲连接"——连接池没有超时，直接挂死。两个池不相交，这个环就不可能形成：
+	// facetSem 的名额数 == facetPool 的连接数，拿到名额的一方必定能拿到连接。
+	facetPool *sql.DB
+}
+
+// defaultFacetParallelism 是分面分批的默认并发上限。
+//
+// 4 不是"越多越好"：50k×2（25,000 个代表、25 批）实测 —— 串行 267 ms、
+// 2 并发 136 ms、4 并发 84 ms、8 并发 82.5 ms。4 之后就没有增益了（本机 4 核），
+// 再高的并发只会占更多连接池名额。池是 16 条，4 个名额保证"多个重建并发"时也不会抽干。
+const defaultFacetParallelism = 4
+
+// facetParallelism 返回生效的并发上限。
+func (db *DB) facetParallelism() int {
+	if db == nil || db.facetParallel <= 0 {
+		return defaultFacetParallelism
+	}
+	return db.facetParallel
+}
+
+// SetFacetParallelism 设置分面分批的并发上限（0/负值 ⇒ 默认 4；1 ⇒ 串行）。
+//
+// 与 SetGroupHeadLimit 同一类旋钮：**性能开关**，跨进程配置走 YMM_FACET_PARALLEL（wire 读取）。
+// 关到 1 时行为与旧版逐字节相同（同一批 SQL、同一条连接），用于对照与排障。
+func (db *DB) SetFacetParallelism(n int) {
+	if db == nil {
+		return
+	}
+	if n <= 0 {
+		n = defaultFacetParallelism
+	}
+	db.facetParallel = n
+	db.facetSem = make(chan struct{}, n)
+	if db.facetPool != nil {
+		db.facetPool.SetMaxOpenConns(n)
+		db.facetPool.SetMaxIdleConns(n)
+	}
 }
 
 var _ app.Store = (*DB)(nil)
@@ -106,13 +151,33 @@ func Open(dsn string) (*DB, error) {
 		_ = pool.Close()
 		return nil, err
 	}
-	return &DB{sql: pool}, nil
+	facetPool, err := sql.Open("mysql", cfg.FormatDSN())
+	if err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("mariadb: open facet pool: %w", err)
+	}
+	n := defaultFacetParallelism
+	facetPool.SetMaxOpenConns(n)
+	facetPool.SetMaxIdleConns(n)
+	if err := facetPool.PingContext(ctx); err != nil {
+		_ = facetPool.Close()
+		_ = pool.Close()
+		return nil, fmt.Errorf("mariadb: ping facet pool: %w", err)
+	}
+
+	db := &DB{sql: pool, facetPool: facetPool}
+	db.facetSem = make(chan struct{}, n)
+	return db, nil
 }
 
 // Close 释放底层连接池。
 func (db *DB) Close() error {
 	if db == nil || db.sql == nil {
 		return nil
+	}
+	if db.facetPool != nil {
+		_ = db.facetPool.Close()
+		db.facetPool = nil
 	}
 	return db.sql.Close()
 }
@@ -128,8 +193,17 @@ func (db *DB) Ping(ctx context.Context) error {
 	return db.sql.PingContext(ctx)
 }
 
-// Stats 暴露连接池统计。
+// Stats 暴露**事务池**统计。
 func (db *DB) Stats() sql.DBStats { return db.sql.Stats() }
+
+// FacetPoolStats 暴露分面并行池统计（与 Stats 分开：两条池的容量与占用水位不同，
+// 混在一起看不出"分面在等连接"还是"请求在等事务连接"）。
+func (db *DB) FacetPoolStats() sql.DBStats {
+	if db == nil || db.facetPool == nil {
+		return sql.DBStats{}
+	}
+	return db.facetPool.Stats()
+}
 
 type txCtxKey struct{}
 
@@ -253,7 +327,10 @@ func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx)
 	if err != nil {
 		return fmt.Errorf("mariadb: begin: %w", err)
 	}
-	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadLimit: db.groupHeadLimit}
+	t := &tx{
+		q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadLimit: db.groupHeadLimit,
+		pool: db.facetPool, facetSem: db.facetSem,
+	}
 
 	// 无论以何种方式离开（正常返回、返回错误、panic、runtime.Goexit），
 	// 只要没提交就必须回滚。
@@ -289,6 +366,9 @@ type querier interface {
 type tx struct {
 	q     querier
 	sqlTx *sql.Tx
+	// pool / facetSem 下传给 modelRepo，供分面分批并行使用（见 search.go）。
+	pool     *sql.DB
+	facetSem chan struct{}
 
 	identities *identityRepo
 	sessions   *sessionRepo
@@ -314,7 +394,10 @@ var _ app.Tx = (*tx)(nil)
 func (t *tx) Identities() app.IdentityRepo { return &identityRepo{q: t.q} }
 func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
 func (t *tx) Models() app.ModelRepo {
-	return &modelRepo{q: t.q, noGroupHead: t.noGroupHead, groupHeadLimit: t.groupHeadLimit}
+	return &modelRepo{
+		q: t.q, noGroupHead: t.noGroupHead, groupHeadLimit: t.groupHeadLimit,
+		pool: t.pool, facetSem: t.facetSem,
+	}
 }
 func (t *tx) Groups() app.GroupRepo       { return &groupRepo{q: t.q} }
 func (t *tx) Revisions() app.RevisionRepo { return &revisionRepo{q: t.q} }

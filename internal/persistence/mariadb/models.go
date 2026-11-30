@@ -2,6 +2,7 @@ package mariadb
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -18,6 +19,11 @@ import (
 type modelRepo struct {
 	q           querier
 	noGroupHead bool
+	// pool / facetSem 只给分面分批并行用（见 search.go 的 FacetCountsForModels）：
+	// pool 是连接池（并行批走独立连接），facetSem 是全库共享的并发上限。
+	// 两者为 nil 时（例如用例里直接构造的 &modelRepo{q: rec}）退化为串行。
+	pool     *sql.DB
+	facetSem chan struct{}
 	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ defaultGroupHeadCorrectionLimit）。
 	// 来自 DB.SetGroupHeadLimit（wire 读 YMM_GROUP_HEAD_LIMIT），见 correctionLimit()。
 	groupHeadLimit int

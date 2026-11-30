@@ -94,23 +94,15 @@ func BenchmarkFacetOnlyRebuild20k(b *testing.B) {
 		}
 		return out
 	}
-	// 单遍分面：按 app.FacetCountBatch 分批在库里聚合，Go 侧只合并（与 app.facetsFor 同形）。
+	// 单遍分面：一次调用把整份代表 id 交给适配器（切批与跨批相加在里面），与 app.facetsFor 同形。
 	facetOnePass := func(ids []domain.ModelID) domain.Facets {
 		var out domain.Facets
 		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-			batches := make([][]domain.FacetCount, 0, (len(ids)+app.FacetCountBatch-1)/app.FacetCountBatch)
-			for start := 0; start < len(ids); start += app.FacetCountBatch {
-				end := start + app.FacetCountBatch
-				if end > len(ids) {
-					end = len(ids)
-				}
-				part, err := tx.Models().FacetCountsForModels(ctx, ids[start:end])
-				if err != nil {
-					return err
-				}
-				batches = append(batches, part)
+			counts, err := tx.Models().FacetCountsForModels(ctx, ids)
+			if err != nil {
+				return err
 			}
-			out = app.MergeFacetCounts(batches)
+			out = app.MergeFacetCounts([][]domain.FacetCount{counts})
 			return nil
 		}); err != nil {
 			b.Fatalf("单遍分面: %v", err)
@@ -167,8 +159,8 @@ func BenchmarkFacetOnlyRebuild20k(b *testing.B) {
 	b.Run("分面_改后_单批聚合SQL", func(b *testing.B) {
 		b.ReportAllocs()
 		batch := ids
-		if len(batch) > app.FacetCountBatch {
-			batch = batch[:app.FacetCountBatch]
+		if len(batch) > facetChunk {
+			batch = batch[:facetChunk]
 		}
 		for i := 0; i < b.N; i++ {
 			if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {

@@ -50,26 +50,18 @@ func facetCountsViaOnePass(t *testing.T, db *DB, vis domain.VisibilityFilter, sp
 	return got, want, ids
 }
 
-// facetCountBatches 复刻应用层的分批口径（app.facetsFor 的循环）：
-// 按 app.FacetCountBatch 切分代表 id，逐批调用 FacetCountsForModels。
+// facetCountBatches 复刻应用层的调用口径（app.facetsFor）：
+// **一次**调用 FacetCountsForModels 传整份代表 id —— 分批已经下沉到适配器内部
+// （见 ports.go 的契约），用例再切一遍就成了"用例按 A 切、实现按 B 切"。
 //
-// 为什么用例要复刻这一段而不是调 app 的私有函数：适配器层没有 App 实例（会成环），
-// 而"批大小"是 app 导出的常量——用例与实现共用同一个值，就不会出现"用例按 1000 切、
-// 实现按别的切"这种没被测过的组合。
+// 返回 [][]domain.FacetCount 只是为了让调用点保持 MergeFacetCounts 的形状不变
+// （合并一个元素与合并多批走同一条代码路径）。
 func facetCountBatches(ctx context.Context, tx app.Tx, ids []domain.ModelID) ([][]domain.FacetCount, error) {
-	batches := make([][]domain.FacetCount, 0, (len(ids)+app.FacetCountBatch-1)/app.FacetCountBatch)
-	for start := 0; start < len(ids); start += app.FacetCountBatch {
-		end := start + app.FacetCountBatch
-		if end > len(ids) {
-			end = len(ids)
-		}
-		part, err := tx.Models().FacetCountsForModels(ctx, ids[start:end])
-		if err != nil {
-			return nil, err
-		}
-		batches = append(batches, part)
+	part, err := tx.Models().FacetCountsForModels(ctx, ids)
+	if err != nil {
+		return nil, err
 	}
-	return batches, nil
+	return [][]domain.FacetCount{part}, nil
 }
 
 // TestFacetCountsMatchFacetsVisible 是 §13.4 的等价性用例（适配器层）：
@@ -269,19 +261,22 @@ func TestFacetCountsForModelsShape(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("FacetCountsForModels: %v", err)
 	}
-	if len(rec.queries) != 1 {
-		t.Fatalf("SQL 条数 = %d, want 1（适配器只发这一批的一条）", len(rec.queries))
+	// 分批已下沉（ports.go）：1500 个 id 按 facetChunk=1000 切成 2 条，一条都不能多。
+	if want := (len(ids) + facetChunk - 1) / facetChunk; len(rec.queries) != want {
+		t.Fatalf("SQL 条数 = %d, want %d（%d 个 id 按 %d 切批，一批一条）",
+			len(rec.queries), want, len(ids), facetChunk)
 	}
-	q := rec.queries[0]
-	if !strings.Contains(q, `mt.model_id IN (`) {
-		t.Fatalf("SQL 形状不对（缺按 model_id 的 IN）:\n%s", q)
-	}
-	if !strings.Contains(q, `GROUP BY mt.tag_id`) {
-		t.Fatalf("SQL 形状不对（缺按标签的 GROUP BY——聚合必须在库里做）:\n%s", q)
-	}
-	for _, forbidden := range []string{`FROM models`, `ORDER BY`, `LIMIT`} {
-		if strings.Contains(q, forbidden) {
-			t.Fatalf("SQL 含 %q（不该扫可见集 / 不该排序 / 不该截断）:\n%s", forbidden, q)
+	for _, q := range rec.queries {
+		if !strings.Contains(q, `mt.model_id IN (`) {
+			t.Fatalf("SQL 形状不对（缺按 model_id 的 IN）:\n%s", q)
+		}
+		if !strings.Contains(q, `GROUP BY mt.tag_id`) {
+			t.Fatalf("SQL 形状不对（缺按标签的 GROUP BY——聚合必须在库里做）:\n%s", q)
+		}
+		for _, forbidden := range []string{`FROM models`, `ORDER BY`, `LIMIT`} {
+			if strings.Contains(q, forbidden) {
+				t.Fatalf("SQL 含 %q（不该扫可见集 / 不该排序 / 不该截断）:\n%s", forbidden, q)
+			}
 		}
 	}
 
@@ -442,8 +437,8 @@ func TestFacetCountsForModelsDoesNotCopyTagRows(t *testing.T) {
 func fetchTagRows(t *testing.T, db *DB, ids []domain.ModelID) map[domain.ModelID][]domain.Tag {
 	t.Helper()
 	out := make(map[domain.ModelID][]domain.Tag, len(ids))
-	for start := 0; start < len(ids); start += app.FacetCountBatch {
-		end := start + app.FacetCountBatch
+	for start := 0; start < len(ids); start += facetChunk {
+		end := start + facetChunk
 		if end > len(ids) {
 			end = len(ids)
 		}

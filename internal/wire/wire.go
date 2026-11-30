@@ -261,6 +261,12 @@ func GroupHeadEnabled() bool { return envFlagDefaultOn("YMM_GROUP_HEAD") }
 // 一个手误不该让服务起不来，也不该把物化静默关掉。
 func GroupHeadLimit() int { return envCount("YMM_GROUP_HEAD_LIMIT") }
 
+// FacetParallelism 返回分面分批的并发上限（`YMM_FACET_PARALLEL`）。
+//
+// 未设置/非法/非正一律返回 0（交给适配器回落默认 4）——与 GroupHeadLimit 同一裁决。
+// 设成 1 等于关掉并行（与旧版逐字节相同，用于对照与排障）。
+func FacetParallelism() int { return envCount("YMM_FACET_PARALLEL") }
+
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
 	if opts.Backend() == "" {
@@ -690,6 +696,8 @@ func openStore(opts Options) (Store, error) {
 		// 物化组头（设计稿 §14.2）：默认开启；YMM_GROUP_HEAD=0 退回现算收敛。
 		db.SetGroupHead(GroupHeadEnabled())
 		db.SetGroupHeadLimit(GroupHeadLimit())
+		// 分面分批并行（YMM_FACET_PARALLEL，默认 4）：写后重建的分面段是最大单项。
+		db.SetFacetParallelism(FacetParallelism())
 		return db, nil
 	case BackendSQLite:
 		db, err := sqlite.Open(opts.SQLitePath)

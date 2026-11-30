@@ -2057,12 +2057,14 @@ func TestMergeFacetCountsSumsAcrossBatches(t *testing.T) {
 	}
 }
 
-// TestFacetsOnePassAcrossMultipleBatches 是"分批"的端到端用例：
-// 1200 个代表 > FacetCountBatch（1000），于是重建必须发**两批**，且同一个标签跨批出现时
-// 计数相加（bulk 在 1000+200 两批里都有 ⇒ 1200；若覆盖则只剩 200）。
+// TestFacetsOnePassAcrossMultipleBatches 是"跨批相加"的端到端用例：
+// 1200 个代表远超适配器内部的批大小（1000），同一个标签跨批出现时计数必须相加
+// （bulk 在 1000+200 两批里都有 ⇒ 1200；若覆盖则只剩 200）。
 //
-// 为什么需要它（纯函数用例不够）：分批循环本身（切片边界、把每批结果收集起来）只在
-// "超过一批"的数据上才会执行；等价用例的小数据集（4 个代表）永远只有一批。
+// 2026-11-30 起分批**下沉到适配器**（ports.go 契约）：app 层每次重建只调用一次
+// FacetCountsForModels，切批/并行/跨批相加都在适配器里。因此这里断言的是
+// "app 只发一次调用"，跨批相加的正确性由适配器自己的用例（两个后端各一份）钉住——
+// 本用例仍保留 1200 个代表，因为它是"app 不能自己再切一遍"的回归防线。
 func TestFacetsOnePassAcrossMultipleBatches(t *testing.T) {
 	const n = 1200
 	cached, plain := newBulkApps(t, n)
@@ -2075,10 +2077,9 @@ func TestFacetsOnePassAcrossMultipleBatches(t *testing.T) {
 	if !reflect.DeepEqual(single, oracle) {
 		t.Fatalf("跨批单遍分面 != FacetsVisible 分面:\n single = %+v\n oracle = %+v", single, oracle)
 	}
-	wantBatches := (n + FacetCountBatch - 1) / FacetCountBatch
-	if got := cached.models.facetCountsCallCount(); got != wantBatches {
-		t.Fatalf("单遍聚合批次数 = %d, want %d（%d 个代表按 %d 切批）",
-			got, wantBatches, n, FacetCountBatch)
+	if got := cached.models.facetCountsCallCount(); got != 1 {
+		t.Fatalf("单遍聚合调用次数 = %d, want 1（%d 个代表整份交给适配器切批，app 不再自己切）",
+			got, n)
 	}
 	if c := facetCountOf(single.Custom, "tag-bulk"); c != n {
 		t.Fatalf("tag-bulk = %d, want %d（跨批必须相加）", c, n)

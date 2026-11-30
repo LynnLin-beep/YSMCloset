@@ -1081,17 +1081,11 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 	// （旧实现在 300 组形状下报 SecretDraft=43，现算 0）。
 	var batches [][]domain.FacetCount
 	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
-		for start := 0; start < len(ids); start += app.FacetCountBatch {
-			endIdx := start + app.FacetCountBatch
-			if endIdx > len(ids) {
-				endIdx = len(ids)
-			}
-			part, err := atx.Models().FacetCountsForModels(ctx, ids[start:endIdx])
-			if err != nil {
-				return err
-			}
-			batches = append(batches, part)
+		part, err := atx.Models().FacetCountsForModels(ctx, ids)
+		if err != nil {
+			return err
 		}
+		batches = append(batches, part)
 		return nil
 	}); err != nil {
 		t.Fatalf("FacetCountsForModels: %v", err)

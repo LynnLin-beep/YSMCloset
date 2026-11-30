@@ -1010,8 +1010,8 @@ func (a *App) buildCaches(ctx context.Context, tx Tx, vis domain.VisibilityFilte
 // 路径选择（§13.1 有意收窄）：
 //
 //   - **没有分面筛选**（spec.Filters 为空）→ 单遍：代表 id 已经在手（ListRepresentativeIDs
-//     的结果），把它们按 FacetCountBatch 分批交给 FacetCountsForModels **在数据库里**
-//     聚合，Go 侧只做跨批合并 + 排序 + 截断（MergeFacetCounts）。
+//     的结果），整份交给 FacetCountsForModels **在数据库里**聚合（切批与并行在适配器内部，
+//     见 ports.go 的契约），Go 侧只做排序 + 每类截断（MergeFacetCounts）。
 //     关键词不影响这个判断——它只是同一个 WHERE 条件，代表 id 列表里已经体现了。
 //   - **有分面筛选** → 保持 FacetsVisible：每个类型要看"忽略自己"的集合，无法共享一次
 //     扫描；这时硬套单遍只能给出一份错的（或需要多次扫描的）分面。
@@ -1025,48 +1025,31 @@ func (a *App) buildCaches(ctx context.Context, tx Tx, vis domain.VisibilityFilte
 func (a *App) facetsFor(ctx context.Context, tx Tx, vis domain.VisibilityFilter,
 	spec domain.SearchSpec, ids []domain.ModelID) (domain.Facets, error) {
 	if spec.Filters.IsEmpty() {
-		batches := make([][]domain.FacetCount, 0, (len(ids)+FacetCountBatch-1)/FacetCountBatch)
-		var err error
-		for start := 0; start < len(ids); start += FacetCountBatch {
-			end := start + FacetCountBatch
-			if end > len(ids) {
-				end = len(ids)
-			}
-			var part []domain.FacetCount
-			part, err = tx.Models().FacetCountsForModels(ctx, ids[start:end])
-			if err != nil {
-				break
-			}
-			batches = append(batches, part)
+		// 空代表集：一条 SQL 都不发（§13 对空结果的收益）。适配器对空 ids 也返回空，
+		// 但在这里短路能让"空快照"在**调用次数**上也是零，用例可以直接断言这一点。
+		if len(ids) == 0 {
+			// 走 MergeFacetCounts 而不是直接返回零值：它输出的形状（空而非 nil 的切片）
+			// 与 FacetsVisible 的空结果逐字段相同，等价性用例是拿两者做 DeepEqual 的。
+			return MergeFacetCounts(nil), nil
 		}
+		// 分批已经**下沉到适配器**（见 ports.go 的 FacetCountsForModels 契约）：这里传整份
+		// 代表 id，适配器自己切批、并行、跨批相加。调用方再切一遍只会把"批"变成两个
+		// 互相不知道对方的旋钮（旧的 app.FacetCountBatch 就是那个旋钮）。
+		counts, err := tx.Models().FacetCountsForModels(ctx, ids)
 		if err == nil {
-			return MergeFacetCounts(batches), nil
+			return MergeFacetCounts([][]domain.FacetCount{counts}), nil
 		}
 		// 只有缓存重建会走到这里（searchLead / refreshInBackground），而那时 flight 必然
-		// 存在（缓存关闭时整条缓存路径不存在，见 New）；判空是为了让直接调 buildCaches 的
-		// 用例也不必先装配 flight。
+		// 存在（缓存关闭时整条缓存路径不存在，见 New）；判空是为了让直接调 buildCaches
+		// 的用例也不必先装配 flight。
 		if a.flight != nil {
 			a.flight.recordFacetFallback()
 		}
 		a.log.Warn("search: one-pass facet rebuild failed; falling back to facet query",
-			"err", err, "ids", len(ids), "batches", len(batches))
+			"err", err, "ids", len(ids))
 	}
 	return tx.Models().FacetsVisible(ctx, vis, spec)
 }
-
-// FacetCountBatch 是单遍重建时每批交给 FacetCountsForModels 的代表 id 数。
-//
-// 为什么是 1000：
-//   - 绑定参数上限：SQLite 的 SQLITE_MAX_VARIABLE_NUMBER 是 32766，逐版本 50k 库若一条
-//     IN 到底会直接 "too many SQL variables"（整次重建退路，比不做还慢）；
-//   - 往返 vs 临时表：每批的 IN 列表会被物化成临时表再做 1000 次主键范围探测。批太大
-//     （一条 5 万）临时表与语句解析变重，批太小（100）往返与临时表开销占比过高；
-//     20k/10k 组基准库实测（Fix round 1 报告）：批 1000 与批 10000 的分面段总耗时差
-//     在 1–2 ms 内，而批 1000 的单批临时表只有 1000 行、峰值内存更平滑。
-//
-// 导出是为了让适配器对照用例与基准按**同一个**口径切批：批大小一旦写进两处，
-// "用例绿但线上换了批大小"就会变成没人测过的组合。
-const FacetCountBatch = 1000
 
 // MergeFacetCounts 把**若干批**标签计数合并成五类分面（设计稿 §13.2 第 3 步的 Go 侧）。
 //

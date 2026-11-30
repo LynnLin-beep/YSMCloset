@@ -94,24 +94,16 @@ func BenchmarkGroupHeadRebuild50k(b *testing.B) {
 		db.SetGroupHead(true)
 		return ids, counts
 	}
-	// 单遍分面（§13.2）：按 app.FacetCountBatch 分批在库里聚合，Go 侧只合并——与 app 的
-	// searchcache 未命中路径同形。
+	// 单遍分面（§13.2）：一次调用把整份代表 id 交给适配器（切批与跨批相加都在里面，
+	// 见 ports.go 的契约），与 app.searchcache 的未命中路径同形。
 	facetOnePass := func(ids []domain.ModelID) domain.Facets {
 		var out domain.Facets
 		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-			batches := make([][]domain.FacetCount, 0, (len(ids)+app.FacetCountBatch-1)/app.FacetCountBatch)
-			for start := 0; start < len(ids); start += app.FacetCountBatch {
-				end := start + app.FacetCountBatch
-				if end > len(ids) {
-					end = len(ids)
-				}
-				part, err := tx.Models().FacetCountsForModels(ctx, ids[start:end])
-				if err != nil {
-					return err
-				}
-				batches = append(batches, part)
+			counts, err := tx.Models().FacetCountsForModels(ctx, ids)
+			if err != nil {
+				return err
 			}
-			out = app.MergeFacetCounts(batches)
+			out = app.MergeFacetCounts([][]domain.FacetCount{counts})
 			return nil
 		}); err != nil {
 			b.Fatalf("单遍分面: %v", err)
@@ -291,19 +283,11 @@ func BenchmarkGroupHeadRestrictedHeads50k(b *testing.B) {
 	facetOnePass := func(ids []domain.ModelID) domain.Facets {
 		var out domain.Facets
 		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-			batches := make([][]domain.FacetCount, 0, (len(ids)+app.FacetCountBatch-1)/app.FacetCountBatch)
-			for start := 0; start < len(ids); start += app.FacetCountBatch {
-				end := start + app.FacetCountBatch
-				if end > len(ids) {
-					end = len(ids)
-				}
-				part, err := tx.Models().FacetCountsForModels(ctx, ids[start:end])
-				if err != nil {
-					return err
-				}
-				batches = append(batches, part)
+			counts, err := tx.Models().FacetCountsForModels(ctx, ids)
+			if err != nil {
+				return err
 			}
-			out = app.MergeFacetCounts(batches)
+			out = app.MergeFacetCounts([][]domain.FacetCount{counts})
 			return nil
 		}); err != nil {
 			b.Fatalf("单遍分面: %v", err)
