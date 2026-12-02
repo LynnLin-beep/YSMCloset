@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -24,6 +25,8 @@ type modelRepo struct {
 	// 只有测试会把它调小——两阶段（截断 → 放大预算 → 按比例收口）那条路径在 8,192 行
 	// 的门槛上没法用真实数据覆盖，调小之后几行数据就能跑到。
 	smallHCap int
+	// headFallback 指向 DB 上的"退回现算"计数器（nil ⇒ 不计数，用例里的裸 repo）。
+	headFallback *atomic.Int64
 	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50）。
 	// 来自 DB.SetGroupHeadRatio（wire 读 YMM_GROUP_HEAD_RATIO），见 correctionRatioPercent()。
 	groupHeadRatio int

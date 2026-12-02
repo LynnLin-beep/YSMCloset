@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
@@ -39,6 +40,8 @@ type DB struct {
 	noGroupHead bool
 	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50，见 db_grouphead.go）。
 	groupHeadRatio int
+	// headFallback 统计"回退集太大、整条请求退回现算"的次数（见 grouphead.go）。
+	headFallback atomic.Int64
 }
 
 var _ app.Store = (*DB)(nil)
@@ -129,7 +132,8 @@ func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx
 	if err != nil {
 		return fmt.Errorf("sqlite: begin: %w", err)
 	}
-	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadRatio: db.groupHeadRatio}
+	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadRatio: db.groupHeadRatio,
+		headFallback: &db.headFallback}
 
 	// 只要没提交就回滚，无论以何种方式离开（返回、错误、panic、runtime.Goexit）。
 	// 旧写法只在 panic 分支回滚，t.Fatalf（Goexit）会让事务一直开着并占住连接。
@@ -169,6 +173,8 @@ type tx struct {
 	noGroupHead bool
 	// groupHeadRatio 同理：继承 DB 上的比例阈值配置。
 	groupHeadRatio int
+	// headFallback 同理：指向 DB 上的计数器（指针共享，不是拷贝）。
+	headFallback *atomic.Int64
 
 	identities *identityRepo
 	sessions   *sessionRepo
@@ -203,7 +209,8 @@ func (t *tx) Sessions() app.SessionRepo {
 
 func (t *tx) Models() app.ModelRepo {
 	if t.models == nil {
-		t.models = &modelRepo{q: t.q, noGroupHead: t.noGroupHead, groupHeadRatio: t.groupHeadRatio}
+		t.models = &modelRepo{q: t.q, noGroupHead: t.noGroupHead, groupHeadRatio: t.groupHeadRatio,
+			headFallback: t.headFallback}
 	}
 	return t.models
 }

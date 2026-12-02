@@ -394,6 +394,7 @@ func runCacheWatch(ctx context.Context, args []string) error {
 
 	probe := func(label string) (perf.ProbeResult, error) {
 		h0, m0, _, _ := runner.CacheStats()
+		f0 := runner.HeadFallbackCount()
 		t0 := time.Now()
 		res, err := runner.Probe(ctx, c)
 		d := time.Since(t0)
@@ -401,8 +402,10 @@ func runCacheWatch(ctx context.Context, args []string) error {
 		if err != nil {
 			return res, err
 		}
-		fmt.Printf("%-10s total=%-6d facetSum=%-8d items=%-3d 耗时=%7.1fms cache(hits+%d misses+%d)\n",
-			label, res.Total, res.FacetSum, res.Items, float64(d.Microseconds())/1000.0, h1-h0, m1-m0)
+		// groupHeadFallback：+1 表示这次重建退回了现算（物化组头没生效，ADR 0008）。
+		fmt.Printf("%-10s total=%-6d facetSum=%-8d items=%-3d 耗时=%7.1fms cache(hits+%d misses+%d) groupHeadFallback+%d\n",
+			label, res.Total, res.FacetSum, res.Items, float64(d.Microseconds())/1000.0,
+			h1-h0, m1-m0, runner.HeadFallbackCount()-f0)
 		return res, nil
 	}
 

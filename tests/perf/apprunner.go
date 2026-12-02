@@ -211,6 +211,18 @@ func (r *AppRunner) Warmup(ctx context.Context, iterations int) error {
 	return nil
 }
 
+// HeadFallbackCount 返回适配器侧「回退集太大 ⇒ 整条请求退回现算」的累计次数。
+//
+// 这是**压测里看清"物化组头有没有真的生效"**的唯一信号：退回现算是正确但慢 1.6–3 倍的
+// 路径，既不报错也不出现在响应里（ADR 0008）。适配器不支持时返回 0。
+func (r *AppRunner) HeadFallbackCount() int64 {
+	type counter interface{ HeadFallbackCount() int64 }
+	if c, ok := r.Store.(counter); ok {
+		return c.HeadFallbackCount()
+	}
+	return 0
+}
+
 // CacheStats 透出 app 层的缓存计数（hits/misses/evictions/bytes）。
 func (r *AppRunner) CacheStats() (hits, misses, evictions, bytes int64) {
 	if r.App == nil {

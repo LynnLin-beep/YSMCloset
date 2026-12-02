@@ -154,8 +154,12 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 	}
 	if exceeded {
 		// 回退集太大：逐组点查不划算，交给现算路径（结果一样）。
+		// 计数用于把"静默变慢"变成可观测信号（doctor / cachewatch 展示）。
 		// 注意这里是"超过阈值就整条请求回退"，而不是"只处理前 512 个"——
 		// 后者会漏掉组，等于丢行。
+		if r.headFallback != nil {
+			r.headFallback.Add(1)
+		}
 		return nil, 0, false, nil
 	}
 
@@ -406,6 +410,19 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 		groups = append(groups, g)
 	}
 	return groups, byModel, false, truncatedStructural, nil
+}
+
+// HeadFallbackCount 返回"回退集太大、整条请求退回现算"的累计次数。
+//
+// 用途：退回现算是**正确但慢**的路径，触发条件取决于数据形状（受限标签比例、关键词
+// 选择性），既不报错也不出现在响应里。压测与 doctor 读这个计数就能看到
+// "物化组头在这类请求上根本没生效"，而不必靠怀疑再去量一次（ADR 0008 的悬崖就是
+// 这样被发现的，代价是一整轮测量）。
+func (db *DB) HeadFallbackCount() int64 {
+	if db == nil {
+		return 0
+	}
+	return db.headFallback.Load()
 }
 
 // headCount 返回物化组头的行数（= 组数，未分组库上 = 模型数）。

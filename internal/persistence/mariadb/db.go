@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -66,6 +67,13 @@ type DB struct {
 	facetParallel int
 	// facetSem 由 facetParallel 定容，全库共享（见 search.go 的分面并行）。
 	facetSem chan struct{}
+	// headFallback 统计"回退集太大、整条请求退回现算"的次数（见 grouphead.go）。
+	//
+	// 为什么要计数：退回现算是**正确但慢**（1.6–3 倍）的路径，触发条件取决于数据形状
+	// （受限标签比例、关键词选择性），不会报错、也不出现在任何响应里。没有这个计数，
+	// "物化组头在某类库上悄悄失效"只能靠人怀疑然后去量——ADR 0008 的规模悬崖就是
+	// 这样被发现的，代价是一整轮测量。要暴露给运维（doctor）与压测（cachewatch）。
+	headFallback atomic.Int64
 	// facetPool 是**独立**于事务池的分面并行连接池，容量恰好等于 facetParallel。
 	//
 	// 为什么必须独立（不是"从主池借"）：并行批在调用方**持有事务**时发出。若与事务
@@ -334,7 +342,8 @@ func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx)
 	}
 	t := &tx{
 		q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadRatio: db.groupHeadRatio,
-		pool: db.facetPool, facetSem: db.facetSem,
+		headFallback: &db.headFallback,
+		pool:         db.facetPool, facetSem: db.facetSem,
 	}
 
 	// 无论以何种方式离开（正常返回、返回错误、panic、runtime.Goexit），
@@ -392,6 +401,8 @@ type tx struct {
 	noGroupHead bool
 	// groupHeadRatio 同理：继承 DB 上的比例阈值配置。
 	groupHeadRatio int
+	// headFallback 同理：指向 DB 上的计数器（指针共享，不是拷贝）。
+	headFallback *atomic.Int64
 }
 
 var _ app.Tx = (*tx)(nil)
@@ -401,7 +412,8 @@ func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
 func (t *tx) Models() app.ModelRepo {
 	return &modelRepo{
 		q: t.q, noGroupHead: t.noGroupHead, groupHeadRatio: t.groupHeadRatio,
-		pool: t.pool, facetSem: t.facetSem,
+		headFallback: t.headFallback,
+		pool:         t.pool, facetSem: t.facetSem,
 	}
 }
 func (t *tx) Groups() app.GroupRepo       { return &groupRepo{q: t.q} }
