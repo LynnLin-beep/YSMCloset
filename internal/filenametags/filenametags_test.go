@@ -283,9 +283,9 @@ func TestTokenFromTagName(t *testing.T) {
 		{"  初音   未来  ", "初音-未来"}, // 首尾空白 + 连续空白
 		{"AA", "aa"},             // casefold
 		{"ＭＩＫＵ", "miku"},         // NFKC 全角
-		{"a-b", "a-b"},     // 已经是词元形式：幂等
-		{"a_b", "a-b"},     // 分隔符被归一成 '-'：否则写进文件名后会被 Parse 劈成两个词元
-		{"aa.bb", "aa.bb"}, // 点不是分隔符，保留
+		{"a-b", "a-b"},           // 已经是词元形式：幂等
+		{"a_b", "a-b"},           // 分隔符被归一成 '-'：否则写进文件名后会被 Parse 劈成两个词元
+		{"aa.bb", "aa.bb"},       // 点不是分隔符，保留
 	}
 	for _, c := range cases {
 		got, err := TokenFromTagName(p, c.tagName)
