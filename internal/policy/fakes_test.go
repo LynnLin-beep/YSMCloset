@@ -179,6 +179,13 @@ func (r *fakePolicyRepo) Set(context.Context, domain.TagID, []domain.GroupID, ti
 	panic("unused")
 }
 
+// SetIfMatch 与 Set 一样在本包里"不该被用到"：策略**写入**的语义（条件写、412）由
+// internal/app 与两个适配器的用例覆盖。显式 panic 而不是静默成功，避免"用例偷偷用了
+// 写入端口却看不出语义对不对"。
+func (r *fakePolicyRepo) SetIfMatch(context.Context, domain.TagID, []domain.GroupID, *int64, time.Time) (bool, error) {
+	panic("unused")
+}
+
 func (r *fakePolicyRepo) Delete(context.Context, domain.TagID) error { panic("unused") }
 
 func (r *fakePolicyRepo) allQueries() int {
