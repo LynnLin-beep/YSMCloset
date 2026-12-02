@@ -639,10 +639,13 @@ func TestPackageDownloadManyEmptyFilesRespectsLimit(t *testing.T) {
 	e.assertTmpEmpty(t, "0 字节文件堆拒绝后")
 }
 
-// TestPackageDownloadHeadDoesNotAudit 断言 HEAD 只是探活：
-// 200 + 正确的 Content-Length / 附件头，但**不写** model.package_download 审计；
-// 随后的 GET 才写一条（审计记的是"有人取走了包"）。
-func TestPackageDownloadHeadDoesNotAudit(t *testing.T) {
+// TestPackageDownloadHeadIsRejected 断言 HEAD 被显式拒绝（405 + Allow: GET）。
+//
+// 历史：HEAD 曾经"放行但不写审计"——因为 Go 1.22+ 的 GET 路由同时匹配 HEAD，
+// 它会**完整打包**（大目录 = 数十秒 CPU + 一份临时 zip，随后响应体被丢弃），
+// 却刻意跳过 model.package_download 审计。两者合起来就是"零痕迹地反复消耗
+// CPU/临时盘"，事后无法追责。现在 HEAD 不走打包路径，也不写审计；GET 照常写。
+func TestPackageDownloadHeadIsRejected(t *testing.T) {
 	e := newDownloadEnv(t, true, 0)
 	e.seedAdmin(t)
 	admin := e.login("admin", "admin-password-123")
@@ -656,19 +659,17 @@ func TestPackageDownloadHeadDoesNotAudit(t *testing.T) {
 	path := "/api/v1/models/" + string(modelID) + "/package"
 
 	head := admin.Do(http.MethodHead, path, nil)
-	head.mustStatus(t, http.StatusOK, "HEAD 探活")
-	if got := head.Header.Get("Content-Length"); got != itoa(int64(len(payload))) {
-		t.Fatalf("HEAD Content-Length=%q want %d", got, len(payload))
+	head.mustStatus(t, http.StatusMethodNotAllowed, "HEAD 应被拒绝")
+	if allow := head.Header.Get("Allow"); allow != http.MethodGet {
+		t.Fatalf("Allow=%q want GET", allow)
 	}
-	if cd := head.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
-		t.Fatalf("HEAD Content-Disposition=%q 需为附件", cd)
-	}
-	if len(head.Body) != 0 {
-		t.Fatalf("HEAD 不应有响应体，实际 %d 字节", len(head.Body))
-	}
+	// 注意：HEAD 的响应体按 HTTP 语义被丢弃（net/http 不发 body），所以这里只能断言
+	// 状态码与 Allow 头——想看 METHOD_NOT_ALLOWED 的 JSON 形状请用 GET/POST 打同一路径。
+	// 被拒绝的请求不该碰审计，也不该留下临时 zip。
 	if details := e.auditDetails(t, "model.package_download"); len(details) != 0 {
 		t.Fatalf("HEAD 不应写下载审计，实际 %v", details)
 	}
+	e.assertTmpEmpty(t, "HEAD 拒绝后")
 
 	get := admin.Do(http.MethodGet, path, nil)
 	get.mustStatus(t, http.StatusOK, "GET 取件")

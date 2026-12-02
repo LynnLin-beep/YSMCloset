@@ -68,25 +68,6 @@ const (
 	packageSizeCheckEvery = 64
 )
 
-// packageProbeKey 是"这次取包只是探活（HEAD）"的上下文标记类型。
-type packageProbeKey struct{}
-
-// WithPackageProbe 标记"这次取包只是探活（HEAD），不是取件"。
-//
-// 为什么用上下文而不是给 Service.OpenPackage 加参数：Service 是冻结契约（T8 签名），
-// 而"是否记审计"是实现细节。语义上 HEAD 与 GET 走完全相同的守卫与打包，
-// 只是不写 model.package_download —— 审计记的是"有人取走了包"，
-// 探活会污染追责记录（也给了刷审计表的办法）。
-func WithPackageProbe(ctx context.Context) context.Context {
-	return context.WithValue(ctx, packageProbeKey{}, true)
-}
-
-// packageProbe 报告本次调用是否只是探活。
-func packageProbe(ctx context.Context) bool {
-	v, _ := ctx.Value(packageProbeKey{}).(bool)
-	return v
-}
-
 // errUnsafePackagePath 表示来源 rel_path 或包内条目通不过路径守卫。
 //
 // 只在本文件内使用：对外一律收敛成 domain.ErrNotFound（不可见=不存在，
@@ -134,15 +115,15 @@ func (a *App) OpenPackage(ctx context.Context, p domain.Principal, modelID domai
 
 	// 审计在返回流之前落库：写入失败时响应还没开始，客户端拿到 500，
 	// 而不是"包已经下载成功但审计里没有记录"这种无法追责的状态。
-	// HEAD 探活（app.WithPackageProbe）跳过审计：那不是"取走了包"。
-	if !packageProbe(ctx) {
-		detail := packageAuditDetail(target.version, stream.Size)
-		if err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
-			return a.audit(ctx, tx, p, auditPackageDownload, "model", string(modelID), detail)
-		}); err != nil {
-			_ = stream.Reader.Close()
-			return nil, err
-		}
+	//
+	// HEAD 不再走到这里（路由只声明 GET，见 httpapi/download.go）：旧实现让 HEAD
+	// 完整打包却跳过这条审计，"数十秒 CPU + 一份临时 zip + 零审计记录"连痕迹都没有。
+	detail := packageAuditDetail(target.version, stream.Size)
+	if err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		return a.audit(ctx, tx, p, auditPackageDownload, "model", string(modelID), detail)
+	}); err != nil {
+		_ = stream.Reader.Close()
+		return nil, err
 	}
 	return stream, nil
 }

@@ -643,36 +643,6 @@ func TestWindowsIllegalPackageNames(t *testing.T) {
 	}
 }
 
-// TestPackageProbeSkipsAudit 断言 HEAD 探活不写下载审计（审计记的是"取走了包"）。
-func TestPackageProbeSkipsAudit(t *testing.T) {
-	f := newDownloadFixture(t)
-	if err := os.RemoveAll(filepath.Join(f.dir, "pkg")); err != nil {
-		t.Fatalf("rm dir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(f.dir, "pkg"), []byte("payload"), 0o644); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-
-	stream, err := f.ta.OpenPackage(WithPackageProbe(context.Background()), userRegular, f.model)
-	if err != nil {
-		t.Fatalf("OpenPackage(probe): %v", err)
-	}
-	_ = stream.Reader.Close()
-	if got := f.ta.audit.actions(); len(got) != 0 {
-		t.Fatalf("探活不应写审计，实际 %v", got)
-	}
-
-	// 同样的请求不带探活标记时必须写审计（对照组）。
-	stream, err = f.ta.OpenPackage(context.Background(), userRegular, f.model)
-	if err != nil {
-		t.Fatalf("OpenPackage: %v", err)
-	}
-	_ = stream.Reader.Close()
-	if got := f.ta.audit.actions(); len(got) != 1 || got[0] != auditPackageDownload {
-		t.Fatalf("取件应写一条 %s 审计，实际 %v", auditPackageDownload, got)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // fix round 3：panic 清理（m7）、名字口径 parity（m2）、条目数上限文案（m3）
 // ---------------------------------------------------------------------------
