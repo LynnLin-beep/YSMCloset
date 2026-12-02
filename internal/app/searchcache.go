@@ -34,7 +34,14 @@ import (
 
 // 缓存的默认参数（设计稿 §10.3、§11.1）。
 const (
-	// defaultCacheTTL 是兜底有效期：代次漏 bump 的路径最多偏旧 30 s。
+	// defaultCacheTTL 是兜底有效期：**同步**重建的间隔。开 SWR 时同一个键还能继续被服务
+	// 到 TTL×StaleMaxFactor（默认 30 s × 5 = 150 s），见 staleMaxOf。
+	//
+	// 口径要说准（这里曾经写过"最多偏旧 30 s"，少算了 SWR）：代次 bump 才是唯一可靠的
+	// 失效手段，"漏 bump 就最多偏旧 TTL"这句话对**未开 SWR** 成立，对默认配置不成立。
+	// 因此可见性相关的每条写路径都必须 bump 代次（scanner 的 missing 转换、models 的
+	// SetState/PatchMetadata 都在事务内 bump，两个后端各有用例钉住），TTL 只兜住
+	// "代次没变但内容变了"的那类无害陈旧。
 	defaultCacheTTL = 30 * time.Second
 	// defaultCacheEntries 是分面/总数 LRU 的条数上限（512 条键，够覆盖"几十个筛选组合 × 若干组集合"）。
 	defaultCacheEntries = 512

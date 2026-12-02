@@ -163,38 +163,56 @@ func TestMergeGroupDuplicateVersionConflict(t *testing.T) {
 	}
 }
 
-// TestMergeGroupHiddenDuplicateVersionIsGenericConflict 锁定"重复版本号"校验不能当预言机用。
+// TestMergeGroupDuplicateVersionResponsesAreIndistinguishable 锁定"重复版本号"校验不能当预言机用。
 //
-// 为什么：全量组员里可能有不被当前主体看见的版本。如果它也用专用哨兵，编辑者只要
-// 尝试并入一个版本号并收到 409 DUPLICATE_VERSION，就能确认"某个我看不见的成员占了
-// 这个版本号"——这是一条 ACL 侧信道。裁决：只与不可见成员重复 → 通用 ErrConflict
-// （对外 409 CONFLICT），既拒绝写入，也不透露是哪个标签冲突。
-func TestMergeGroupHiddenDuplicateVersionIsGenericConflict(t *testing.T) {
-	ta, miku, _ := seedTwoGroups(t)
-	// miku 组里加一个**不可见**成员，版本号 2.0；把要并入的 rin 2.0 改成同一个号。
-	ta.models.add(&fakeModel{
+// 历史（这次改掉的那一版）：只与**不可见**成员重复回通用 ErrConflict，与可见成员重复回
+// ErrDuplicateVersion，注释称这样"不透露隐藏成员存在"。但它自己就是泄漏——
+// 两种响应一比，编辑者对任意标签都能确认"组里有个我看不见的成员正好用它"，
+// 而且是精确的 1 bit，不需要任何猜测。
+//
+// 现在的裁决：三条出口（与可见成员重复 / 只与不可见成员重复 / 与本次一并并入的成员重复）
+// 全部回同一个哨兵、同一句错误串，错误串里也不含版本号。
+//
+// 残留推断（有意接受）：拒绝本身说明"这个号被某个成员占着"——把唯一性建在全量组员上
+// 就必然如此（见 rejectDuplicateVersionLabels 的注释）。
+func TestMergeGroupDuplicateVersionResponsesAreIndistinguishable(t *testing.T) {
+	// 形状 A：只与**不可见**成员重复（真正的隐藏成员 2.0）。
+	taHidden, mikuHidden, _ := seedTwoGroups(t)
+	taHidden.models.add(&fakeModel{
 		id: "mdl-miku-hidden", displayName: "Miku 2.0 (hidden)", state: domain.ModelPublished,
 		versionLabel: "2.0", versionSort: versionSort(2, 0, 0),
-		updatedAt: fixedNow, rowVersion: 1, groupID: miku,
+		updatedAt: fixedNow, rowVersion: 1, groupID: mikuHidden,
 		restricted: true, allowedGroups: []domain.GroupID{"grp-other"},
 	})
-	ta.models.byID["mdl-rin-20"].versionLabel = "2.0"
+	taHidden.models.byID["mdl-rin-20"].versionLabel = "2.0"
+	errHidden := taHidden.MergeGroup(t.Context(), userEditor, mikuHidden, []domain.ModelID{"mdl-rin-20"})
 
-	err := ta.MergeGroup(t.Context(), userEditor, miku, []domain.ModelID{"mdl-rin-20"})
-	if !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("err = %v, want domain.ErrConflict", err)
+	// 形状 B（对照组）：与**可见**成员重复（组内的 1.0）。
+	taVisible, mikuVisible, _ := seedTwoGroups(t)
+	taVisible.models.byID["mdl-rin-20"].versionLabel = "1.0"
+	errVisible := taVisible.MergeGroup(t.Context(), userEditor, mikuVisible, []domain.ModelID{"mdl-rin-20"})
+
+	if !errors.Is(errHidden, domain.ErrDuplicateVersion) {
+		t.Fatalf("隐藏成员重复 err = %v, want domain.ErrDuplicateVersion", errHidden)
 	}
-	if errors.Is(err, domain.ErrDuplicateVersion) {
-		t.Fatalf("err = %v；只与不可见成员重复时不得返回 DUPLICATE_VERSION（会泄露隐藏成员用了哪个版本号）", err)
+	if !errors.Is(errVisible, domain.ErrDuplicateVersion) {
+		t.Fatalf("可见成员重复 err = %v, want domain.ErrDuplicateVersion", errVisible)
 	}
-	if strings.Contains(err.Error(), "2.0") {
-		t.Fatalf("错误串泄露了版本号: %q", err.Error())
+	// 关键断言：两种形状的响应必须**一模一样**，否则"不同 = 隐藏成员存在"。
+	if errHidden.Error() != errVisible.Error() {
+		t.Fatalf("两种重复的响应可区分，等于泄露隐藏成员是否占用了该版本号：\n  hidden:  %q\n  visible: %q",
+			errHidden.Error(), errVisible.Error())
 	}
-	if len(ta.groups.assigns) != 0 {
-		t.Fatalf("冲突时不得写库: %v", ta.groups.assigns)
+	if strings.Contains(errHidden.Error(), "2.0") || strings.Contains(errVisible.Error(), "1.0") {
+		t.Fatalf("错误串泄露了版本号: %q / %q", errHidden.Error(), errVisible.Error())
 	}
-	if _, ok := ta.audit.find("group.merge"); ok {
-		t.Fatalf("冲突时不得写审计: %v", ta.audit.actions())
+	for name, ta := range map[string]*testApp{"hidden": taHidden, "visible": taVisible} {
+		if len(ta.groups.assigns) != 0 {
+			t.Fatalf("%s: 冲突时不得写库: %v", name, ta.groups.assigns)
+		}
+		if _, ok := ta.audit.find("group.merge"); ok {
+			t.Fatalf("%s: 冲突时不得写审计: %v", name, ta.audit.actions())
+		}
 	}
 }
 

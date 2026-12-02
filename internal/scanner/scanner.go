@@ -230,7 +230,10 @@ func (s *Scanner) write(ctx context.Context, rootID domain.RootID, inv inventory
 		// 逐来源的新增/变化在这里只登记并入队 ingest，**不** bump 目录代次：
 		// 一次对账可能有 50k 个候选，ingest 随后要逐个来源发布；若在发布路径上
 		// 逐条 BumpCatalog，settings 的同一行会被 50k 次 UPDATE 打成热点。
-		// 逐来源发布依赖缓存 TTL 兜底（≤30s），不在此处 bump（设计稿 §10.4）。
+		// 逐来源**新增/变化**不在这里 bump：ingest 随后对每个来源落 state 变更
+		// （SetState 在事务内 bump 目录代次），所以真正改变可见集的那一步自带失效。
+		// 这里若也 bump，一次 50k 候选的对账会在同一个 settings 行上做 50k 次 UPDATE，
+		// 而锁被外层事务整笔持有（设计稿 §10.4）。
 		for _, cand := range inv.candidates {
 			prev, seen := index[cand.relPath]
 			switch {

@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -826,9 +827,12 @@ func TestVersioning(t *testing.T) {
 //
 // 现场：目标组有 1.0/1.9/1.10 三个版本，其中 1.0 被受限标签挡住（对当前主体不可见）。
 // 另一个组的模型（别模型 1.0/1.9）要并进来：
-//   - 1.9 与**可见**成员重复 → 409 DUPLICATE_VERSION（UX 不变：先改版本号再并）；
-//   - 1.0 只与**不可见**成员重复 → 409 CONFLICT，响应体不得出现该版本号，
-//     否则编辑者可以靠"并入试探"确认隐藏成员占了哪个版本号。
+//   - 1.9 与**可见**成员重复；
+//   - 1.0 只与**不可见**成员重复。
+//
+// 两次响应必须**完全一致**（同 409、同 code、同 body），且都不含版本号。
+// 旧实现让隐藏重复回通用 CONFLICT、可见重复回 DUPLICATE_VERSION——两码一比就是
+// "组里有个我看不见的成员占了这个号"的精确 1 bit，注释说的"不透露"其实正是泄漏。
 //
 // 两种冲突都必须不写库：成员数与 group.merge 审计都不变。
 func TestVersioningMergeDuplicateVersionLabels(t *testing.T) {
@@ -873,21 +877,27 @@ func TestVersioningMergeDuplicateVersionLabels(t *testing.T) {
 			map[string]any{"modelIds": []domain.ModelID{modelID}})
 	}
 
-	// 隐藏重复：只与不可见成员重复 → 通用 CONFLICT，不透露是哪个标签。
-	r := mergeOne(incoming["1.0"])
-	r.mustStatus(t, http.StatusConflict, "并入与隐藏成员重复的版本号")
-	if code := apiErrorCode(t, r); code != "CONFLICT" {
-		t.Fatalf("隐藏重复 code=%q want CONFLICT（body=%s）", code, truncate(r.Body))
+	// 隐藏重复：只与不可见成员重复。
+	hidden := mergeOne(incoming["1.0"])
+	hidden.mustStatus(t, http.StatusConflict, "并入与隐藏成员重复的版本号")
+	if code := apiErrorCode(t, hidden); code != "DUPLICATE_VERSION" {
+		t.Fatalf("隐藏重复 code=%q want DUPLICATE_VERSION（body=%s）", code, truncate(hidden.Body))
 	}
-	if bytes.Contains(r.Body, []byte("1.0")) {
-		t.Fatalf("409 响应体泄露了隐藏成员的版本号：%s", truncate(r.Body))
+	if bytes.Contains(hidden.Body, []byte("1.0")) {
+		t.Fatalf("409 响应体泄露了隐藏成员的版本号：%s", truncate(hidden.Body))
 	}
 
-	// 可见重复：保留专用码，前端处置仍是"先改版本号再并"。
-	r = mergeOne(incoming["1.9"])
-	r.mustStatus(t, http.StatusConflict, "并入与可见成员重复的版本号")
-	if code := apiErrorCode(t, r); code != "DUPLICATE_VERSION" {
-		t.Fatalf("可见重复 code=%q want DUPLICATE_VERSION（body=%s）", code, truncate(r.Body))
+	// 可见重复：同一条出口。
+	visible := mergeOne(incoming["1.9"])
+	visible.mustStatus(t, http.StatusConflict, "并入与可见成员重复的版本号")
+	if code := apiErrorCode(t, visible); code != "DUPLICATE_VERSION" {
+		t.Fatalf("可见重复 code=%q want DUPLICATE_VERSION（body=%s）", code, truncate(visible.Body))
+	}
+
+	// 最强形式：两种形状的响应体必须逐字节相同（只差 requestId 的话也算可区分，
+	// 所以按去掉 requestId 后的 JSON 比较）。
+	if a, b := errorBodyWithoutRequestID(t, hidden), errorBodyWithoutRequestID(t, visible); a != b {
+		t.Fatalf("两种重复的响应可区分，等于泄露隐藏成员是否占用了该版本号：\n  hidden:  %s\n  visible: %s", a, b)
 	}
 
 	// 两种冲突都没有写库：成员数不变，也没有 group.merge 审计。
@@ -1016,4 +1026,22 @@ func rfc5987Name(t *testing.T, cd string) string {
 		t.Fatalf("Content-Disposition=%q 的 filename* 不是合法的百分号编码：%v", cd, err)
 	}
 	return decoded
+}
+
+// errorBodyWithoutRequestID 返回去掉 requestId 后的错误体 JSON（用于比较两种响应是否可区分）。
+//
+// 为什么要去掉 requestId：它每次请求都不同，直接比原串永远不等；而"除 requestId 之外
+// 完全一致"正是"不可区分"的定义。
+func errorBodyWithoutRequestID(t *testing.T, r resp) string {
+	t.Helper()
+	var body map[string]any
+	if err := json.Unmarshal(r.Body, &body); err != nil {
+		t.Fatalf("decode error body %q: %v", truncate(r.Body), err)
+	}
+	delete(body, "requestId")
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("re-encode error body: %v", err)
+	}
+	return string(raw)
 }

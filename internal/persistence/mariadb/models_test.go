@@ -565,3 +565,44 @@ func TestForeignKeyCascades(t *testing.T) {
 		}
 	}
 }
+
+// TestStateChangesBumpCatalogEpoch 钉住「改变可见集的写入必须递增目录代次」。
+//
+// 为什么值得单独一条：检索的分面/总数缓存键里含 catalogEpoch，只有写路径 bump 才会失效。
+// 漏一条路径的后果**不是报错**，而是"分面徽标与总数偏旧一整个缓存周期"——刚被审走
+// （published → pending）的模型还会被算进计数，属于计数侧信道；而审核流转正是最容易被
+// 忽略的那条（ingest 逐来源发布时只改状态）。
+//
+// 这条断言把"ingest 置 pending 会不会 bump"从注释里的假设变成可回归的事实。
+func TestStateChangesBumpCatalogEpoch(t *testing.T) {
+	db := openTestDB(t)
+	seedModel(t, db, "mdl-epoch", "epoch", domain.ModelPublished)
+
+	var before, after int64
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		_, catalog, err := tx.Settings().Epochs(ctx)
+		before = catalog
+		return err
+	}); err != nil {
+		t.Fatalf("read epochs: %v", err)
+	}
+
+	// published → pending：模型对所有人不再可见（审核流转的形状）。
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		return tx.Models().SetState(ctx, "mdl-epoch", domain.ModelPendingReview, nil, nil, testNow)
+	}); err != nil {
+		t.Fatalf("SetState: %v", err)
+	}
+
+	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+		_, catalog, err := tx.Settings().Epochs(ctx)
+		after = catalog
+		return err
+	}); err != nil {
+		t.Fatalf("read epochs: %v", err)
+	}
+	if after == before {
+		t.Fatalf("SetState 没有递增目录代次（%d → %d）：分面/总数缓存不会失效，"+
+			"看不见的模型会被继续算进计数", before, after)
+	}
+}
