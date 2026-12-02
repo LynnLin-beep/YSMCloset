@@ -14,9 +14,14 @@ func reviewETag(id domain.RevisionID, version int64) string {
 	return fmt.Sprintf(`"r-%s-%d"`, id, version)
 }
 
-// waitUntil 轮询条件直到成立或超时（10 秒）。
+// waitUntil 轮询条件直到成立或超时（30 秒）。
+//
+// 为什么是 30 s 而不是 10 s：这是**上限**不是期望值。`go test ./...` 会并行跑各个包，
+// 而本包里的作业（扫描 → ingest → 解码）会和 internal/persistence/mariadb 的几百个用例
+// 抢同一台 4 vCPU 机器与同一个 MariaDB 实例。实测在满载时一次合法作业能超过 10 s，
+// 于是出现"单跑 0.7 s 通过、全量跑 19 s 超时"的假红——这类 flake 会让人开始忽略 CI。
 func waitUntil(cond func() bool) bool {
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
