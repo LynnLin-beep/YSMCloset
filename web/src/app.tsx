@@ -7,6 +7,7 @@ import { AuditPage } from './pages/AuditPage';
 import { DetailPage } from './pages/DetailPage';
 import { LoginPage } from './pages/LoginPage';
 import { ReviewPage } from './pages/ReviewPage';
+import { RootsPage } from './pages/RootsPage';
 import { SearchPage } from './pages/SearchPage';
 import { TagPolicyPage } from './pages/TagPolicyPage';
 
@@ -14,6 +15,7 @@ type Route =
   | { readonly name: 'search' }
   | { readonly name: 'detail'; readonly modelId: string }
   | { readonly name: 'review' }
+  | { readonly name: 'roots' }
   | { readonly name: 'accounts' }
   | { readonly name: 'tags' }
   | { readonly name: 'audit' };
@@ -21,6 +23,8 @@ type Route =
 const NAV: ReadonlyArray<{ readonly name: Route['name']; readonly label: string; readonly admin: boolean }> = [
   { name: 'search', label: '检索', admin: false },
   { name: 'review', label: '审核队列', admin: true },
+  // 来源目录是入库的唯一入口（`ymm scan` 也要求根已登记），排在其他管理页前面。
+  { name: 'roots', label: '来源目录', admin: true },
   { name: 'accounts', label: '账户与组', admin: true },
   { name: 'tags', label: '标签策略', admin: true },
   { name: 'audit', label: '审计', admin: true },
@@ -134,12 +138,17 @@ export function App(): ReactNode {
       </header>
 
       <main className="app-main">
-        {route.name === 'search' ? (
+        {/*
+          检索页**常驻**挂载（不随路由卸载）：从详情返回时关键词、分面选择与已加载的多页
+          都还在原处。卸载重建会把这套上下文一起丢掉——用户筛到第 4 页、点开一个模型看
+          十秒、点"返回检索"就回到空白页，是这套界面里最伤人的一次性摩擦。
+        */}
+        <div hidden={route.name !== 'search'}>
           <SearchPage
             onOpenModel={(modelId) => setRoute({ name: 'detail', modelId })}
             onSessionExpired={handleSessionExpired}
           />
-        ) : null}
+        </div>
         {route.name === 'detail' ? (
           <DetailPage
             modelId={route.modelId}
@@ -150,6 +159,7 @@ export function App(): ReactNode {
           />
         ) : null}
         {route.name === 'review' ? <ReviewPage onSessionExpired={handleSessionExpired} /> : null}
+        {route.name === 'roots' ? <RootsPage onSessionExpired={handleSessionExpired} /> : null}
         {route.name === 'accounts' ? <AccountsPage onSessionExpired={handleSessionExpired} /> : null}
         {route.name === 'tags' ? <TagPolicyPage onSessionExpired={handleSessionExpired} /> : null}
         {route.name === 'audit' ? <AuditPage onSessionExpired={handleSessionExpired} /> : null}

@@ -35,6 +35,8 @@ export type ReviewDecision = components['schemas']['ReviewDecision'];
 export type User = components['schemas']['User'];
 export type Group = components['schemas']['Group'];
 export type TagPolicy = components['schemas']['TagPolicy'];
+export type FilenameSyncReport = components['schemas']['FilenameSyncReport'];
+export type FilenameSyncEntry = components['schemas']['FilenameSyncEntry'];
 export type PolicyImpact = components['schemas']['PolicyImpact'];
 export type AuditEvent = components['schemas']['AuditEvent'];
 export type Root = components['schemas']['Root'];
@@ -334,8 +336,39 @@ export const api = {
     return request<Root[]>('GET', '/admin/roots');
   },
 
-  async createRoot(path: string, label: string): Promise<Root> {
-    return request<Root>('POST', '/admin/roots', { body: { path, label } });
+  /**
+   * 新增根目录。
+   *
+   * 路径是**服务端**文件系统上的路径，这里不提供路径浏览器（规范 §7.2）：写入任何
+   * 用户可控路径都会把"管理员权限"变成"任意目录读取"。
+   */
+  async createRoot(path: string, label: string, trusted = false): Promise<Root> {
+    return request<Root>('POST', '/admin/roots', { body: { path, label, trusted } });
+  },
+
+  /**
+   * 变更根目录的三个开关（可信 / 文件名同步 / 下载）。
+   *
+   * 至少给一个字段；每个字段各自写一条审计（`root.trust` / `root.filename_tags` /
+   * `root.download_enabled`）。`filenameTags` 打开后本管理器会**重命名**该根下的文件。
+   */
+  async patchRoot(
+    id: string,
+    patch: { readonly trusted?: boolean; readonly filenameTags?: boolean; readonly downloadEnabled?: boolean },
+  ): Promise<void> {
+    await request<void>('PATCH', `/admin/roots/${encodeURIComponent(id)}`, { body: patch });
+  },
+
+  /**
+   * 文件名 ↔ 自定义标签同步。
+   *
+   * `apply=false` 是预演（不改文件）；真正的改动必须显式 `apply=true`——这是唯一会
+   * 修改用户原始资产的入口。
+   */
+  async syncFilenames(rootId: string, apply: boolean): Promise<FilenameSyncReport> {
+    return request<FilenameSyncReport>('POST', `/admin/roots/${encodeURIComponent(rootId)}/filename-sync`, {
+      body: { apply },
+    });
   },
 
   async scanRoot(id: string): Promise<{ jobId: string }> {

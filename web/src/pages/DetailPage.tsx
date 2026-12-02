@@ -7,7 +7,6 @@ import {
   ErrorBanner,
   Loading,
   StateBadge,
-  TagChips,
   describeError,
   formatTime,
 } from '../components/ui';
@@ -26,6 +25,7 @@ import {
   shouldWriteBackSavedDetail,
   type DetailScope,
 } from '../features/detail/versions';
+import { MetadataEditor } from '../features/detail/MetadataEditor';
 import { ModelViewer } from '../viewer/ModelViewer';
 
 export interface DetailPageProps {
@@ -404,10 +404,13 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
             )}
           </section>
 
-          <section className="panel">
-            <h2>标签</h2>
-            <TagChips tags={detail.tags} />
-          </section>
+          <MetadataEditor
+            detail={detail}
+            role={role}
+            onSaved={(next) => setDetail(next)}
+            onConflict={() => setReload((value) => value + 1)}
+            onSessionExpired={onSessionExpired}
+          />
 
           <section className="panel">
             <h2>来源与格式</h2>

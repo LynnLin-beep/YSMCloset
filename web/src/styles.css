@@ -1001,3 +1001,30 @@ legend {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* 批量打标：复选框在卡片按钮外面（按钮里嵌 input 既不合规也点不到）。 */
+.model-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.model-select {
+  margin-top: 1rem;
+  width: 1rem;
+  height: 1rem;
+  flex: 0 0 auto;
+}
+
+.model-row .model-card {
+  flex: 1 1 auto;
+}
+
+.bulk-bar {
+  border-color: var(--accent, #4a7);
+}
+
+.chip-pending {
+  border-style: dashed;
+  opacity: 0.85;
+}

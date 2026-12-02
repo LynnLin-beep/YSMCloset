@@ -101,7 +101,9 @@ function Harness({ initialModelId, role = 'editor' }: { initialModelId: string; 
 }
 
 const heading = (name: string) => screen.findByRole('heading', { level: 1, name });
-const notesBox = () => screen.getByRole('textbox') as HTMLTextAreaElement;
+// 备注框必须**按标签**取：详情页现在还有"显示名"和"添加标签"两个文本输入，
+// 用 getByRole('textbox') 会命中多个元素（元数据编辑器是后加的）。
+const notesBox = () => screen.getByLabelText(/版本备注/) as HTMLTextAreaElement;
 const switchTo = (label: string) => fireEvent.click(screen.getByRole('button', { name: new RegExp(`^${label}`) }));
 
 beforeEach(() => {

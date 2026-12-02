@@ -2,6 +2,8 @@ import { useCallback, useEffect, useReducer, useRef, useState, type FormEvent, t
 
 import { ApiError, api, isApiError } from '../api/client';
 import { CapabilityBadges, Empty, ErrorBanner, Loading, TagChips, formatTime } from '../components/ui';
+import { BulkTagBar } from '../features/search/BulkTagBar';
+import { toggleAllVisible, toggleSelection } from '../features/search/selection';
 import { versionCountLabel } from '../features/detail/versions';
 import {
   TAG_TYPES,
@@ -42,6 +44,11 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
   const [state, dispatch] = useReducer(searchReducer, undefined, initialSearchState);
   const [keyword, setKeyword] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
+  // 批量打标的选择：模型 ID → **选中那一刻**的 rowVersion（提交时原样回传）。
+  // 名字带 bulk 前缀：本文件里 `selected` 已经是"分面选择"，两者不能混。
+  const [bulkSelected, setBulkSelected] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const [bulkNotice, setBulkNotice] = useState<string | null>(null);
+  const [showBulk, setShowBulk] = useState(false);
   const requestSeq = useRef(0);
   const filterKey = JSON.stringify([state.q, state.selection]);
 
@@ -61,6 +68,9 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
     const seq = requestSeq.current + 1;
     requestSeq.current = seq;
     const controller = new AbortController();
+    // 过滤条件变了：已选中的行可能根本不在新结果里，留着会让"应用到选中"改到看不见的行。
+    setBulkSelected(new Map());
+    setBulkNotice(null);
     dispatch({ type: 'loadStart', append: false });
     api
       .search({ q: state.q, selection: state.selection, limit: PAGE_SIZE, signal: controller.signal })
@@ -241,7 +251,50 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
                 ? '加载中…'
                 : `${state.items.length} 个已加载${state.totalEstimate !== null ? ` / 约 ${state.totalEstimate} 个` : ''}`}
             </span>
+            {state.items.length > 0 ? (
+              <label className="inline">
+                <input
+                  type="checkbox"
+                  checked={state.items.length > 0 && state.items.every((item) => bulkSelected.has(item.id))}
+                  onChange={() =>
+                    setBulkSelected((current) =>
+                      toggleAllVisible(
+                        current,
+                        state.items.map((item) => ({ id: item.id, rowVersion: item.rowVersion })),
+                      ),
+                    )
+                  }
+                />
+                全选本页
+              </label>
+            ) : null}
+            <button type="button" className="link" onClick={() => setShowBulk((value) => !value)}>
+              {showBulk ? '收起批量打标' : '批量打标…'}
+            </button>
           </header>
+
+          {bulkNotice ? (
+            <p className="banner banner-ok" role="status">
+              {bulkNotice}
+            </p>
+          ) : null}
+
+          {showBulk ? (
+            <BulkTagBar
+              selected={bulkSelected}
+              onApplied={(updated) => {
+                setBulkNotice(`已更新 ${updated} 个模型（列表已刷新）。`);
+                setBulkSelected(new Map());
+                setReloadNonce((value) => value + 1);
+              }}
+              onClear={() => setBulkSelected(new Map())}
+              onSessionExpired={onSessionExpired}
+              onConflict={() => {
+                setBulkSelected(new Map());
+                setReloadNonce((value) => value + 1);
+              }}
+            />
+          ) : null}
 
           {state.status === 'loading' && state.items.length === 0 ? <Loading /> : null}
           {state.status !== 'loading' && state.items.length === 0 && !state.error ? (
@@ -254,7 +307,18 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
               const versionBadge = versionCountLabel(model.versionCount);
               const notes = model.notes?.trim() ?? '';
               return (
-                <li key={model.id}>
+                <li key={model.id} className="model-row">
+                  {/* 复选框必须在卡片按钮**外面**：按钮里嵌 input 既不合规也点不到。 */}
+                  <input
+                    type="checkbox"
+                    className="model-select"
+                    aria-label={`选择 ${model.displayName || model.id}`}
+                    checked={bulkSelected.has(model.id)}
+                    onChange={() => {
+                      setBulkNotice(null);
+                      setBulkSelected((current) => toggleSelection(current, model.id, model.rowVersion));
+                    }}
+                  />
                   <button type="button" className="model-card" onClick={() => onOpenModel(model.id)}>
                     <div className="model-card-head">
                       <h3>{model.displayName || '（未命名模型）'}</h3>
