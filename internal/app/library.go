@@ -73,7 +73,7 @@ func (a *App) Search(ctx context.Context, p domain.Principal, req SearchRequest)
 		if err != nil {
 			return err
 		}
-		out = SearchResult{AppliedLimit: limit}
+		out = SearchResult{}
 		if res.res == nil {
 			return nil
 		}

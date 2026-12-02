@@ -145,10 +145,14 @@ type SearchRequest struct {
 	Ungrouped bool `json:"ungrouped"`
 }
 
-// SearchResult 在领域结果外补充解析后的查询回显。
+// SearchResult 是领域检索结果在用例层的别名。
+//
+// 它曾经多一个 `AppliedLimit`（"解析后的 limit 回显"），但 httpapi 组装响应时用的是
+// 内嵌的 domain.SearchResult，那个字段**从来没有**被序列化过：契约（SearchPage）里没有
+// `limit`，前端也从不读它。留着一个"看起来像契约、实际不在响应里"的字段，只会让下一个人
+// 以为客户端拿得到解析后的 limit。要回显就正式改契约，不要留幽灵字段。
 type SearchResult struct {
 	domain.SearchResult
-	AppliedLimit int `json:"limit"`
 }
 
 // PatchRequest 是可编辑普通字段；受控标签（限制标签、年龄分级）不在此处。

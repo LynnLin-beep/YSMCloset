@@ -19,7 +19,7 @@ func TestSearchParsesFiltersAndLimit(t *testing.T) {
 	svc.principalFn = allowPrincipal(testAdmin())
 	svc.searchFn = func(_ context.Context, p domain.Principal, req app.SearchRequest) (*app.SearchResult, error) {
 		got, gotPrincipal = req, p
-		res := &app.SearchResult{AppliedLimit: req.Limit}
+		res := &app.SearchResult{}
 		res.Items = []domain.ModelSummary{}
 		res.PolicyEpoch = p.PolicyEpoch
 		return res, nil
@@ -85,7 +85,7 @@ func TestSearchDefaultLimitAndBounds(t *testing.T) {
 	var gotLimit int
 	svc.searchFn = func(_ context.Context, _ domain.Principal, req app.SearchRequest) (*app.SearchResult, error) {
 		gotLimit = req.Limit
-		res := &app.SearchResult{AppliedLimit: req.Limit}
+		res := &app.SearchResult{}
 		res.Items = []domain.ModelSummary{}
 		return res, nil
 	}
@@ -420,7 +420,7 @@ func TestSearchGroupedFalseSetsUngrouped(t *testing.T) {
 			svc.principalFn = allowPrincipal(testAdmin())
 			svc.searchFn = func(_ context.Context, _ domain.Principal, req app.SearchRequest) (*app.SearchResult, error) {
 				got = req.Ungrouped
-				res := &app.SearchResult{AppliedLimit: req.Limit}
+				res := &app.SearchResult{}
 				res.Items = []domain.ModelSummary{}
 				return res, nil
 			}

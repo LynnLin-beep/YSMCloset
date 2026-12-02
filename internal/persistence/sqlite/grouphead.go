@@ -207,7 +207,12 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 
 	// total 用**计数**而不是 len(rows)：rows 可能被 limit 截断（快照上限 / 一页）。
 	// total = 头总数 − 落在 H 里且头匹配的组数 + H 里找到代表的组数。
-	total := len(rows)
+	//
+	// needTotal=false（SkipTotal，缓存命中路径）时返回 0，与现算路径**逐字段一致**：
+	// 旧实现这里返回 len(rows)（可能是 limit+1），于是同一个请求在
+	// "物化组头 vs YMM_GROUP_HEAD=0" 两侧会看到 51 与 0 两种 TotalEstimate——
+	// 一个既不是总数、又随开关跳变的值，只会误导日志与指标。
+	total := 0
 	if needTotal {
 		var err error
 		total, err = r.countGroupHeads(ctx, corrections, len(corrected))

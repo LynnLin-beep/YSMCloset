@@ -1475,3 +1475,42 @@ func TestFacetsVisibleIssuesNoListQuery(t *testing.T) {
 		t.Fatalf("发了 %d 条按 updated_at 排序, want 0（顺序来自快照）", got)
 	}
 }
+
+// TestSkipTotalEstimateIsZeroOnBothPaths 钉住两条读路径对 SkipTotal 的一致口径。
+//
+// SkipTotal 的语义是"不要付计数的代价"（缓存命中路径自己带总数）。旧实现在物化组头
+// 路径上把 len(rows)（可能等于 limit+1）当 total 返回，而现算路径返回 0 —— 同一个请求
+// 在 YMM_GROUP_HEAD 开关两侧会看到 51 与 0 两种 TotalEstimate，既不是总数、又会随开关
+// 跳变，只会误导日志与指标。
+func TestSkipTotalEstimateIsZeroOnBothPaths(t *testing.T) {
+	db := openTestDB(t)
+	seedSyntheticGroups(t, db, 2, 2, 0, "")
+	vis := domain.VisibilityFilter{UserID: "skip-total-viewer", Role: domain.RoleViewer,
+		PolicyEpoch: 1, CatalogEpoch: 1}
+	spec := domain.SearchSpec{SkipTotal: true, SkipFacets: true}
+
+	search := func() *domain.SearchResult {
+		var out *domain.SearchResult
+		if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
+			var err error
+			out, err = tx.Models().SearchVisible(ctx, vis, spec)
+			return err
+		}); err != nil {
+			t.Fatalf("SearchVisible: %v", err)
+		}
+		return out
+	}
+
+	fast := search()
+	if fast.TotalEstimate != 0 {
+		t.Fatalf("物化组头路径 TotalEstimate=%d, want 0（SkipTotal 时不该返回页大小冒充总数）",
+			fast.TotalEstimate)
+	}
+
+	// 对照：关掉物化组头走现算，同一个请求必须给出同一个 total。
+	db.SetGroupHead(false)
+	collapsed := search()
+	if collapsed.TotalEstimate != fast.TotalEstimate {
+		t.Fatalf("两条路径口径不一致：物化=%d 现算=%d", fast.TotalEstimate, collapsed.TotalEstimate)
+	}
+}
