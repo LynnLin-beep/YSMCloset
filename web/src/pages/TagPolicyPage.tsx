@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 
-import { ApiError, api, type Group, type PolicyImpact, type Tag, type TagPolicy } from '../api/client';
+import { ApiError, api, policyETag, type Group, type PolicyImpact, type Tag, type TagPolicy } from '../api/client';
 import { Empty, ErrorBanner, Loading } from '../components/ui';
 import type { TagType } from '../features/search/facets';
 import { TAG_TYPES } from '../features/search/facets';
@@ -24,6 +24,9 @@ export function TagPolicyPage({ onSessionExpired }: TagPolicyPageProps): ReactNo
   const [selectedTag, setSelectedTag] = useState('');
   const [impact, setImpact] = useState<PolicyImpact | null>(null);
   const [allowed, setAllowed] = useState<readonly string[]>([]);
+  // policyVersion 是"我看到的策略版本"：保存时作为 If-Match 回传。
+  // 没有策略行时是 0（＝"我认为还不存在"），与"没带条件"是两回事：别人先建了就会 412。
+  const [policyVersion, setPolicyVersion] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -71,10 +74,12 @@ export function TagPolicyPage({ onSessionExpired }: TagPolicyPageProps): ReactNo
     setNotice(null);
     if (!tagId) {
       setAllowed([]);
+      setPolicyVersion(0);
       return;
     }
     const existing = policies.find((policy) => policy.tagId === tagId);
     setAllowed(existing?.groupIds ?? []);
+    setPolicyVersion(existing?.version ?? 0);
     try {
       const nextImpact = await api.getPolicyImpact(tagId);
       setImpact(nextImpact);
@@ -90,7 +95,8 @@ export function TagPolicyPage({ onSessionExpired }: TagPolicyPageProps): ReactNo
     setNotice(null);
     setError(null);
     try {
-      await api.setTagPolicy(selectedTag, allowed);
+      // 带上 If-Match：这改的是**授权范围**，陈旧页面静默覆盖等于把别人的撤销回滚。
+      await api.setTagPolicy(selectedTag, allowed, policyETag(selectedTag, policyVersion));
       setNotice(
         allowed.length === 0
           ? '已保存：空允许集合，任何人都不可读该标签下的模型。'
@@ -98,6 +104,13 @@ export function TagPolicyPage({ onSessionExpired }: TagPolicyPageProps): ReactNo
       );
       setReload((value) => value + 1);
     } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 412) {
+        // 412 不是错误恢复的失败，而是并发保护生效：刷新后让用户在新版本上重做一次。
+        setNotice(null);
+        setError(new Error('策略已被别人修改（If-Match 不匹配）。已刷到最新策略，请重新确认后再保存。'));
+        setReload((value) => value + 1);
+        return;
+      }
       handleError(cause);
     }
   };

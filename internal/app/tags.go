@@ -145,7 +145,7 @@ func (a *App) PolicyImpact(ctx context.Context, p domain.Principal, tagID domain
 //
 // 空集合表示任何人都不可读（设计稿 §4.1）。变更与代次递增同事务提交，
 // 使旧游标与旧预览订阅立即失效。
-func (a *App) SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expectedVersion int64) error {
+func (a *App) SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expectedVersion *int64) error {
 	if !p.IsAdmin() {
 		return domain.ErrForbidden
 	}
@@ -159,8 +159,13 @@ func (a *App) SetPolicy(ctx context.Context, p domain.Principal, tagID domain.Ta
 				return domain.NewValidation(domain.FieldError{Field: "groupIds", Reason: "unknown group"})
 			}
 		}
-		if err := tx.Policies().Set(ctx, tagID, groupIDs, now); err != nil {
+		applied, err := tx.Policies().SetIfMatch(ctx, tagID, groupIDs, expectedVersion, now)
+		if err != nil {
 			return err
+		}
+		if !applied {
+			// 条件不成立：什么都不写（含审计与代次递增），交给调用方回 412。
+			return domain.ErrPreconditionFailed
 		}
 		if err := a.audit(ctx, tx, p, "policy.set", "tag", string(tagID), "groups="+strconv.Itoa(len(groupIDs))); err != nil {
 			return err

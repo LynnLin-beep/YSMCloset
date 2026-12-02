@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"time"
+
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -8,9 +10,10 @@ import (
 // 本文件集中做 DTO 归一。
 //
 // 领域类型（internal/domain）的 JSON 标签已与 api/openapi.yaml 的 schema 逐字段对齐，
-// 因此响应体直接复用领域类型，只在两处做转换：
+// 因此响应体直接复用领域类型，只在三处做转换：
 //  1. 契约里 required 的数组字段不允许出现 null（Go nil slice 会序列化成 null）；
-//  2. app.Account 的字段类型未导出，只能显式投影。
+//  2. app.Account 的字段类型未导出，只能显式投影；
+//  3. tagPolicyDTO 需要下发 If-Match 用的 version（时间戳经 JSON 往返会被客户端截断）。
 
 // accountDTO 是 GET /me 与登录成功后的 Account（字段类型未导出，须投影）。
 type accountDTO struct {
@@ -86,8 +89,25 @@ func normalizeModelDetail(d *domain.ModelDetail) *domain.ModelDetail {
 	return d
 }
 
-// normalizePolicy 保证 groupIds 是数组（空集合 = 任何人都不可读）。
-func normalizePolicy(p domain.TagPolicy) domain.TagPolicy {
-	p.GroupIDs = nonNil(p.GroupIDs)
-	return p
+// tagPolicyDTO 是 tag_policies 的线上形状。
+//
+// 比 domain.TagPolicy 多一个 version：If-Match 的版本号是**微秒整数**，而 updatedAt 经
+// JSON 往返会被客户端截断（JS Date 只有毫秒精度），直接拿 updatedAt 拼 ETag 会永远 412。
+// 因此版本号必须显式下发，客户端原样回传。
+type tagPolicyDTO struct {
+	TagID     domain.TagID     `json:"tagId"`
+	GroupIDs  []domain.GroupID `json:"groupIds"`
+	UpdatedAt time.Time        `json:"updatedAt"`
+	// Version 是 If-Match 用的版本号（updated_at 的微秒值）；0 表示"策略还不存在"。
+	Version int64 `json:"version"`
+}
+
+// policyDTO 把领域模型转成线上形状（groupIds 保证是数组：空集合 = 任何人都不可读）。
+func policyDTO(p domain.TagPolicy) tagPolicyDTO {
+	return tagPolicyDTO{
+		TagID:     p.TagID,
+		GroupIDs:  nonNil(p.GroupIDs),
+		UpdatedAt: p.UpdatedAt,
+		Version:   p.UpdatedAt.UnixMicro(),
+	}
 }

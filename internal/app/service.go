@@ -90,7 +90,11 @@ type Service interface {
 	Policies(ctx context.Context, p domain.Principal) ([]domain.TagPolicy, error)
 	// PolicyImpact 在改策略前展示受影响模型数（只统计调用方有权读取的部分）。
 	PolicyImpact(ctx context.Context, p domain.Principal, tagID domain.TagID) (*PolicyImpact, error)
-	SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expectedVersion int64) error
+	// SetPolicy 整体替换受限标签的允许组。
+	//
+	// expectedVersion 来自 If-Match：nil = 没带（无条件覆盖），指向 0 = 认为策略还不存在，
+	// 其余 = 期望的当前版本。条件不成立返回 domain.ErrPreconditionFailed（对外 412）。
+	SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expectedVersion *int64) error
 
 	Audit(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error)
 

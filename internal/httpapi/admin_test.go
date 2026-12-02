@@ -326,8 +326,8 @@ func TestAdminTagsPoliciesAudit(t *testing.T) {
 		return &app.PolicyImpact{TagID: tagID, AffectedCount: 4, VisibleToCaller: 2}, nil
 	}
 	var gotPolicyGroups []domain.GroupID
-	var gotPolicyVersion int64
-	svc.setPolicyFn = func(_ context.Context, _ domain.Principal, tagID domain.TagID, groups []domain.GroupID, expected int64) error {
+	var gotPolicyVersion *int64
+	svc.setPolicyFn = func(_ context.Context, _ domain.Principal, tagID domain.TagID, groups []domain.GroupID, expected *int64) error {
 		gotPolicyGroups, gotPolicyVersion = groups, expected
 		return nil
 	}
@@ -378,8 +378,8 @@ func TestAdminTagsPoliciesAudit(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("set policy status = %d (body=%s)", rec.Code, rec.Body.String())
 	}
-	if gotPolicyVersion != 6 || len(gotPolicyGroups) != 2 {
-		t.Errorf("groups=%v version=%d", gotPolicyGroups, gotPolicyVersion)
+	if gotPolicyVersion == nil || *gotPolicyVersion != 6 || len(gotPolicyGroups) != 2 {
+		t.Errorf("groups=%v version=%v", gotPolicyGroups, gotPolicyVersion)
 	}
 
 	rec = serve(h, http.MethodGet, "/api/v1/admin/audit?action=policy.set&objectType=tag&objectId=t9&limit=10", "", sessionCookie("s"))
@@ -423,5 +423,50 @@ func TestPatchRootDownloadEnabled(t *testing.T) {
 	rec = serve(h, http.MethodPatch, "/api/v1/admin/roots/root1", `{}`, authed()...)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("空 body status = %d, want 422 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// TestSetPolicyIfMatchMapping 断言 If-Match 的三种输入到用例层的映射。
+//
+// 这条是"handler 解析了、用例层没用"那类事故的最小防线：412 不出现时，前端与运维
+// 都以为并发写被保护了。三种输入必须可区分：
+//   - 没带 If-Match      ⇒ nil（无条件覆盖）
+//   - 带了版本 0         ⇒ 指向 0（"我认为策略还不存在"，策略已存在时服务端会 412）
+//   - 带了版本 N         ⇒ 指向 N
+//
+// 用例层拒绝（domain.ErrPreconditionFailed）必须映射成 412，而不是 400/500。
+func TestSetPolicyIfMatchMapping(t *testing.T) {
+	svc, h := newAdminHandler(t, httpapi.Config{})
+	var got *int64
+	svc.setPolicyFn = func(_ context.Context, _ domain.Principal, _ domain.TagID,
+		_ []domain.GroupID, expected *int64) error {
+		got = expected
+		return nil
+	}
+
+	if rec := serve(h, http.MethodPut, "/api/v1/admin/tag-policies/t9",
+		`{"groupIds":[]}`, authed()...); rec.Code != http.StatusNoContent {
+		t.Fatalf("无 If-Match 的 PUT status=%d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got != nil {
+		t.Fatalf("无 If-Match 必须传 nil，实际 %d（否则「没带条件」会被当成「期望版本 0」）", *got)
+	}
+
+	opts := append(authed(), header("If-Match", `"p-t9-0"`))
+	if rec := serve(h, http.MethodPut, "/api/v1/admin/tag-policies/t9",
+		`{"groupIds":[]}`, opts...); rec.Code != http.StatusNoContent {
+		t.Fatalf("带 If-Match 的 PUT status=%d (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got == nil || *got != 0 {
+		t.Fatalf("If-Match 版本 0 必须传指向 0 的指针，实际 %v", got)
+	}
+
+	svc.setPolicyFn = func(_ context.Context, _ domain.Principal, _ domain.TagID,
+		_ []domain.GroupID, _ *int64) error {
+		return domain.ErrPreconditionFailed
+	}
+	if rec := serve(h, http.MethodPut, "/api/v1/admin/tag-policies/t9",
+		`{"groupIds":[]}`, authed()...); rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("用例层拒绝时 status=%d want 412", rec.Code)
 	}
 }

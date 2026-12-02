@@ -256,6 +256,17 @@ type PolicyRepo interface {
 	ForTag(ctx context.Context, tagID domain.TagID) (*domain.TagPolicy, error)
 	// Set 用给定组集合整体替换策略；空集合表示任何人都不可读。
 	Set(ctx context.Context, tagID domain.TagID, groupIDs []domain.GroupID, now time.Time) error
+	// SetIfMatch 是带版本条件的整体替换（If-Match 的语义落点）。
+	//
+	// expected == nil 表示调用方没带 If-Match（无条件覆盖）；
+	// expected 指向 0 表示"我认为这条策略还不存在"；其余表示"我认为当前版本是它"。
+	// 返回 applied=false 表示条件不成立（调用方回 412）且**没有写入任何东西**。
+	//
+	// 为什么必须由仓储实现条件写：REPEATABLE READ 下"先读版本再写"挡不住丢失更新——
+	// 两个事务可以读到同一个版本然后都写成功。而这条写路径改的是**授权的允许组**，
+	// 丢失更新的后果是"撤销授权被陈旧客户端静默回滚"（ADR 0010）。
+	SetIfMatch(ctx context.Context, tagID domain.TagID, groupIDs []domain.GroupID,
+		expected *int64, now time.Time) (applied bool, err error)
 	Delete(ctx context.Context, tagID domain.TagID) error
 }
 

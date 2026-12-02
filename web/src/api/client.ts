@@ -421,3 +421,13 @@ export function modelETag(modelId: string, rowVersion: number): string {
 export function reviewETag(revisionId: string, version: number): string {
   return `"r-${revisionId}-${version}"`;
 }
+
+/**
+ * 标签策略的 If-Match：httpapi 使用 `"p-<tagId>-<updatedAt 微秒>"`。
+ *
+ * version=0 表示"我认为这条策略还不存在"——服务端会把它和"没带 If-Match"区分开，
+ * 因此首次创建也受并发保护（别人先建了就会 412）。
+ */
+export function policyETag(tagId: string, version: number): string {
+  return `"p-${tagId}-${version}"`;
+}

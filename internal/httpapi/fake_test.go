@@ -63,7 +63,7 @@ type fakeService struct {
 	mergeTagsFn           func(ctx context.Context, p domain.Principal, from, into domain.TagID) error
 	policiesFn            func(ctx context.Context, p domain.Principal) ([]domain.TagPolicy, error)
 	impactFn              func(ctx context.Context, p domain.Principal, tagID domain.TagID) (*app.PolicyImpact, error)
-	setPolicyFn           func(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expected int64) error
+	setPolicyFn           func(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expected *int64) error
 	auditFn               func(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error)
 
 	// calls 记录最后一次被调用的名义键，用于断言「未授权时不应触达用例」。
@@ -321,7 +321,7 @@ func (f *fakeService) PolicyImpact(ctx context.Context, p domain.Principal, tagI
 	return f.impactFn(ctx, p, tagID)
 }
 
-func (f *fakeService) SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expected int64) error {
+func (f *fakeService) SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expected *int64) error {
 	f.note("SetPolicy")
 	if f.setPolicyFn == nil {
 		return errNotImplemented

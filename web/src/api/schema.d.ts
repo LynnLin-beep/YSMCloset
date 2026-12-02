@@ -1924,6 +1924,7 @@ export interface components {
             tagId: string;
             type: components["schemas"]["TagType"];
             name: string;
+            /** @description 引用该标签的可见模型数；计数口径跟随默认收敛模式，无关键词/分面筛选时与分面一致（同一套可见性 + 归一），可直接用作分面徽标 */
             count: number;
         };
         ModelSummary: {
@@ -2143,6 +2144,8 @@ export interface components {
             groupIds: string[];
             /** Format: date-time */
             updatedAt?: string;
+            /** Format: int64 */
+            version: number;
         };
         PolicyImpact: {
             tagId: string;

@@ -90,6 +90,48 @@ func (r *policyRepo) Set(ctx context.Context, tagID domain.TagID, groupIDs []dom
 		tagID, micro(now)); err != nil {
 		return fmt.Errorf("sqlite: set policy: %w", err)
 	}
+	if err := r.replacePolicyGroups(ctx, tagID, groupIDs); err != nil {
+		return err
+	}
+	return bumpEpoch(ctx, r.q, keyPolicyEpoch)
+}
+
+// SetIfMatch 是 If-Match 的落点：条件成立才整体替换，不成立什么都不写（见端口约定）。
+func (r *policyRepo) SetIfMatch(ctx context.Context, tagID domain.TagID, groupIDs []domain.GroupID,
+	expected *int64, now time.Time) (bool, error) {
+	if expected == nil {
+		return true, r.Set(ctx, tagID, groupIDs, now)
+	}
+	at := micro(now)
+	if *expected == 0 {
+		// 期望"策略行还不存在"：插入，并发插入由主键兜底（撞键 ⇒ 条件不成立）。
+		if _, err := r.q.ExecContext(ctx,
+			`INSERT INTO tag_policies (tag_id, updated_at) VALUES (?, ?)`, tagID, at); err != nil {
+			if isUniqueViolation(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("sqlite: insert policy: %w", err)
+		}
+	} else {
+		// 条件推进版本（MAX(now, updated_at+1) 保证每次成功写入都换版本，见 MariaDB 版注释）。
+		res, err := r.q.ExecContext(ctx,
+			`UPDATE tag_policies SET updated_at = MAX(?, updated_at + 1)
+			  WHERE tag_id = ? AND updated_at = ?`, at, tagID, *expected)
+		if err != nil {
+			return false, fmt.Errorf("sqlite: cas policy version: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			return false, nil
+		}
+	}
+	if err := r.replacePolicyGroups(ctx, tagID, groupIDs); err != nil {
+		return false, err
+	}
+	return true, bumpEpoch(ctx, r.q, keyPolicyEpoch)
+}
+
+// replacePolicyGroups 用给定组集合替换策略成员，不动 tag_policies 行本身。
+func (r *policyRepo) replacePolicyGroups(ctx context.Context, tagID domain.TagID, groupIDs []domain.GroupID) error {
 	if _, err := r.q.ExecContext(ctx, `DELETE FROM tag_policy_groups WHERE tag_id = ?`, tagID); err != nil {
 		return fmt.Errorf("sqlite: clear policy groups: %w", err)
 	}
@@ -100,7 +142,7 @@ func (r *policyRepo) Set(ctx context.Context, tagID domain.TagID, groupIDs []dom
 			return fmt.Errorf("sqlite: add policy group: %w", err)
 		}
 	}
-	return bumpEpoch(ctx, r.q, keyPolicyEpoch)
+	return nil
 }
 
 // Delete 删除策略：该标签从此不受限（需要显式管理员操作并留痕）。

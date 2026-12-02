@@ -387,9 +387,9 @@ func (s *server) policies(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	out := make([]domain.TagPolicy, 0, len(items))
+	out := make([]tagPolicyDTO, 0, len(items))
 	for _, item := range items {
-		out = append(out, normalizePolicy(item))
+		out = append(out, policyDTO(item))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -431,14 +431,16 @@ func (s *server) setPolicy(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, domain.ErrNotFound)
 		return
 	}
-	var expected int64
+	// If-Match 是可选头：没带 = nil（无条件覆盖），带了 = 期望的当前版本。
+	// 两者必须区分：版本 0 是"我认为这条策略还不存在"，与"没带条件"不是一回事。
+	var expected *int64
 	if raw := strings.TrimSpace(r.Header.Get("If-Match")); raw != "" {
 		version, err := parseIfMatch(raw, etagPolicy, string(tagID))
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
-		expected = version
+		expected = &version
 	}
 	var body setPolicyBody
 	if err := s.decodeBody(w, r, &body); err != nil {

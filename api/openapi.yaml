@@ -1282,12 +1282,16 @@ components:
         createdAt: { type: string, format: date-time }
     TagPolicy:
       type: object
-      required: [tagId, groupIds]
+      required: [tagId, groupIds, version]
       additionalProperties: false
       properties:
         tagId: { type: string }
         groupIds: { type: array, items: { type: string } }
         updatedAt: { type: string, format: date-time }
+        # If-Match 用的版本号（updated_at 的微秒值）：客户端必须原样回传。
+        # 为什么不用 updatedAt 代替：JS Date 只有毫秒精度，经 JSON 往返后拼出的 ETag
+        # 永远对不上，于是每次写都 412。
+        version: { type: integer, format: int64 }
     PolicyImpact:
       type: object
       required: [tagId, affectedCount, visibleToCaller]
