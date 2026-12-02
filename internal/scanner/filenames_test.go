@@ -105,7 +105,7 @@ func TestAttachFilenameTagsCreatedNotDoubledByTransactionRetry(t *testing.T) {
 	store := newAttachStore()
 	sc := New(Deps{Store: store})
 
-	created, attached, err := sc.attachFilenameTags(context.Background(), "mdl-1", []string{"cc"}, nil, FileNameSyncPolicy(), true)
+	created, attached, err := sc.attachFilenameTags(context.Background(), "mdl-1", []string{"cc"}, nil, FileNameSyncPolicy(), true, "")
 	if err != nil {
 		t.Fatalf("attachFilenameTags: %v", err)
 	}

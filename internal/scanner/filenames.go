@@ -21,6 +21,7 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/filenametags"
+	"github.com/ysm-model-manager/ymm/internal/modelversion"
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
 
@@ -114,6 +115,20 @@ func (s *Scanner) syncOne(ctx context.Context, root *domain.Root, src domain.Sou
 		entry.Detail = err.Error()
 		return entry, nil
 	}
+	// 版本词元**不是**标签：它是模型的版本号（ADR 0003）。
+	//
+	// 把它当标签会有两个连锁后果（实测形状）：
+	//   1. 自定义分面里出现 "1.0"/"1.9"/"1.10" 这类"标签"，与真正的分类标签混在一起；
+	//   2. 名称按标签排序重建时，"1.0" 作为 ASCII 排在 CJK 之前 → `模型_1.0` 变成
+	//      `1.0_模型`，而 modelversion.Parse 只认**末尾**版本词元 ⇒ 下次扫描解析不出
+	//      版本 ⇒ 组键变化 ⇒ 一个模型的多版本被拆成多个独立模型。
+	// 因此：识别出的末尾版本词元既不建标签、也不参与排序，而是固定留在名称末尾。
+	parsed := modelversion.Parse(modelversion.DefaultPolicy(), base)
+	versionCanon := ""
+	if parsed.HasVersion {
+		// 归一后比较（大小写/全半角/空白不敏感），与 Build/DesiredTokens 同一套口径。
+		versionCanon, _ = filenametags.TokenFromTagName(policy, parsed.VersionLabel)
+	}
 
 	// 1) 读模型与现有标签（只读事务）。
 	var (
@@ -147,7 +162,7 @@ func (s *Scanner) syncOne(ctx context.Context, root *domain.Root, src domain.Sou
 	// 标签变更触发的同步（SyncModel）绝不能走这一步：否则"移除 cc"会先被
 	// 文件名里的 cc 加回来，文件永远改不回 aa_bb（实测自锁）。
 	if fromFilename {
-		created, attached, attachErr := s.attachFilenameTags(ctx, model.ID, name.Stems, tags, policy, apply)
+		created, attached, attachErr := s.attachFilenameTags(ctx, model.ID, name.Stems, tags, policy, apply, versionCanon)
 		if attachErr != nil {
 			return entry, attachErr
 		}
@@ -170,11 +185,22 @@ func (s *Scanner) syncOne(ctx context.Context, root *domain.Root, src domain.Sou
 	}
 	// 3) 标签 → 文件名：按当前 custom 标签重算应有词元，必要时改名。
 	desired := filenametags.DesiredTokens(policy, tags)
+	// 历史遗留的"版本标签"（本修复之前由文件名同步建出来的 "1.0"）不再参与重建：
+	// 它不是分类标签，留在 desired 里会让新名字多出一个重复的版本词元。
+	if versionCanon != "" {
+		kept := desired[:0]
+		for _, tok := range desired {
+			if tok != versionCanon {
+				kept = append(kept, tok)
+			}
+		}
+		desired = kept
+	}
 	if len(desired) == 0 {
 		// 没有自定义标签时不把文件名掏空（否则会把 aa_bb.ysm 变成 .ysm）。
 		return entry, nil
 	}
-	target := joinName(desired, name.Ext)
+	target := joinName(desiredWithVersion(desired, parsed), name.Ext)
 	if target == base {
 		return entry, nil
 	}
@@ -207,7 +233,7 @@ func (s *Scanner) syncOne(ctx context.Context, root *domain.Root, src domain.Sou
 // attachFilenameTags 为文件名词元准备并附加 custom 标签。
 //
 // 返回新建的标签规范名与本次新附加的标签规范名（都已排序）。
-func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID, stems []string, existing []domain.Tag, policy filenametags.Policy, apply bool) ([]string, []string, error) {
+func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID, stems []string, existing []domain.Tag, policy filenametags.Policy, apply bool, skipCanon string) ([]string, []string, error) {
 	if len(stems) == 0 {
 		return nil, nil, nil
 	}
@@ -225,6 +251,10 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 		canonical, convErr := filenametags.TokenFromTagName(policy, stem)
 		if convErr != nil {
 			// 不合规的词元不参与同步（ADR §3），由调用方报告。
+			continue
+		}
+		if skipCanon != "" && canonical == skipCanon {
+			// 末尾版本词元（"1.0"）不是标签，见 syncOne 的注释。
 			continue
 		}
 		key := textnorm.Normalize(canonical)
@@ -361,6 +391,22 @@ func (s *Scanner) renameSource(ctx context.Context, root *domain.Root, src domai
 // joinName 把词元与扩展名拼回文件名。
 func joinName(tokens []string, ext string) string {
 	return strings.Join(tokens, FileNameSyncPolicy().Separator) + ext
+}
+
+// desiredWithVersion 在排好序的词元后面补回末尾版本词元。
+//
+// 为什么单独补：DesiredTokens 只认标签，版本词元不是标签（见 syncOne），但文件名必须
+// 保留它——否则 modelversion.Parse 认不出这是同一模型的哪个版本，版本组会在下次扫描时
+// 解体（`模型_1.0` → `1.0_模型` → 三个版本变三个模型）。
+//
+// 位置固定在**末尾**是因为 Parse 只认末尾的版本词元（"模型_1.0_extra" 不算版本）。
+func desiredWithVersion(desired []string, parsed modelversion.Parsed) []string {
+	if !parsed.HasVersion {
+		return desired
+	}
+	out := make([]string, 0, len(desired)+1)
+	out = append(out, desired...)
+	return append(out, parsed.VersionLabel)
 }
 
 func strPtr(s string) *string { return &s }

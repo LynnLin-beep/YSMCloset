@@ -414,3 +414,91 @@ func listDir(t *testing.T, dir string) []string {
 	}
 	return out
 }
+
+// TestFilenameSyncPreservesVersionGroups 钉住"文件名同步不能吃掉版本组"。
+//
+// 事故形状（两个连锁）：
+//   - attachFilenameTags 把**末尾版本词元**也当自定义标签建出来 ⇒ 自定义分面里出现
+//     "1.0"/"1.9"/"1.10" 这类"标签"；
+//   - 名称按标签排序重建时 ASCII "1.0" 排在 CJK 之前 ⇒ `模型_1.0.ysm` → `1.0_模型.ysm`，
+//     而 modelversion.Parse 只认**末尾**版本词元 ⇒ 下次扫描解析不出组键 ⇒
+//     同一模型的三版本被拆成三个独立模型（用户文件被改名且不可逆）。
+//
+// 断言四件事：文件名不变、没有版本号标签、仍然是一个组两个版本、重扫后依然是。
+func TestFilenameSyncPreservesVersionGroups(t *testing.T) {
+	e := newEnv(t)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+	rating := e.seedTag("all-ages", domain.TagRating)
+
+	root := t.TempDir()
+	for _, label := range []string{"1.0", "1.9"} {
+		// 只有魔数的 .ysm（index-only）：文件名同步不依赖解码，版本分组只依赖文件名。
+		if err := os.WriteFile(filepath.Join(root, "初音未来_"+label+".ysm"),
+			[]byte{'Y', 'S', 'M', '3', 0x00, 0xAA}, 0o644); err != nil {
+			t.Fatalf("write ysm: %v", err)
+		}
+	}
+
+	var created domain.Root
+	admin.Do(http.MethodPost, "/api/v1/admin/roots", map[string]any{"path": root}).
+		mustStatus(t, http.StatusCreated, "create root").Decode(t, &created)
+	e.enableFilenameTags(t, admin, created.ID)
+
+	scan := func(why string) {
+		var accepted struct {
+			JobID domain.JobID `json:"jobId"`
+		}
+		admin.Do(http.MethodPost, "/api/v1/admin/roots/"+string(created.ID)+"/scans", nil).
+			mustStatus(t, http.StatusAccepted, "scan "+why).Decode(t, &accepted)
+		if state := e.waitForJob(admin, string(accepted.JobID)); state != domain.JobSucceeded {
+			t.Fatalf("%s: scan job state=%s", why, state)
+		}
+	}
+	scan("首次")
+	if !waitUntil(func() bool {
+		var items []domain.ReviewItem
+		_ = admin.GetJSON("/api/v1/admin/reviews", &items)
+		return len(items) == 2
+	}) {
+		t.Fatal("ingest 未产出两个版本")
+	}
+	e.approvePending(t, admin, rating)
+
+	// 前置：两个版本已经在同一个组里（否则后面的断言没有意义）。
+	grouped := listModels(t, admin, "?limit=50")
+	if len(grouped) != 1 || grouped[0].VersionCount != 2 {
+		t.Fatalf("前置不成立：期望收敛成 1 条 / 2 个版本，实际 %v", fingerprints(grouped))
+	}
+	groupID := grouped[0].GroupKey
+
+	// 1) 应用同步：文件名必须**不变**（版本词元固定留在末尾，且不建标签）。
+	report := admin.syncFilenames(t, created.ID, true)
+	if report.Renamed != 0 {
+		t.Fatalf("版本命名的文件不该被改名，实际 renamed=%d（%+v）", report.Renamed, report)
+	}
+	for _, label := range []string{"1.0", "1.9"} {
+		if _, err := os.Stat(filepath.Join(root, "初音未来_"+label+".ysm")); err != nil {
+			t.Fatalf("文件名被改动：缺少 初音未来_%s.ysm（现有 %v）", label, listDir(t, root))
+		}
+	}
+	var custom []domain.Tag
+	admin.GetJSON("/api/v1/admin/tags?type=custom", &custom).mustStatus(t, http.StatusOK, "custom tags")
+	for _, tg := range custom {
+		if tg.Name == "1.0" || tg.Name == "1.9" {
+			t.Fatalf("版本号被建成了自定义标签：%v（版本号是模型的版本，不是分类标签）", tg.Name)
+		}
+	}
+
+	// 2) 重扫：版本组必须还在（这是"改名导致解析不出组键"的回归点）。
+	scan("同步后")
+	if !waitUntil(func() bool {
+		items := listModels(t, admin, "?limit=50")
+		return len(items) == 1 && items[0].VersionCount == 2
+	}) {
+		t.Fatalf("重扫后版本组解体：%v", fingerprints(listModels(t, admin, "?limit=50")))
+	}
+	if got := listModels(t, admin, "?limit=50")[0].GroupKey; got != groupID {
+		t.Fatalf("重扫后组键变了：%q → %q（版本分组依赖稳定的组键）", groupID, got)
+	}
+}
