@@ -12,7 +12,7 @@
  */
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { useState, type ReactNode } from 'react';
+import { useCallback, useState, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiError, type ModelDetail, type ModelVersion } from '../api/client';
@@ -87,15 +87,29 @@ function deferred<T>() {
 }
 
 /** 把 onSelectVersion 接到真实的路由状态上：点版本列表 = 换 modelId 重取详情。 */
-function Harness({ initialModelId, role = 'editor' }: { initialModelId: string; role?: string }): ReactNode {
+function Harness({
+  initialModelId,
+  role = 'editor',
+  policyEpoch,
+}: {
+  initialModelId: string;
+  role?: string;
+  policyEpoch?: number;
+}): ReactNode {
   const [modelId, setModelId] = useState(initialModelId);
+  // 回调必须稳定：`onSessionExpired` 是详情取数 effect 的依赖，内联箭头函数会让每次渲染
+  // 都变成"换了依赖"，于是每次父组件渲染都重打一次数据库（真实 App 里它是 useCallback
+  // 的，这里对齐）。
+  const onBack = useCallback(() => undefined, []);
+  const onSessionExpired = useCallback(() => undefined, []);
   return (
     <DetailPage
       modelId={modelId}
       role={role}
+      policyEpoch={policyEpoch}
       onSelectVersion={setModelId}
-      onBack={() => undefined}
-      onSessionExpired={() => undefined}
+      onBack={onBack}
+      onSessionExpired={onSessionExpired}
     />
   );
 }
@@ -273,5 +287,22 @@ describe('DetailPage 备注草稿', () => {
     await screen.findByText(/服务端备注已更新/);
     // 草稿仍然保留（丢草稿比提示更糟），但用户知道服务端已经变了。
     expect(notesBox().value).toBe('我的草稿');
+  });
+});
+
+// 规范 §4.2：策略代次变化时要释放已加载的资产。详情响应不带代次，所以靠 App 从检索
+// 响应里跟踪后传下来；这里断言"代次一变就重取详情"（viewer 的 key 也随之变化 ⇒ 卸载）。
+describe('策略代次变化', () => {
+  it('代次变化会重取详情（并因此重建 3D 视图）', async () => {
+    mocks.getModel.mockResolvedValue(detailA());
+    const view = render(<Harness initialModelId={VERSION_A} policyEpoch={7} />);
+    await waitFor(() => expect(mocks.getModel).toHaveBeenCalledTimes(1));
+
+    view.rerender(<Harness initialModelId={VERSION_A} policyEpoch={8} />);
+    await waitFor(() => expect(mocks.getModel).toHaveBeenCalledTimes(2));
+    // 代次没变时不该重取（否则每次父组件渲染都要打一次数据库）。
+    view.rerender(<Harness initialModelId={VERSION_A} policyEpoch={8} />);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mocks.getModel).toHaveBeenCalledTimes(2);
   });
 });

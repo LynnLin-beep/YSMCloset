@@ -28,6 +28,13 @@ const FACET_LABELS: Record<TagType, string> = {
 export interface SearchPageProps {
   readonly onOpenModel: (modelId: string) => void;
   readonly onSessionExpired: () => void;
+  /**
+   * 上报本次响应的策略代次（规范 §4.2：代次变化时释放已加载资产）。
+   *
+   * 为什么由检索页上报：它是唯一每个请求都带回 `policyEpoch` 的读路径（详情响应没有）。
+   * App 拿它和账户建立时的代次比，就能发现"我看到的可见集合已经过期"。
+   */
+  readonly onPolicyEpoch?: (epoch: number) => void;
 }
 
 function toSearchError(error: unknown): { code: string; message: string } {
@@ -40,7 +47,7 @@ function toSearchError(error: unknown): { code: string; message: string } {
   return { code: 'UNKNOWN', message: '未知错误' };
 }
 
-export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): ReactNode {
+export function SearchPage({ onOpenModel, onSessionExpired, onPolicyEpoch }: SearchPageProps): ReactNode {
   const [state, dispatch] = useReducer(searchReducer, undefined, initialSearchState);
   const [keyword, setKeyword] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -77,6 +84,7 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
       .then((page) => {
         if (requestSeq.current === seq) {
           dispatch({ type: 'page', page, append: false });
+          onPolicyEpoch?.(page.policyEpoch);
         }
       })
       .catch((error: unknown) => {
@@ -86,8 +94,9 @@ export function SearchPage({ onOpenModel, onSessionExpired }: SearchPageProps): 
         handleFailure(error);
       });
     return () => controller.abort();
-    // filterKey 覆盖关键词与分面；reloadNonce 用于游标失效后重查。
-  }, [filterKey, reloadNonce, handleFailure]);
+    // filterKey 覆盖关键词与分面；reloadNonce 用于游标失效后重查；
+    // onPolicyEpoch 必须由调用方用 useCallback 固定（否则每次渲染都会重查）。
+  }, [filterKey, reloadNonce, handleFailure, onPolicyEpoch]);
 
   const loadMore = (): void => {
     if (!state.nextCursor || state.status !== 'idle') {

@@ -144,9 +144,17 @@ export function ErrorBanner({
   error: unknown;
   onRetry?: () => void;
 }): ReactNode {
+  // 请求 ID 给用户可复制的排障锚点：没有它，运维只能在日志里按时间窗捞。
+  // 只在服务端给了 ID 时显示（网络错误没有）。
+  const requestId = error instanceof ApiError ? error.requestId : '';
   return (
     <div className="banner banner-error" role="alert">
       <span>{describeError(error)}</span>
+      {requestId ? (
+        <span className="muted small">
+          请求 ID <code>{requestId}</code>
+        </span>
+      ) : null}
       {onRetry ? (
         <button type="button" className="link" onClick={onRetry}>
           重试

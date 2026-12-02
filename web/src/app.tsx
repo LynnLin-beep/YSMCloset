@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import { ApiError, api, bootstrapCsrf, type Account } from './api/client';
 import { ErrorBanner, Loading } from './components/ui';
@@ -36,6 +36,11 @@ export function App(): ReactNode {
   const [bootError, setBootError] = useState<unknown>(null);
   const [bootNonce, setBootNonce] = useState(0);
   const [route, setRoute] = useState<Route>({ name: 'search' });
+  // 策略代次：账户建立时拿到一个，检索响应会带回服务端的当前值。
+  // 变化意味着"可见集合可能已经变了"，必须释放已加载的预览资产（规范 §4.2）。
+  const [policyEpoch, setPolicyEpoch] = useState<number | null>(null);
+  const [policyNotice, setPolicyNotice] = useState<string | null>(null);
+  const previousEpoch = useRef<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -64,6 +69,28 @@ export function App(): ReactNode {
       cancelled = true;
     };
   }, [bootNonce]);
+
+  useEffect(() => {
+    if (account !== null) {
+      setPolicyEpoch(account.policyEpoch);
+    }
+  }, [account]);
+
+  useEffect(() => {
+    if (policyEpoch === null) {
+      return;
+    }
+    if (previousEpoch.current !== null && previousEpoch.current !== policyEpoch) {
+      setPolicyNotice(
+        `权限策略已变更（代次 ${previousEpoch.current} → ${policyEpoch}）：正在重新加载视图。` +
+          '已经传输到浏览器的预览数据无法收回。',
+      );
+    }
+    previousEpoch.current = policyEpoch;
+  }, [policyEpoch]);
+
+  // 稳定引用：SearchPage 的取数 effect 依赖它，身份变化会导致每次渲染都重查。
+  const handlePolicyEpoch = useCallback((epoch: number) => setPolicyEpoch(epoch), []);
 
   const handleSessionExpired = useCallback((): void => {
     setAccount(null);
@@ -129,13 +156,22 @@ export function App(): ReactNode {
           </span>
           <span className="muted small">
             {account.groups.length > 0 ? account.groups.map((group) => group.name).join('、') : '无组'} · 策略代次{' '}
-            {account.policyEpoch}
+            {policyEpoch ?? account.policyEpoch}
           </span>
           <button type="button" onClick={() => void logout()}>
             注销
           </button>
         </div>
       </header>
+
+      {policyNotice ? (
+        <div className="banner banner-warn" role="status">
+          <span>{policyNotice}</span>
+          <button type="button" className="link" onClick={() => setPolicyNotice(null)}>
+            知道了
+          </button>
+        </div>
+      ) : null}
 
       <main className="app-main">
         {/*
@@ -147,12 +183,14 @@ export function App(): ReactNode {
           <SearchPage
             onOpenModel={(modelId) => setRoute({ name: 'detail', modelId })}
             onSessionExpired={handleSessionExpired}
+            onPolicyEpoch={handlePolicyEpoch}
           />
         </div>
         {route.name === 'detail' ? (
           <DetailPage
             modelId={route.modelId}
             role={account.user.role}
+            policyEpoch={policyEpoch ?? undefined}
             onSelectVersion={(modelId) => setRoute({ name: 'detail', modelId })}
             onBack={() => setRoute({ name: 'search' })}
             onSessionExpired={handleSessionExpired}

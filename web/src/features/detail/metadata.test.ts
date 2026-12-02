@@ -106,3 +106,6 @@ describe('mergeMetadataResult', () => {
     expect(merged.versions).toHaveLength(1);
   });
 });
+
+// 策略代次变化属于"可见集合可能已变"，由 App/DetailPage 的接线负责（见 DetailPage.test.tsx
+// 的"代次变化会重取详情"用例）；纯逻辑层没有可测的分支，这里只留一句指引避免重复实现。

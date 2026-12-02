@@ -7,6 +7,7 @@ package app
 
 import (
 	"context"
+	"time"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -72,14 +73,27 @@ func (a *App) SyncFilenames(ctx context.Context, p domain.Principal, rootID doma
 	return &report, nil
 }
 
+// syncModelFilenameTimeout 是标签变更后那次改名的独立超时。
+//
+// 为什么给足 5 s：它包含一次数据库事务 + 一次 rename(2)，正常情况下是毫秒级；给足余量是
+// 为了"慢磁盘上也不要半途放弃"——放弃会留下"库里标签已改、文件没改"的偏斜。
+const syncModelFilenameTimeout = 5 * time.Second
+
 // syncModelFilename 在标签变更后尝试同步该模型的文件名。
 //
 // 失败**不影响**已经提交的标签变更：改名是派生动作，失败会写 warning 日志并可由
 // 整根同步（apply）修回来。返回的 entry 供调用方记录/调试。
+//
+// 关键：用 `context.WithoutCancel` 脱离请求上下文。标签变更已经在事务里提交了，此刻
+// 客户端断开（ctx 取消）不该让"改名"这一步半途放弃——那会留下"库里标签已改、文件名没改"
+// 的偏斜，而用户看到的是一致的界面，只有下次同步才会莫名其妙地修回来。
+// 派生动作必须有**自己的**期限，而不是继承一个可能瞬间消失的请求。
 func (a *App) syncModelFilename(ctx context.Context, modelID domain.ModelID) {
 	if a.filenameSync == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), syncModelFilenameTimeout)
+	defer cancel()
 	entry, err := a.filenameSync.SyncModel(ctx, modelID)
 	if err != nil {
 		a.log.WarnContext(ctx, "filename sync after tag change failed", "err", err, "model", modelID)

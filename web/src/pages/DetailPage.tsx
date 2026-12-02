@@ -32,6 +32,13 @@ export interface DetailPageProps {
   readonly modelId: string;
   /** 当前账户角色（来自 `GET /me`）。只用来决定是否显示备注编辑框，不是安全边界。 */
   readonly role: string;
+  /**
+   * 当前策略代次（由 App 从检索响应里跟踪）。
+   *
+   * 变化即意味着"可见集合可能已变"：重新取详情，并**重建 3D 视图**（卸载 = dispose
+   * 纹理与几何，规范 §4.2 要求策略代次变化时释放已加载资产）。
+   */
+  readonly policyEpoch?: number;
   /** 切换版本：把路由换成该版本的 modelId，由既有加载逻辑重取详情与预览。 */
   readonly onSelectVersion: (modelId: string) => void;
   readonly onBack: () => void;
@@ -41,12 +48,21 @@ export interface DetailPageProps {
 /** 备注长度上限：与 OpenAPI 的 `maxLength: 1000` 一致，避免必然失败的提交。 */
 const NOTES_MAX_LENGTH = 1000;
 
-export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionExpired }: DetailPageProps): ReactNode {
+export function DetailPage({
+  modelId,
+  role,
+  policyEpoch,
+  onSelectVersion,
+  onBack,
+  onSessionExpired,
+}: DetailPageProps): ReactNode {
   const [detail, setDetail] = useState<ModelDetail | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [reload, setReload] = useState(0);
 
   // 备注编辑：草稿与服务端值分开存，保存成功才用响应回填（服务端可能裁剪/规整文本）。
+  // 记下"我这次渲染看到的代次"：一旦变了就重取详情并重建 viewer。
+  const [epochSeen, setEpochSeen] = useState<number | null>(null);
   const [notesDraft, setNotesDraft] = useState('');
   const [notesError, setNotesError] = useState<string | null>(null);
   const [notesNotice, setNotesNotice] = useState<string | null>(null);
@@ -165,6 +181,22 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
 
   const downloads = downloadState({ enabled: downloadEnabled, published: detail?.state === 'published' });
   const editable = canEditNotes(role);
+  useEffect(() => {
+    if (policyEpoch === undefined) {
+      return;
+    }
+    if (epochSeen === null) {
+      setEpochSeen(policyEpoch);
+      return;
+    }
+    if (epochSeen !== policyEpoch) {
+      setEpochSeen(policyEpoch);
+      // 代次变了：可见性与版本归属都可能已变，重取详情；viewer 的 key 也随之变化，
+      // 旧视图被卸载（dispose 纹理），不会继续持有撤权前加载的资产。
+      setReload((value) => value + 1);
+    }
+  }, [policyEpoch, epochSeen]);
+
   const notesDirty = detail !== null && notesDraft !== (detail.notes ?? '');
 
   const saveNotes = (event: FormEvent<HTMLFormElement>): void => {
@@ -394,7 +426,12 @@ export function DetailPage({ modelId, role, onSelectVersion, onBack, onSessionEx
           <section className="panel">
             <h2>3D 预览</h2>
             {canPreview && published ? (
-              <ModelViewer modelId={detail.id} revisionId={published.id} channel="library" />
+              <ModelViewer
+                key={`${detail.id}:${published.id}:${epochSeen ?? 0}`}
+                modelId={detail.id}
+                revisionId={published.id}
+                channel="library"
+              />
             ) : (
               <div className="viewer-fallback">
                 <strong>预览不可用</strong>
