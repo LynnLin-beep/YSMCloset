@@ -287,7 +287,27 @@ bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
 - **这不是 CDC**：源库里的 `UPDATE`/`DELETE` 不会被同步；`--since` 只是"把时间点之后新发生的
   审计事件补进去"。需要持续同步请等真正的复制/双写方案，别用这个跑常驻任务。
 
-### 14.3 已知限制（诚实清单）
+### 14.3 `--allow-unmapped`：源库有映射里没有的表/列
+
+正向与反向迁移默认都会先比对源库的真实 schema：**非空的未知表、未知列会让迁移失败**，
+并逐项列出名字。确认那些数据可以丢弃时才加 `--allow-unmapped`，此时会继续，但把丢掉的
+内容写进报告（`Warnings`），CLI 会打印出来。
+
+```bash
+bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --dry-run
+# 若报"源库里有未映射的数据"：先看清单，确认是新版本功能、本版本还没有映射
+bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --allow-unmapped
+```
+
+为什么默认失败：这条守卫是一次真实事故的产物——映射里曾经漏掉 `model_groups` 与
+`models` 的 5 个组内列，迁移"成功"而版本组、版本号、备注、人工归组全部消失，逐表计数校验
+看不出来（它只数映射里的表）。详见
+[ADR 0011](../adr/0011-migration-data-completeness.md)。
+
+物化组头（`is_group_head` / `group_version_count`）**不在**映射里，迁移后由目标侧重算；
+若校验报"物化组头与现算不一致"，说明重算没收敛，迁移会失败而不是带着脏值放行。
+
+### 14.4 已知限制（诚实清单）
 
 | 限制 | 影响 | 规避 |
 |---|---|---|
@@ -298,6 +318,8 @@ bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
 | `--since` 不是 CDC | 源库的 UPDATE/DELETE 不同步 | 只把它当作"补新增审计"工具 |
 | 反向迁移没有检查点 | 中断后要整库重跑 | 回滚是单事务，中断不留半套数据，重跑即可 |
 | 迁移期间不保证在线 | 读取源库时服务仍在写会漏行 | 迁移窗口停写，或迁完再补一次 `--since` |
+| 未映射的表/列默认让迁移失败 | 源库比映射新时要手动确认 | 看清清单后用 `--allow-unmapped`（会进报告） |
+| 迁移 DDL 的"幂等"只按名字比 | 同名不同定义的列/索引不会被修正 | 迁移后跑 `ymm doctor`，必要时手工核对 `information_schema` |
 | 会话默认不迁 | 用户需重新登录 | `--include-sessions`（会恢复旧登录态，慎用） |
 
 ---
