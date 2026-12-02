@@ -183,15 +183,27 @@ func checkChars(s string) error {
 }
 
 // tokenCanon 是词元的规范形式：textnorm.Normalize（NFKC → casefold → 空白折叠）
-// 之后把空格换成 '-'，与 TokenFromTagName 的结果一致，保证"比较"只有一种口径。
+// 之后把空格与**分隔符**都换成 '-'，与 TokenFromTagName 的结果一致，
+// 保证"比较"只有一种口径。
 //
-// 例：`AA` → `aa`；`ＭＩＫＵ` → `miku`；`初音 未来` → `初音-未来`。
-func tokenCanon(s string) string {
+// 为什么连 `_` 也要换掉：`_` 是本包的分隔符（Policy.Separator）。一个叫 `black_rock`
+// 的标签如果原样写进文件名，下次 Parse 会把它切成 `black` + `rock` 两个词元，
+// 于是同步会**再建出两个标签**、名字变成 `black_black_rock_rock`——一个自我复制的
+// 污染循环（没有报告项，reason 仍是 TAGGED/RENAMED）。换成 '-' 后它是**单个**词元，
+// `Parse(Build(x))` 稳定。
+//
+// 例：`AA` → `aa`；`ＭＩＫＵ` → `miku`；`初音 未来` → `初音-未来`；
+// `black_rock` → `black-rock`。
+func tokenCanon(separator, s string) string {
 	n := textnorm.Normalize(s)
 	if n == "" {
 		return ""
 	}
-	return strings.ReplaceAll(n, " ", "-")
+	n = strings.ReplaceAll(n, " ", "-")
+	if separator != "" && separator != "-" {
+		n = strings.ReplaceAll(n, separator, "-")
+	}
+	return n
 }
 
 // Build 由词元与追加标签生成文件名。
@@ -225,14 +237,14 @@ func Build(p Policy, name Name, add []string) (out string, changed bool, err err
 			return "", false, err
 		}
 		tokens = append(tokens, tok)
-		have[tokenCanon(tok)] = struct{}{}
+		have[tokenCanon(p.Separator, tok)] = struct{}{}
 	}
 	// 输入文件名按同一规则重新渲染：这是 changed 的比较基准。
 	original := strings.Join(tokens, p.Separator) + name.Ext
 
 	added := make([]string, 0, len(add))
 	for _, raw := range add {
-		tok := tokenCanon(raw)
+		tok := tokenCanon(p.Separator, raw)
 		if _, ok := have[tok]; ok {
 			continue // 空/重复（含大小写、全半角等价）都不追加
 		}
@@ -264,7 +276,7 @@ func Build(p Policy, name Name, add []string) (out string, changed bool, err err
 // → ErrInvalidName。
 func TokenFromTagName(p Policy, tagName string) (string, error) {
 	p = p.normalized()
-	tok := tokenCanon(tagName)
+	tok := tokenCanon(p.Separator, tagName)
 	if err := validateToken(p, tok); err != nil {
 		return "", err
 	}
@@ -274,7 +286,7 @@ func TokenFromTagName(p Policy, tagName string) (string, error) {
 // TokenEqual 报告两个词元是否等价：归一后比较，大小写/全半角/内部空白不敏感。
 // 任一侧归一后为空 → false（空词元之间不算"等价"，避免把空标签当成命中）。
 func TokenEqual(p Policy, a, b string) bool {
-	ca, cb := tokenCanon(a), tokenCanon(b)
+	ca, cb := tokenCanon(p.Separator, a), tokenCanon(p.Separator, b)
 	if ca == "" || cb == "" {
 		return false
 	}
@@ -326,7 +338,7 @@ func DesiredTokens(p Policy, tags []domain.Tag) []string {
 func MissingTags(p Policy, name Name, tags []domain.Tag) []string {
 	have := make(map[string]struct{}, len(name.Stems))
 	for _, stem := range name.Stems {
-		if c := tokenCanon(stem); c != "" {
+		if c := tokenCanon(p.Separator, stem); c != "" {
 			have[c] = struct{}{}
 		}
 	}

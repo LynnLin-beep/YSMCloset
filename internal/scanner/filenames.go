@@ -237,10 +237,21 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 	if len(stems) == 0 {
 		return nil, nil, nil
 	}
+	// have 用**词元**规范形式做键（不是标签 Canonical 的 textnorm 形式）：
+	// 两者对含分隔符的名字会分叉——标签 `black_rock` 的词元是 `black-rock`，
+	// 若按 textnorm 比较就永远不相等，于是每次同步都给同一个词元**再造一个标签**
+	// （`black_rock` 与 `black-rock` 并存，来回改名）。比较口径必须与写入口径同一个函数。
 	have := map[string]bool{}
 	for _, t := range existing {
-		if t.Type == domain.TagCustom {
-			have[textnorm.Normalize(t.Canonical)] = true
+		if t.Type != domain.TagCustom {
+			continue
+		}
+		src := t.Name
+		if strings.TrimSpace(src) == "" {
+			src = t.Canonical
+		}
+		if tok, err := filenametags.TokenFromTagName(policy, src); err == nil {
+			have[tok] = true
 		}
 	}
 
@@ -257,7 +268,7 @@ func (s *Scanner) attachFilenameTags(ctx context.Context, modelID domain.ModelID
 			// 末尾版本词元（"1.0"）不是标签，见 syncOne 的注释。
 			continue
 		}
-		key := textnorm.Normalize(canonical)
+		key := canonical
 		if tokenSet[key] {
 			continue
 		}

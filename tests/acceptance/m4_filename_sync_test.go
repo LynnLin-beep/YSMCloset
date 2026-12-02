@@ -502,3 +502,96 @@ func TestFilenameSyncPreservesVersionGroups(t *testing.T) {
 		t.Fatalf("重扫后组键变了：%q → %q（版本分组依赖稳定的组键）", groupID, got)
 	}
 }
+
+// TestFilenameSyncTagWithSeparatorStaysOneToken 钉住"标签名里的 `_` 不会自我复制"。
+//
+// 事故形状：标签 `black_rock` 原样写进文件名（`aa_bb_black_rock.ysm`）→ 下次扫描按 `_`
+// 切成 `black` + `rock` 两个词元 → 同步**再建出两个标签**、名字变成
+// `black_black_rock_rock.ysm`。每跑一次多两个词元，是个自我复制的污染循环，
+// 而报告项仍是 TAGGED/RENAMED（看不出异常）。
+//
+// 现行规则：词元的规范形式把分隔符也归一成 '-'，所以 `black_rock` 是一个词元
+// `black-rock`，`Parse(Build(x))` 稳定。
+func TestFilenameSyncTagWithSeparatorStaysOneToken(t *testing.T) {
+	e := newEnv(t)
+	e.seedAdmin(t)
+	admin := e.login("admin", "admin-password-123")
+	rating := e.seedTag("all-ages", domain.TagRating)
+
+	root := t.TempDir()
+	writePlainModelDir(t, filepath.Join(root, "aa_bb"))
+
+	var created domain.Root
+	admin.Do(http.MethodPost, "/api/v1/admin/roots", map[string]any{"path": root}).
+		mustStatus(t, http.StatusCreated, "create root").Decode(t, &created)
+	e.enableFilenameTags(t, admin, created.ID)
+
+	var accepted struct {
+		JobID domain.JobID `json:"jobId"`
+	}
+	admin.Do(http.MethodPost, "/api/v1/admin/roots/"+string(created.ID)+"/scans", nil).
+		mustStatus(t, http.StatusAccepted, "scan").Decode(t, &accepted)
+	if state := e.waitForJob(admin, string(accepted.JobID)); state != domain.JobSucceeded {
+		t.Fatalf("scan job state=%s", state)
+	}
+	// ingest 是扫描之后另起的作业：先等它产出待审条目，否则 approvePending 会空转，
+	// 模型停在 pending（对外不可见），后面的列表断言就会是空数组。
+	if !waitUntil(func() bool {
+		var items []domain.ReviewItem
+		_ = admin.GetJSON("/api/v1/admin/reviews", &items)
+		return len(items) == 1
+	}) {
+		t.Fatal("ingest 未产出待审条目")
+	}
+	e.approvePending(t, admin, rating)
+
+	// 先跑一次整根同步：**只有这一方向**会从文件名补出 aa / bb 两个标签。
+	// （扫描本身不建标签；不做这一步的话，"标签 → 文件名"会把 aa_bb 也一起换掉，
+	// 因为按 ADR 0002 名称就是 custom 标签集合。）
+	first := admin.syncFilenames(t, created.ID, true)
+	if first.Tagged == 0 {
+		t.Fatalf("整根同步应当从文件名补出标签，实际 %+v", first)
+	}
+
+	// 建一个名字里带分隔符的标签，并打到模型上（会触发一次派生改名）。
+	var tag domain.Tag
+	admin.Do(http.MethodPost, "/api/v1/admin/tags", map[string]any{
+		"type": "custom", "name": "black_rock",
+	}).mustStatus(t, http.StatusCreated, "create tag").Decode(t, &tag)
+
+	models := listModels(t, admin, "?limit=50")
+	if len(models) != 1 {
+		t.Fatalf("前置不成立：期望 1 个模型，实际 %v", fingerprints(models))
+	}
+	admin.DoH(http.MethodPatch, "/api/v1/models/"+string(models[0].ID), map[string]any{
+		"addTags": []string{string(tag.ID)},
+	}, map[string]string{"If-Match": `"m-` + string(models[0].ID) + `-` + itoa(models[0].RowVersion) + `"`}).
+		mustStatus(t, http.StatusOK, "patch add tag")
+
+	// 文件名必须只多**一个**词元，而且是 `black-rock`（不是 black 与 rock 两段）。
+	want := "aa_bb_black-rock"
+	if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+		t.Fatalf("期望目录改名为 %s：%v（现有 %v）", want, err, listDir(t, root))
+	}
+
+	// 再跑一次整根同步：必须完全没有改动，也不能冒出 black / rock 两个标签。
+	again := admin.syncFilenames(t, created.ID, true)
+	if again.Tagged != 0 || again.Renamed != 0 {
+		t.Fatalf("二次同步应无改动，实际 tagged=%d renamed=%d（词元被劈开会表现为持续改名）",
+			again.Tagged, again.Renamed)
+	}
+	var custom []domain.Tag
+	admin.GetJSON("/api/v1/admin/tags?type=custom", &custom).mustStatus(t, http.StatusOK, "custom tags")
+	names := map[string]bool{}
+	for _, item := range custom {
+		names[item.Name] = true
+	}
+	for _, bad := range []string{"black", "rock"} {
+		if names[bad] {
+			t.Fatalf("分隔符把标签劈成了 %q（现有 %v）", bad, names)
+		}
+	}
+	if !names["black_rock"] {
+		t.Fatalf("原标签丢了（现有 %v）", names)
+	}
+}

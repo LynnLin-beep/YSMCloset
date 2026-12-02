@@ -283,9 +283,9 @@ func TestTokenFromTagName(t *testing.T) {
 		{"  初音   未来  ", "初音-未来"}, // 首尾空白 + 连续空白
 		{"AA", "aa"},             // casefold
 		{"ＭＩＫＵ", "miku"},         // NFKC 全角
-		{"a-b", "a-b"},           // 已经是词元形式：幂等
-		{"a_b", "a_b"},           // 下划线不是空白，保留
-		{"aa.bb", "aa.bb"},       // 点不是分隔符，保留
+		{"a-b", "a-b"},     // 已经是词元形式：幂等
+		{"a_b", "a-b"},     // 分隔符被归一成 '-'：否则写进文件名后会被 Parse 劈成两个词元
+		{"aa.bb", "aa.bb"}, // 点不是分隔符，保留
 	}
 	for _, c := range cases {
 		got, err := TokenFromTagName(p, c.tagName)
@@ -519,7 +519,7 @@ func TestBuildParseIdempotentTable(t *testing.T) {
 func canonSet(tokens []string) []string {
 	out := make([]string, 0, len(tokens))
 	for _, t := range tokens {
-		if c := tokenCanon(t); c != "" {
+		if c := tokenCanon(DefaultPolicy().Separator, t); c != "" {
 			out = append(out, c)
 		}
 	}
@@ -547,4 +547,61 @@ func isErr(err, target error) bool {
 		e = u.Unwrap()
 	}
 	return false
+}
+
+// TestSeparatorIsNormalizedOutOfTokens 钉住"标签名里的分隔符不会把词元劈成两半"。
+//
+// 事故形状：标签 `black_rock` 原样写进文件名 → 下次 Parse 按 `_` 切成 `black` + `rock`
+// 两个词元 → 同步**再建出两个标签**、名字变成 `black_black_rock_rock`。这是一个自我
+// 复制的污染循环，而且报告项仍是 TAGGED/RENAMED（看不出异常）。
+//
+// 现行规则：规范形式把分隔符也换成 '-'，所以 `black_rock` 是**一个**词元 `black-rock`，
+// `Parse(Build(x))` 稳定。
+func TestSeparatorIsNormalizedOutOfTokens(t *testing.T) {
+	p := DefaultPolicy()
+
+	tok, err := TokenFromTagName(p, "black_rock")
+	if err != nil {
+		t.Fatalf("TokenFromTagName: %v", err)
+	}
+	if tok != "black-rock" {
+		t.Fatalf("token = %q, want black-rock（分隔符必须被归一掉，否则会被 Parse 劈开）", tok)
+	}
+
+	// 往返稳定：写出文件名，再解析，词元集合必须与写之前一致。
+	name, err := Parse(p, "aa_bb.ysm")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	out, changed, err := Build(p, name, []string{"black_rock"})
+	if err != nil || !changed {
+		t.Fatalf("Build: out=%q changed=%v err=%v", out, changed, err)
+	}
+	reparsed, err := Parse(p, out)
+	if err != nil {
+		t.Fatalf("re-Parse(%q): %v", out, err)
+	}
+	if got := reparsed.Stems; len(got) != 3 || got[0] != "aa" || got[1] != "bb" || got[2] != "black-rock" {
+		t.Fatalf("往返后词元 = %v, want [aa bb black-rock]", got)
+	}
+	// 再 Build 一次必须"无改动"（幂等），否则同步每次都会改写文件名。
+	again, changedAgain, err := Build(p, reparsed, []string{"black_rock"})
+	if err != nil {
+		t.Fatalf("Build again: %v", err)
+	}
+	if changedAgain || again != out {
+		t.Fatalf("Build→Parse→Build 不稳定：%q → %q（changed=%v）", out, again, changedAgain)
+	}
+}
+
+// TestTokenEqualIgnoresSeparator 确认比较口径与写入口径一致（否则"已有该词元"永远判不相等，
+// 每次同步都以为缺词元、反复追加）。
+func TestTokenEqualIgnoresSeparator(t *testing.T) {
+	p := DefaultPolicy()
+	if !TokenEqual(p, "black_rock", "black-rock") {
+		t.Fatal("black_rock 与 black-rock 必须等价（同一个词元的两种写法）")
+	}
+	if TokenEqual(p, "black", "black-rock") {
+		t.Fatal("black 与 black-rock 不该等价")
+	}
 }
