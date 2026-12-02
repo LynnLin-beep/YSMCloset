@@ -31,6 +31,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,6 +67,13 @@ type Config struct {
 	Force bool
 	// IncludeSessions 迁移会话（默认不迁移，登录态需重新建立）。
 	IncludeSessions bool
+	// AllowUnmapped 允许"源库里有、映射里没有"的表/列存在（默认拒绝）。
+	//
+	// 为什么默认拒绝：这类差异的失效方式是**静默丢数据**——老实现里 models 的组/版本/备注列
+	// 与 model_groups 整表都不在映射里，迁移会"成功"，然后版本组、备注、人工归组全没了，
+	// 而且校验（逐表计数）只数映射里的表，看不出问题。所以任何未映射的非空表/列都必须显式
+	// 承认（--allow-unmapped），至少要让人知道丢了什么。
+	AllowUnmapped bool
 	// CheckpointPath（仅正向）是进度文件路径：设置后按表提交并支持中断续跑。
 	CheckpointPath string
 	// Since（RFC3339）只把 audit_events 中 at >= Since 的行搬过去；其余表仍全量。
@@ -131,18 +139,6 @@ type tableMap struct {
 	cols   []colPair // 目标列 ← 源列（顺序即 INSERT 的列序）
 }
 
-// sourceColumns 返回 SELECT 列表；withOptional=false 时跳过可选列（老库没有它们）。
-func (m tableMap) sourceColumns(withOptional bool) []string {
-	out := make([]string, 0, len(m.cols))
-	for _, c := range m.cols {
-		if c.optional && !withOptional {
-			continue
-		}
-		out = append(out, c.source)
-	}
-	return out
-}
-
 // targetColumns 返回 INSERT 的列名。
 func (m tableMap) targetColumns() []string {
 	out := make([]string, len(m.cols))
@@ -152,25 +148,56 @@ func (m tableMap) targetColumns() []string {
 	return out
 }
 
-// fallbacks 返回可选列的默认值（顺序与 cols 中的可选列一致）。
-func (m tableMap) fallbacks() []any {
-	out := make([]any, 0, len(m.cols))
+// resolveColumns 按源库**实际存在**的列解析出 SELECT 列表。
+//
+// 存在的列按原名读；可选列缺失时用 SQL 字面量补默认值（而不是"读完之后在 Go 侧补尾巴"），
+// 这样列序恒与 m.cols 对齐，也就不需要"整表重读一遍"的降级路径。
+//
+// 必需列缺失是硬错误：那说明映射与源库不匹配（或者源库比预期更老），静默取默认值会把
+// "这一列没搬"变成不容易发现的数据偏差。
+func (m tableMap) resolveColumns(avail map[string]bool) (cols, missing []string, err error) {
+	cols = make([]string, 0, len(m.cols))
 	for _, c := range m.cols {
-		if c.optional {
-			out = append(out, c.fallback)
+		switch {
+		case avail[c.source]:
+			cols = append(cols, quoteIdent(c.source))
+		case c.optional:
+			lit, litErr := sqlLiteral(c.fallback)
+			if litErr != nil {
+				return nil, nil, fmt.Errorf("%s.%s 的默认值: %w", m.source, c.source, litErr)
+			}
+			cols = append(cols, lit)
+		default:
+			missing = append(missing, c.source)
 		}
 	}
-	return out
+	return cols, missing, nil
 }
 
-// hasOptional 报告是否有可选列（决定缺列时能否降级重读）。
-func (m tableMap) hasOptional() bool {
-	for _, c := range m.cols {
-		if c.optional {
-			return true
+// sqlLiteral 把映射里声明的默认值渲染成 SQL 字面量（只支持映射真正用到的几种类型）。
+func sqlLiteral(v any) (string, error) {
+	switch x := v.(type) {
+	case nil:
+		return "NULL", nil
+	case string:
+		return "'" + strings.ReplaceAll(x, "'", "''") + "'", nil
+	case int64:
+		return strconv.FormatInt(x, 10), nil
+	case int:
+		return strconv.Itoa(x), nil
+	case bool:
+		if x {
+			return "1", nil
 		}
+		return "0", nil
+	default:
+		return "", fmt.Errorf("不支持的默认值类型 %T", v)
 	}
-	return false
+}
+
+// quoteIdent 用反引号包住标识符（SQLite 与 MariaDB 都接受反引号），内部反引号翻倍。
+func quoteIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 }
 
 // mapFor 把"MariaDB 视角"的表定义转成指定方向的映射。
@@ -224,13 +251,38 @@ var tables = []table{
 	{name: "sessions", columns: []string{"token_hash", "user_id", "created_at", "expires_at", "last_seen_at"}},
 	{name: "tags", columns: []string{"id", "type", "name", "canonical", "created_at"}},
 	{name: "tag_aliases", columns: []string{"alias", "type", "tag_id", "canonical"}},
-	// trusted 是 0003 才加的列：老库没有时按不可信（0）处理，保持 fail-closed。
+	// 这三列都是后加的（trusted=0003、download_enabled=0004/0006、filename_tags=0003/0005），
+	// 老库缺列时按各自列定义的默认值补：trusted/download_enabled/filename_tags 的默认值
+	// 分别是 0（不可信，fail-closed）、1（不额外限制）、0（不同步）。
+	// 注意 filename_tags 是 ADR 0002 的逐根开关，丢了就等于把开过的同步悄悄关掉。
 	{name: "roots", columns: []string{"id", "path", "label", "enabled", "created_at"},
-		optional: map[string]any{"trusted": int64(0)}},
+		optional: map[string]any{
+			"trusted":          int64(0),
+			"download_enabled": int64(1),
+			"filename_tags":    int64(0),
+		}},
 	{name: "sources", columns: []string{"id", "root_id", "rel_path", "file_kind", "size_bytes", "mtime_ns",
 		"content_digest", "generation", "status", "scan_generation", "created_at", "updated_at"}},
+	// 版本组（设计稿 §3.1、ADR 0003）：模型行的 group_id 指过来，所以必须在 models 之前。
+	//
+	// group_key_hash（MariaDB 的 SHA2 生成列）不在这里：它是目标的实现细节，源侧没有它，
+	// 反向迁移时也由目标按 group_key 的唯一约束重新表达（见 ignoredSourceColumns）。
+	{name: "model_groups", columns: []string{"id", "group_key", "title", "manual", "created_at"}},
+	// models 的组内定位列（设计稿 §3.2）：老库（0004/0006 之前）没有它们，缺列时按
+	// 「未分组、版本号空、备注空、未锁定」补默认值——这正是迁移前后的行为不变所要求的。
+	//
+	// **不搬 is_group_head / group_version_count**：那两列是派生事实（谁版本最高、
+	// 组内共几个版本），搬过来就等于把源库某一刻的计算结果当数据。迁移写完 base 列之后
+	// 由 RecomputeGroupHeads 在目标侧重算（见 Run），这样老库（根本没这两列）与新库走同一条路。
 	{name: "models", columns: []string{"id", "source_id", "display_name", "search_key", "state",
-		"published_revision_id", "candidate_revision_id", "row_version", "created_at", "updated_at"}},
+		"published_revision_id", "candidate_revision_id", "row_version", "created_at", "updated_at"},
+		optional: map[string]any{
+			"group_id":      nil,
+			"version_label": "",
+			"version_sort":  int64(0),
+			"notes":         "",
+			"group_locked":  int64(0),
+		}},
 	{name: "model_revisions", columns: []string{"id", "model_id", "generation", "input_digest",
 		"format_family", "format_version", "version_bucket", "capabilities", "probe_evidence",
 		"diagnostics", "ir_digest", "created_at", "published_at"}},
@@ -318,7 +370,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 				"这不是 CDC：源库的 UPDATE/DELETE 不会被同步", since.Format(time.RFC3339), auditTable))
 	}
 
-	plan, err := readPlan(ctx, src, toMariaDB, cfg.IncludeSessions, since, cp, report)
+	plan, err := readPlan(ctx, src, toMariaDB, cfg.IncludeSessions, since, cp, report, cfg.AllowUnmapped)
 	if err != nil {
 		return nil, err
 	}
@@ -346,6 +398,15 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	// 报告实际写入行数。
 	reportWriteCounts(report, plan)
+
+	// 物化组头是**派生事实**：迁移只搬 base 列（group_id/version_sort/updated_at），
+	// 这两列在目标侧重算。为什么不在映射里搬：
+	//   - 老库根本没有它们（0006 之前），搬不了；
+	//   - 新库里它们也可能与搬过来的 base 列不自洽（迁移是一次快照拷贝）。
+	// 重算后由 verify 断言"组头 == 现算"，不一致就让迁移失败。
+	if _, err := mariadb.RecomputeGroupHeads(ctx, dst); err != nil {
+		return nil, fmt.Errorf("migrate: 重算组头: %w", err)
+	}
 
 	// 词元索引是新概念，必须回填；重复回填是幂等的。
 	db, err := mariadb.Open(cfg.TargetDSN)
@@ -387,24 +448,201 @@ func parseSince(raw string) (*time.Time, error) {
 	return &t, nil
 }
 
+// readSourceSchema 读取源库「表 → 实际存在的列」。
+//
+// 为什么先探 schema：老实现是"读到列不存在再整表降级重读、所有可选列一起补默认值"。
+// 那样在"只缺其中一列"的库上会把仍在的列也换成默认值——例如 roots 有 trusted、没有
+// download_enabled 时，trusted 会被静默降级成 0（可信根变不可信）。逐列探测让每一列
+// 各自决定"搬"还是"补默认"，顺带把「源库有、映射没有」变成显式问题（见 unmappedProblems）。
+func readSourceSchema(ctx context.Context, db *sql.DB, dir direction) (map[string]map[string]bool, error) {
+	names, err := listSourceTables(ctx, db, dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]map[string]bool, len(names))
+	for _, name := range names {
+		// `SELECT * … LIMIT 0` 取列名：两个方言都支持，不必分别维护
+		// sqlite_master 与 information_schema 的列名差异。
+		rows, err := db.QueryContext(ctx, "SELECT * FROM "+quoteIdent(name)+" LIMIT 0")
+		if err != nil {
+			continue // 读不到列的表（视图/虚拟表）：不在映射里，交由 unmapped 检查处理
+		}
+		cols, colErr := rows.Columns()
+		_ = rows.Close()
+		if colErr != nil {
+			continue
+		}
+		set := make(map[string]bool, len(cols))
+		for _, c := range cols {
+			set[c] = true
+		}
+		out[name] = set
+	}
+	return out, nil
+}
+
+// listSourceTables 列出源库的用户表。
+func listSourceTables(ctx context.Context, db *sql.DB, dir direction) ([]string, error) {
+	query := `SELECT name FROM sqlite_master WHERE type = 'table'`
+	if dir == toSQLite {
+		// 只取当前库，且只取 BASE TABLE：视图没有可搬的数据。
+		query = `SELECT table_name FROM information_schema.tables
+		          WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`
+	}
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: 列出源表: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("migrate: 读取源表名: %w", err)
+		}
+		out = append(out, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("migrate: 遍历源表名: %w", err)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// ignoredSourceTables 是**有意不搬**的源表（按方向），值是"为什么可以丢"。
+//
+// 这张表是白名单而不是黑名单：任何不在这里、又不在 tables 里的非空源表都会让迁移失败。
+// 原因就是这一轮查出来的事故形状——model_groups 不在映射里，迁移"成功"而版本组全丢。
+var ignoredSourceTables = map[direction]map[string]string{
+	toMariaDB: {
+		"schema_migrations":  "目标库的版本表由它自己的适配器维护",
+		"sqlite_sequence":    "SQLite 的自增计数器，目标库按主键生成",
+		"models_fts":         "SQLite 的检索索引，新后端用 model_terms 重建（ReindexAll）",
+		"models_fts_data":    "FTS5 影子表",
+		"models_fts_idx":     "FTS5 影子表",
+		"models_fts_docsize": "FTS5 影子表",
+		"models_fts_config":  "FTS5 影子表",
+		"models_fts_content": "FTS5 影子表",
+	},
+	toSQLite: {
+		"schema_migrations": "目标库的版本表由它自己的适配器维护",
+		"model_terms":       "词元是 MariaDB 后端的实现细节，SQLite 由 FTS5 触发器重建",
+	},
+}
+
+// ignoredSourceColumns 是**有意不搬**的源列（按方向；键是「源表.源列」）。
+var ignoredSourceColumns = map[direction]map[string]string{
+	toMariaDB: {
+		"models.is_group_head":       "物化派生列：迁移后由 RecomputeGroupHeads 在目标侧重算",
+		"models.group_version_count": "物化派生列：迁移后由 RecomputeGroupHeads 在目标侧重算",
+	},
+	toSQLite: {
+		"models.is_group_head":        "物化派生列：迁移后由 RecomputeGroupHeads 在目标侧重算",
+		"models.group_version_count":  "物化派生列：迁移后由 RecomputeGroupHeads 在目标侧重算",
+		"model_groups.group_key_hash": "SHA2 生成列，目标侧由 group_key 的 UNIQUE 约束表达",
+		"roots.path_hash":             "SHA2 生成列，目标侧由 (path) 的唯一约束表达",
+		"sources.rel_path_hash":       "SHA2 生成列，目标侧由 (root_id, rel_path) 的唯一约束表达",
+		"jobs.dedupe_active":          "生成列（只在活跃态取值），目标侧用部分唯一索引表达",
+	},
+}
+
+// unmappedProblems 找出"源库有数据、映射里没有"的表与列。
+//
+// 只报**非空**的未知表：空表丢掉没有任何后果，为它失败只会让迁移更难用。
+// 列不数行数——只要它存在且没被忽略，就说明可能丢信息，一律报。
+func unmappedProblems(ctx context.Context, db *sql.DB, dir direction,
+	schema map[string]map[string]bool) ([]string, error) {
+	mappedCols := make(map[string]map[string]bool, len(tables))
+	for _, t := range tables {
+		m := t.mapFor(dir)
+		set := make(map[string]bool, len(m.cols))
+		for _, c := range m.cols {
+			set[c.source] = true
+		}
+		mappedCols[m.source] = set
+	}
+	names := make([]string, 0, len(schema))
+	for name := range schema {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var problems []string
+	for _, name := range names {
+		cols := schema[name]
+		if want, ok := mappedCols[name]; ok {
+			colNames := make([]string, 0, len(cols))
+			for c := range cols {
+				colNames = append(colNames, c)
+			}
+			sort.Strings(colNames)
+			for _, c := range colNames {
+				if want[c] {
+					continue
+				}
+				if _, ok := ignoredSourceColumns[dir][name+"."+c]; ok {
+					continue
+				}
+				problems = append(problems, fmt.Sprintf("表 %s 的列 %s 未迁移", name, c))
+			}
+			continue
+		}
+		if _, ok := ignoredSourceTables[dir][name]; ok {
+			continue
+		}
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+quoteIdent(name)).Scan(&n); err != nil {
+			return nil, fmt.Errorf("migrate: 统计未映射表 %s: %w", name, err)
+		}
+		if n > 0 {
+			problems = append(problems, fmt.Sprintf("表 %s（%d 行）整表未迁移", name, n))
+		}
+	}
+	return problems, nil
+}
+
 // readPlan 按迁移顺序读取待写表。
 //
 // 检查点里已完成的表直接跳过（不读源库、不重写），report 里用已提交行数占位。
 func readPlan(ctx context.Context, src *sql.DB, dir direction, includeSessions bool,
-	since *time.Time, cp *Checkpoint, report *Report) ([]plannedTable, error) {
+	since *time.Time, cp *Checkpoint, report *Report, allowUnmapped bool) ([]plannedTable, error) {
+	schema, err := readSourceSchema(ctx, src, dir)
+	if err != nil {
+		return nil, err
+	}
+	problems, err := unmappedProblems(ctx, src, dir, schema)
+	if err != nil {
+		return nil, err
+	}
+	if len(problems) > 0 {
+		list := "  - " + strings.Join(problems, "\n  - ")
+		if !allowUnmapped {
+			return nil, fmt.Errorf("migrate: 源库里有未映射的数据，继续会静默丢失：\n%s\n"+
+				"确认可以丢弃请加 --allow-unmapped；否则先在 internal/migrate 的 tables 里补映射", list)
+		}
+		report.Warnings = append(report.Warnings,
+			"按 --allow-unmapped 继续；以下源数据不会出现在目标库：\n"+list)
+	}
+
 	var plan []plannedTable
 	for _, t := range tables {
 		if t.name == "sessions" && !includeSessions {
 			continue
 		}
 		m := t.mapFor(dir)
+		avail, ok := schema[m.source]
+		if !ok {
+			// 源库没有这张表（老库/新库都可能缺）：跳过。
+			// 例如 0004/0006 之前的库没有 model_groups、没有版本组列。
+			continue
+		}
 		if cp != nil {
 			if p, ok := cp.Progress(t.name); ok && p.Done {
 				report.Tables = append(report.Tables, TableReport{Name: m.name, Copied: p.Committed})
 				continue
 			}
 		}
-		rows, err := readSource(ctx, src, m, since)
+		rows, err := readSource(ctx, src, m, avail, since)
 		if err != nil {
 			return nil, err
 		}
@@ -426,38 +664,21 @@ func reportWriteCounts(report *Report, plan []plannedTable) {
 	}
 }
 
-// readSource 读取源表；返回 nil 表示源库没有这张表（老库/新库都可能缺表）。
-func readSource(ctx context.Context, db *sql.DB, m tableMap, since *time.Time) ([][]any, error) {
-	rows, err := readSourceRows(ctx, db, m, true, since)
-	switch {
-	case err == nil:
-		return rows, nil
-	case isMissingTable(err):
-		return nil, nil
-	case isMissingColumn(err) && m.hasOptional():
-		// 老库缺可选列（如 0003 之前的 roots.trusted）：按必需列重读，缺的列补默认值。
-		req, retryErr := readSourceRows(ctx, db, m, false, since)
-		if retryErr != nil {
-			if isMissingTable(retryErr) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("migrate: 读取 %s: %w", m.source, retryErr)
-		}
-		fb := m.fallbacks()
-		for i := range req {
-			req[i] = append(req[i], fb...)
-		}
-		return req, nil
-	default:
-		return nil, fmt.Errorf("migrate: 读取 %s: %w", m.source, err)
-	}
-}
-
-// readSourceRows 执行一次 SELECT；withOptional 控制是否包含可选列。
-func readSourceRows(ctx context.Context, db *sql.DB, m tableMap, withOptional bool,
+// readSource 读取一张源表；avail 是它在源库里**实际存在**的列集合（见 readSourceSchema）。
+//
+// 表不存在由调用方（readPlan）按 schema 判定并跳过，这里只管"表在、列按映射读出来"。
+func readSource(ctx context.Context, db *sql.DB, m tableMap, avail map[string]bool,
 	since *time.Time) ([][]any, error) {
-	cols := m.sourceColumns(withOptional)
-	query := "SELECT " + strings.Join(cols, ", ") + " FROM " + m.source
+	cols, missing, err := m.resolveColumns(avail)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("migrate: 源表 %s 缺少映射要求的列 %s（源库太旧请先升级，"+
+			"否则请从 tables 的映射里去掉该列并说明为什么可以丢）",
+			m.source, strings.Join(missing, ", "))
+	}
+	query := "SELECT " + strings.Join(cols, ", ") + " FROM " + quoteIdent(m.source)
 	var args []any
 	// 增量只对 append-only 表按 at 过滤；其余表没有可靠的时间轴，不该假装支持。
 	if since != nil && m.source == auditTable {
@@ -466,7 +687,7 @@ func readSourceRows(ctx context.Context, db *sql.DB, m tableMap, withOptional bo
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("migrate: 读取 %s: %w", m.source, err)
 	}
 	defer rows.Close()
 
@@ -740,6 +961,12 @@ func verifyMariaDB(ctx context.Context, src, dst *sql.DB, includeSessions bool, 
 	if modelsMissingTerms > 0 {
 		problems = append(problems, fmt.Sprintf("%d 个模型没有词元索引", modelsMissingTerms))
 	}
+	// 物化组头：迁移后重算过，这里断言它确实收敛（否则读路径会少行/多行）。
+	if headDrift, err := mariadb.GroupHeadMismatches(ctx, dst); err != nil {
+		return fmt.Errorf("migrate: 校验组头: %w", err)
+	} else if headDrift > 0 {
+		problems = append(problems, fmt.Sprintf("%d 行物化组头与现算不一致（重算未收敛）", headDrift))
+	}
 	return problemError(problems)
 }
 
@@ -754,11 +981,6 @@ func problemError(problems []string) error {
 func isMissingTable(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "no such table") || strings.Contains(msg, "doesn't exist")
-}
-
-func isMissingColumn(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such column") || strings.Contains(msg, "unknown column")
 }
 
 // isDuplicateKey 报告是否为唯一键/主键冲突（用于给出可操作的提示）。

@@ -20,5 +20,10 @@
 --
 -- 这条索引服务于**来源对账/写入**路径，与检索（models/model_terms/model_tags）无关；
 -- 检索侧的索引在 0003 里单独给出，两者不要混为一谈。
+-- IF NOT EXISTS 是**必须**的，不是风格：DDL 隐式提交，"正文成功 + 版本记录失败"
+-- （进程被杀、socket 抖动、两个实例同时首次启动）之后，下一次 Open 会重放整段正文。
+-- 不带 IF NOT EXISTS 时重放报 ERROR 1061 Duplicate key name，于是 Open 永久失败、
+-- 服务再也起不来（只能手工补 schema_migrations）。其余迁移都写了 IF NOT EXISTS，
+-- 只有这一条漏了。
 ALTER TABLE sources
-    ADD KEY idx_sources_root_relpath (root_id, rel_path(191));
+    ADD KEY IF NOT EXISTS idx_sources_root_relpath (root_id, rel_path(191));

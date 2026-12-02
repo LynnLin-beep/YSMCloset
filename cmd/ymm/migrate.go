@@ -25,6 +25,8 @@ func runMigrateFromSQLite(args []string) error {
 	includeSessions := fs.Bool("include-sessions", false, "同时迁移会话（默认不迁移，用户需重新登录）")
 	checkpoint := fs.String("checkpoint", "", "进度文件：按表提交并支持中断后续跑（已完成的检查点会被拒绝）")
 	since := fs.String("since", "", "只搬运该时间（RFC3339）之后的 audit_events；其他表仍全量")
+	allowUnmapped := fs.Bool("allow-unmapped", false,
+		"允许源库里有未映射的表/列（默认拒绝：那些数据会被静默丢弃）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -51,6 +53,7 @@ func runMigrateFromSQLite(args []string) error {
 		IncludeSessions: *includeSessions,
 		CheckpointPath:  *checkpoint,
 		Since:           *since,
+		AllowUnmapped:   *allowUnmapped,
 	})
 	if err != nil {
 		return err

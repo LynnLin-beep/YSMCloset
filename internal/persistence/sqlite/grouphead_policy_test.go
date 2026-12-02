@@ -140,3 +140,44 @@ func TestHeadFallbackCounterSharedAcrossTx(t *testing.T) {
 		t.Fatalf("HeadFallbackCount = %d, want 3（跨事务必须累加到同一个计数器）", got)
 	}
 }
+
+// TestRecomputeGroupHeadsRepairsDrift：绕过仓储写下的脏值能被运维入口修回，且重算幂等。
+//
+// 这条钉的是"迁移只搬 base 列、派生列由目标侧重算"这个决定的下游依赖：internal/migrate
+// 在写完之后会调用本函数。它必须（a）真能修，（b）报告修了多少，（c）再跑一次是空操作。
+func TestRecomputeGroupHeadsRepairsDrift(t *testing.T) {
+	db := openTestDB(t)
+	// 4 个组 × 3 版本，最高版本都可见：基线应当是干净的。
+	seedSyntheticGroups(t, db, 4, 3, 0, "")
+	ctx := context.Background()
+
+	if n, err := GroupHeadMismatches(ctx, db.sql); err != nil {
+		t.Fatalf("mismatches: %v", err)
+	} else if n != 0 {
+		t.Fatalf("基线就有 %d 行不一致，用例前提不成立", n)
+	}
+
+	// 模拟"绕过仓储直接改库"（或迁移只搬了 base 列的状态）。
+	if _, err := db.sql.ExecContext(ctx,
+		`UPDATE models SET is_group_head = 1, group_version_count = 99`); err != nil {
+		t.Fatalf("corrupt: %v", err)
+	}
+	if n, err := GroupHeadMismatches(ctx, db.sql); err != nil || n == 0 {
+		t.Fatalf("脏值未被检出: n=%d err=%v", n, err)
+	}
+
+	fixed, err := RecomputeGroupHeads(ctx, db.sql)
+	if err != nil {
+		t.Fatalf("RecomputeGroupHeads: %v", err)
+	}
+	if fixed == 0 {
+		t.Fatal("返回值应报告修复前的不一致行数，否则运维不知道修了什么")
+	}
+	if n, err := GroupHeadMismatches(ctx, db.sql); err != nil || n != 0 {
+		t.Fatalf("重算后仍有 %d 行不一致 (err=%v)", n, err)
+	}
+	// 幂等：干净库上再跑一次不该再"修"任何东西。
+	if again, err := RecomputeGroupHeads(ctx, db.sql); err != nil || again != 0 {
+		t.Fatalf("第二次重算 fixed=%d err=%v, want 0", again, err)
+	}
+}

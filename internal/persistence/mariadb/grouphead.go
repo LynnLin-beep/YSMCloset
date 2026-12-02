@@ -553,8 +553,8 @@ func scanGroupHeadRows(ctx context.Context, q querier, query string, args []any,
 // 为什么不分批/抽样：这批列的失效方式是"某个写路径漏维护"，症状通常集中在少数被改过的组；
 // 抽样会漏掉它们，而全量的代价只是几十毫秒。
 //
-// 返回的行数 > 0 表示**有写路径漏了重算**（或有人绕过仓储直接改库）。修法不是重复跑回填，
-// 而是先查清是哪条路径漏了，再手工执行 0005 的回填。
+// 返回的行数 > 0 表示**有写路径漏了重算**（或有人绕过仓储直接改库）。若是前者，先查清
+// 是哪条路径漏了；若确认只是历史/外部脏值，用 RecomputeGroupHeads 修回。
 func GroupHeadMismatches(ctx context.Context, q *sql.DB) (int64, error) {
 	const query = `SELECT COUNT(*) FROM models m
 	  JOIN (SELECT w.id AS id, w.rn AS rn, w.cnt AS cnt
@@ -571,6 +571,38 @@ func GroupHeadMismatches(ctx context.Context, q *sql.DB) (int64, error) {
 		return 0, fmt.Errorf("mariadb: count group head mismatches: %w", err)
 	}
 	return n, nil
+}
+
+// RecomputeGroupHeads 重算全部行的物化组头，返回**修好之前**的不一致行数。
+//
+// 为什么需要一个 Go 侧的修复入口，而不是"让运维再跑一次迁移"：迁移只在 Open 时跑一次，
+// 0006 的回填是对当时的数据做的快照。以下三种情况需要重算：
+//   - 从 SQLite 迁入的历史行——迁移只搬 base 列，派生列由这里重算（internal/migrate）；
+//   - 有人绕过仓储直接改库（正是 GroupHeadMismatches 报出的那种）；
+//   - 将来接入"删来源/删组"这类由数据库自己完成的级联（见 refreshGroupHeads 的调用约定）。
+//
+// 与 migrations/0006_model_group_head.sql 里的回填是**同一句 SQL**：改一处必须改另一处。
+// 迁移是历史快照（只应用一次），这里是可重复执行的运维入口；两者各自有用例断言
+// "组头 == 现算"（迁移用例灌 legacy 行，TestRecomputeGroupHeadsRepairsDrift 灌脏值）。
+func RecomputeGroupHeads(ctx context.Context, q *sql.DB) (int64, error) {
+	before, err := GroupHeadMismatches(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	const update = `UPDATE models m
+	  JOIN (SELECT w.id AS id, w.rn AS rn, w.cnt AS cnt
+	          FROM (SELECT id,
+	                       ROW_NUMBER() OVER (
+	                           PARTITION BY COALESCE(group_id, CONCAT('model:', id))
+	                           ORDER BY version_sort DESC, updated_at DESC, id ASC) AS rn,
+	                       COUNT(*) OVER (
+	                           PARTITION BY COALESCE(group_id, CONCAT('model:', id))) AS cnt
+	                  FROM models) w) d ON d.id = m.id
+	   SET m.is_group_head = (d.rn = 1), m.group_version_count = d.cnt`
+	if _, err := q.ExecContext(ctx, update); err != nil {
+		return before, fmt.Errorf("mariadb: recompute group heads: %w", err)
+	}
+	return before, nil
 }
 
 // uniqueNonEmpty 去重并丢掉空串（组键为空 = 未分组，没有可重算的组）。

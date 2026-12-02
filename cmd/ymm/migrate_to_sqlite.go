@@ -30,6 +30,8 @@ func runMigrateToSQLite(args []string) error {
 	force := fs.Bool("force", false, "允许写入非空目标库（同键数据会冲突失败，建议换新路径）")
 	includeSessions := fs.Bool("include-sessions", false, "同时迁移会话（默认不迁移，用户需重新登录）")
 	since := fs.String("since", "", "只搬运该时间（RFC3339）之后的 audit_events；其他表仍全量")
+	allowUnmapped := fs.Bool("allow-unmapped", false,
+		"允许源库里有未映射的表/列（默认拒绝：那些数据会被静默丢弃）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -46,6 +48,7 @@ func runMigrateToSQLite(args []string) error {
 
 	started := time.Now()
 	report, err := migrate.RunToSQLite(context.Background(), migrate.Config{
+		AllowUnmapped:   *allowUnmapped,
 		FromDSN:         dsn,
 		ToSQLitePath:    *to,
 		DryRun:          *dryRun,

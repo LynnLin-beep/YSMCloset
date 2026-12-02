@@ -68,7 +68,7 @@ func RunToSQLite(ctx context.Context, cfg Config) (*Report, error) {
 				"这不是 CDC：源库的 UPDATE/DELETE 不会被同步", since.Format(time.RFC3339), auditTable))
 	}
 
-	plan, err := readPlan(ctx, src, toSQLite, cfg.IncludeSessions, since, nil, report)
+	plan, err := readPlan(ctx, src, toSQLite, cfg.IncludeSessions, since, nil, report, cfg.AllowUnmapped)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +106,11 @@ func RunToSQLite(ctx context.Context, cfg Config) (*Report, error) {
 		return nil, err
 	}
 	reportWriteCounts(report, plan)
+
+	// 物化组头是派生事实，只搬 base 列、在目标侧重算（与正向同理，见 sqlite_to_mariadb.go）。
+	if _, err := sqlite.RecomputeGroupHeads(ctx, dst); err != nil {
+		return nil, fmt.Errorf("migrate: 重算组头: %w", err)
+	}
 
 	// 校验：逐表计数 + 孤儿 + FTS 行数。
 	if err := verifySQLite(ctx, src, dst, cfg.IncludeSessions, since, report); err != nil {
@@ -219,6 +224,12 @@ func verifySQLite(ctx context.Context, src, dst *sql.DB, includeSessions bool,
 	report.FTSRows = fts
 	if fts != models {
 		problems = append(problems, fmt.Sprintf("models_fts 有 %d 行，models 有 %d 行（检索索引与目录脱节）", fts, models))
+	}
+	// 物化组头：迁移后重算过，这里断言它确实收敛。
+	if headDrift, err := sqlite.GroupHeadMismatches(ctx, dst); err != nil {
+		return fmt.Errorf("migrate: 校验组头: %w", err)
+	} else if headDrift > 0 {
+		problems = append(problems, fmt.Sprintf("%d 行物化组头与现算不一致（重算未收敛）", headDrift))
 	}
 	if len(problems) > 0 {
 		return problemError(problems)
