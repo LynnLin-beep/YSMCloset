@@ -31,6 +31,12 @@ export type ReviewItem = components['schemas']['ReviewItem'];
  * 一旦后端漏字段就会把 `"r-rev-undefined"` 发出去（412 而不是明确的错误）。
  */
 export type ReviewQueueItem = Omit<ReviewItem, 'version'> & { readonly version: number };
+
+/** 待审队列的一页：`nextCursor` 为 null 表示已到末页。 */
+export interface ReviewPageResult {
+  readonly items: ReviewQueueItem[];
+  readonly nextCursor: string | null;
+}
 export type ReviewDecision = components['schemas']['ReviewDecision'];
 export type User = components['schemas']['User'];
 export type Group = components['schemas']['Group'];
@@ -107,6 +113,20 @@ export interface PackageDownload {
 }
 
 async function request<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
+  return (await requestWithMeta<T>(method, path, options)).body;
+}
+
+/**
+ * 与 `request` 相同，但把响应头一并带出来。
+ *
+ * 为什么需要它：`GET /admin/reviews` 的续页游标走响应头 `X-Next-Cursor`（响应体是冻结的
+ * 裸数组，包对象属于破坏性变更）。没有响应头就拿不到下一页。
+ */
+async function requestWithMeta<T>(
+  method: string,
+  path: string,
+  options: RequestOptions = {},
+): Promise<{ body: T; headers: Headers }> {
   const headers = new Headers();
   headers.set('Accept', options.accept ?? 'application/json');
   if (options.body !== undefined) {
@@ -134,16 +154,16 @@ async function request<T>(method: string, path: string, options: RequestOptions 
   });
 
   if (response.status === 204) {
-    return undefined as T;
+    return { body: undefined as T, headers: response.headers };
   }
   if (!response.ok) {
     throw await toApiError(response);
   }
   const text = await response.text();
   if (text.length === 0) {
-    return undefined as T;
+    return { body: undefined as T, headers: response.headers };
   }
-  return JSON.parse(text) as T;
+  return { body: JSON.parse(text) as T, headers: response.headers };
 }
 
 /**
@@ -318,11 +338,19 @@ export const api = {
     return fetchBlob(api.reviewResourceUrl(revisionId, resourceId));
   },
 
-  async listReviews(cursor?: string | null, limit = 20): Promise<ReviewQueueItem[]> {
+  /**
+   * 待审队列的一页 + 续页游标。
+   *
+   * 游标来自响应头 `X-Next-Cursor`：没有它就只能拿第一页，而队列是**最新优先**，
+   * 积压超过一页时最早的待审条目会从界面上消失（看起来像"没人提交"）。
+   */
+  async listReviews(cursor?: string | null, limit = 20): Promise<ReviewPageResult> {
     const query = new URLSearchParams();
     if (cursor) query.set('cursor', cursor);
     query.set('limit', String(limit));
-    return request<ReviewQueueItem[]>('GET', '/admin/reviews', { query });
+    const { body, headers } = await requestWithMeta<ReviewQueueItem[]>('GET', '/admin/reviews', { query });
+    const next = headers.get('X-Next-Cursor');
+    return { items: body, nextCursor: next && next.length > 0 ? next : null };
   },
 
   async decideReview(revisionId: string, decision: ReviewDecision, ifMatch: string): Promise<ReviewQueueItem> {
@@ -400,6 +428,15 @@ export const api = {
 
   async createGroup(name: string): Promise<Group> {
     return request<Group>('POST', '/admin/groups', { body: { name } });
+  },
+
+  /** 组成员 ID（`PUT` 是整体替换，提交前必须先看得到成员）。 */
+  async listGroupMembers(id: string): Promise<string[]> {
+    const body = await request<{ userIds: string[] }>(
+      'GET',
+      `/admin/groups/${encodeURIComponent(id)}/members`,
+    );
+    return body.userIds;
   },
 
   async setGroupMembers(id: string, userIds: readonly string[]): Promise<void> {

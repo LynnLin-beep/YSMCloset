@@ -109,14 +109,14 @@ func TestAdminJobStatus(t *testing.T) {
 func TestAdminReviewsListAndDecide(t *testing.T) {
 	svc := &fakeService{}
 	now := time.Unix(1700000000, 0).UTC()
-	svc.reviewsFn = func(_ context.Context, _ domain.Principal, after string, limit int) ([]domain.ReviewItem, error) {
+	svc.reviewsFn = func(_ context.Context, _ domain.Principal, after string, limit int) ([]domain.ReviewItem, string, error) {
 		if after != "cur" || limit != 5 {
 			t.Errorf("after=%q limit=%d", after, limit)
 		}
 		return []domain.ReviewItem{{
 			RevisionID: "rev1", ModelID: "m1", DisplayName: "小狐", State: domain.ModelPendingReview,
 			Capability: domain.CapabilitySet{Indexed: domain.CapabilityOK}, Redacted: true, SubmittedAt: now,
-		}}, nil
+		}}, "next-cursor", nil
 	}
 	var gotExpected int64
 	var gotDecision app.ReviewDecision
@@ -133,6 +133,11 @@ func TestAdminReviewsListAndDecide(t *testing.T) {
 	rec := serve(h, http.MethodGet, "/api/v1/admin/reviews?cursor=cur&limit=5", "", sessionCookie("s"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d (body=%s)", rec.Code, rec.Body.String())
+	}
+	// 续页游标必须真的下发：只接受不回传时，客户端永远只能拿第一页，
+	// 而队列是最新优先 —— 积压超过一页后最早的待审条目会从界面上消失。
+	if got := rec.Header().Get("X-Next-Cursor"); got != "next-cursor" {
+		t.Fatalf("X-Next-Cursor = %q, want next-cursor（否则客户端无法翻页）", got)
 	}
 	var items []struct {
 		RevisionID string `json:"revisionId"`

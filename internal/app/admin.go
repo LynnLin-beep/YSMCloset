@@ -372,6 +372,37 @@ func (a *App) CreateGroup(ctx context.Context, p domain.Principal, name string) 
 	return &g, nil
 }
 
+// GroupMembers 返回一个 ACL 用户组的成员 ID（管理员）。
+//
+// 为什么必须有读接口：`PUT /admin/groups/{id}/members` 是**整体替换**，而没有读接口时
+// 界面上只剩一个"逗号分隔的用户 ID"输入框——用户既看不到现在有谁，也看不出自己正在
+// 清空谁；一次手滑就是把这个组的受限读取权限一次性撤光（组是受限标签的唯一授权依据）。
+// 有了它，界面才能回显成员、并在提交前说清"将移除 N 人"。
+func (a *App) GroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID) ([]domain.UserID, error) {
+	if !p.IsAdmin() {
+		return nil, domain.ErrForbidden
+	}
+	var out []domain.UserID
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if _, err := tx.Identities().GroupByID(ctx, id); err != nil {
+			return domain.ErrNotFound
+		}
+		members, err := tx.Identities().MembersOfGroup(ctx, id)
+		if err != nil {
+			return err
+		}
+		out = members
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []domain.UserID{}
+	}
+	return out, nil
+}
+
 // SetGroupMembers 整体替换组成员（管理员）；权限变化提升策略代次。
 func (a *App) SetGroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error {
 	if !p.IsAdmin() {

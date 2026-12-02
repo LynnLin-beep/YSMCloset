@@ -31,7 +31,7 @@ type fakeService struct {
 	bulkTagFn             func(ctx context.Context, p domain.Principal, req app.BulkTagRequest) (*app.BulkTagResult, error)
 	previewFn             func(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, adminRoute bool) (*app.PreviewBundle, error)
 	resourceFn            func(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, artifactID string, adminRoute bool) (*app.PreviewResource, error)
-	reviewsFn             func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, error)
+	reviewsFn             func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, string, error)
 	decideFn              func(ctx context.Context, p domain.Principal, rev domain.RevisionID, expected int64, dec app.ReviewDecision) (*domain.ReviewItem, error)
 	createRootFn          func(ctx context.Context, p domain.Principal, path, label string, trusted bool) (*domain.Root, error)
 	setRootTrustedFn      func(ctx context.Context, p domain.Principal, rootID domain.RootID, trusted bool) error
@@ -51,6 +51,7 @@ type fakeService struct {
 	groupsFn              func(ctx context.Context, p domain.Principal) ([]domain.Group, error)
 	createGroupFn         func(ctx context.Context, p domain.Principal, name string) (*domain.Group, error)
 	setMembersFn          func(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error
+	groupMembersFn        func(ctx context.Context, p domain.Principal, id domain.GroupID) ([]domain.UserID, error)
 	versionsFn            func(ctx context.Context, p domain.Principal, modelID domain.ModelID) ([]domain.ModelVersion, error)
 	openPackageFn         func(ctx context.Context, p domain.Principal, modelID domain.ModelID) (*domain.PackageStream, error)
 	listModelGroupsFn     func(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error)
@@ -169,10 +170,10 @@ func (f *fakeService) PreviewResource(ctx context.Context, p domain.Principal, i
 	return f.resourceFn(ctx, p, id, rev, artifactID, adminRoute)
 }
 
-func (f *fakeService) Reviews(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, error) {
+func (f *fakeService) Reviews(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, string, error) {
 	f.note("Reviews")
 	if f.reviewsFn == nil {
-		return nil, errNotImplemented
+		return nil, "", errNotImplemented
 	}
 	return f.reviewsFn(ctx, p, after, limit)
 }
@@ -263,6 +264,14 @@ func (f *fakeService) CreateGroup(ctx context.Context, p domain.Principal, name 
 		return nil, errNotImplemented
 	}
 	return f.createGroupFn(ctx, p, name)
+}
+
+func (f *fakeService) GroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID) ([]domain.UserID, error) {
+	f.note("GroupMembers")
+	if f.groupMembersFn == nil {
+		return nil, errNotImplemented
+	}
+	return f.groupMembersFn(ctx, p, id)
 }
 
 func (f *fakeService) SetGroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error {

@@ -309,6 +309,30 @@ func (s *server) setGroupMembers(w http.ResponseWriter, r *http.Request) {
 	writeNoContent(w)
 }
 
+// groupMembers 处理 GET /admin/groups/{id}/members：回显组成员 ID。
+//
+// 只回 ID 不回用户名：管理页已经加载了用户列表，由它自己映射名字；服务端多回一份
+// 用户的对象没有信息增量，却多一份"两份用户名不一致"的可能。
+func (s *server) groupMembers(w http.ResponseWriter, r *http.Request) {
+	p, ok := s.principal(w, r)
+	if !ok {
+		return
+	}
+	id := domain.GroupID(r.PathValue("id"))
+	if id == "" {
+		s.fail(w, r, domain.ErrNotFound)
+		return
+	}
+	members, err := s.svc.GroupMembers(r.Context(), *p, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		UserIDs []domain.UserID `json:"userIds"`
+	}{UserIDs: nonNil(members)})
+}
+
 // ---- 标签与策略 ----
 
 // tags 处理 GET /admin/tags。

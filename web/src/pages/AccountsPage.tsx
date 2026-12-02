@@ -2,8 +2,11 @@ import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from
 
 import { ApiError, api, type Group, type User } from '../api/client';
 import { Empty, ErrorBanner, Loading, formatTime } from '../components/ui';
+import { GroupMembersEditor } from '../features/accounts/GroupMembersEditor';
 
 const ROLES: readonly User['role'][] = ['viewer', 'editor', 'admin'];
+// 账户列表的服务端单页上限（GET /admin/users 的 limit 默认/上限都是 50/100，这里按 100 取）。
+const USERS_PAGE_LIMIT = 100;
 
 export interface AccountsPageProps {
   readonly onSessionExpired: () => void;
@@ -20,7 +23,6 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<User['role']>('viewer');
   const [groupName, setGroupName] = useState('');
-  const [members, setMembers] = useState<Record<string, string>>({});
 
   const handleError = useCallback(
     (cause: unknown) => {
@@ -37,7 +39,7 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
     let cancelled = false;
     setLoading(true);
     setError(null);
-    Promise.all([api.listUsers(null, 100), api.listGroups()])
+    Promise.all([api.listUsers(null, USERS_PAGE_LIMIT), api.listGroups()])
       .then(([nextUsers, nextGroups]) => {
         if (!cancelled) {
           setUsers(nextUsers);
@@ -95,21 +97,6 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
       setGroupName('');
       setNotice('组已创建。');
       setReload((value) => value + 1);
-    } catch (cause) {
-      handleError(cause);
-    }
-  };
-
-  const saveMembers = async (group: Group): Promise<void> => {
-    const ids = (members[group.id] ?? '')
-      .split(',')
-      .map((value) => value.trim())
-      .filter((value) => value.length > 0);
-    setNotice(null);
-    setError(null);
-    try {
-      await api.setGroupMembers(group.id, ids);
-      setNotice(`已整体替换组 ${group.name} 的成员（${ids.length} 个用户 ID）。`);
     } catch (cause) {
       handleError(cause);
     }
@@ -211,17 +198,13 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
                     ID <code>{group.id}</code>
                   </p>
                 </div>
-                <label>
-                  成员用户 ID（逗号分隔，整体替换）
-                  <input
-                    value={members[group.id] ?? ''}
-                    onChange={(event) => setMembers({ ...members, [group.id]: event.target.value })}
-                    placeholder="user-id-1, user-id-2"
-                  />
-                </label>
-                <button type="button" onClick={() => void saveMembers(group)}>
-                  保存成员
-                </button>
+                <GroupMembersEditor
+                  group={group}
+                  users={users}
+                  usersTruncated={users.length >= USERS_PAGE_LIMIT}
+                  onSaved={() => setReload((value) => value + 1)}
+                  onSessionExpired={onSessionExpired}
+                />
               </li>
             ))}
           </ul>

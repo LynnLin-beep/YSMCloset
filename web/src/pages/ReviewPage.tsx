@@ -12,12 +12,18 @@ import {
 } from '../components/ui';
 import { ModelViewer } from '../viewer/ModelViewer';
 
+// 单页条数：与服务端上限（100）分开，取 20 是为了让"最早优先"的条目更快出现。
+const REVIEW_PAGE_SIZE = 20;
+
 export interface ReviewPageProps {
   readonly onSessionExpired: () => void;
 }
 
 export function ReviewPage({ onSessionExpired }: ReviewPageProps): ReactNode {
   const [items, setItems] = useState<readonly ReviewQueueItem[]>([]);
+  // 续页游标：队列按"最新优先"排序，积压超过一页时最早的待审条目只能靠它翻出来。
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [ratingTags, setRatingTags] = useState<readonly Tag[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
@@ -47,10 +53,15 @@ export function ReviewPage({ onSessionExpired }: ReviewPageProps): ReactNode {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setNextCursor(null);
     api
-      .listReviews(null, 100)
-      .then((list) => {
-        if (!cancelled) setItems(list);
+      .listReviews(null, REVIEW_PAGE_SIZE)
+      .then((page) => {
+        if (cancelled) {
+          return;
+        }
+        setItems(page.items);
+        setNextCursor(page.nextCursor);
       })
       .catch((cause: unknown) => {
         if (!cancelled) handleError(cause);
@@ -70,6 +81,23 @@ export function ReviewPage({ onSessionExpired }: ReviewPageProps): ReactNode {
       cancelled = true;
     };
   }, [reload, handleError]);
+
+  const loadMore = (): void => {
+    if (nextCursor === null || loadingMore) {
+      return;
+    }
+    setLoadingMore(true);
+    setError(null);
+    api
+      .listReviews(nextCursor, REVIEW_PAGE_SIZE)
+      .then((page) => {
+        // 追加而不是替换：已加载的条目要保持可见（审核是逐条进行的）。
+        setItems((current) => [...current, ...page.items]);
+        setNextCursor(page.nextCursor);
+      })
+      .catch(handleError)
+      .finally(() => setLoadingMore(false));
+  };
 
   const openItem = (item: ReviewQueueItem): void => {
     setOpenRevision(item.revisionId);
@@ -244,6 +272,16 @@ export function ReviewPage({ onSessionExpired }: ReviewPageProps): ReactNode {
           </li>
         ))}
       </ul>
+
+      <div className="pager">
+        {nextCursor !== null ? (
+          <button type="button" onClick={loadMore} disabled={loadingMore}>
+            {loadingMore ? '加载中…' : `加载更早的待审条目（已加载 ${items.length} 条）`}
+          </button>
+        ) : items.length > 0 ? (
+          <span className="muted small">已加载全部 {items.length} 条待审条目</span>
+        ) : null}
+      </div>
     </div>
   );
 }

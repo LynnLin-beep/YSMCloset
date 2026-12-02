@@ -722,6 +722,7 @@ func (r *modelRepo) ListPending(ctx context.Context, vis domain.VisibilityFilter
 		}
 		item.RevisionID = domain.RevisionID(candidate)
 		item.SubmittedAt = fromMicro(submitted)
+		item.UpdatedAt = fromMicro(updated)
 		if tagOKFlag != 0 {
 			item.DisplayName = displayName
 			item.FormatFamily = family

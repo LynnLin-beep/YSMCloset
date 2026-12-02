@@ -352,7 +352,7 @@ export interface paths {
          * 下载该版本的源包（受控，默认关闭；流式返回）
          * @description 前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、 全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、 目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、 包大小 ≤ YMM_PACKAGE_MAX_BYTES（默认 512 MiB）。 目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径）， 不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。 任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。 错误语义（对外契约）： - 不可见 / 未发布 / 来源不活跃一律 **404**（不可见即不存在，不泄露评审阶段）； - 下载未开启（全局开关或根级开关关闭、根已停用）一律 **403 DOWNLOAD_DISABLED**，
          *       语义是"这里不提供下载"，不是状态冲突；
-         *     - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**； - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。 HEAD 请求会与 GET 一样触发完整打包（Go 1.22+ 的 GET 路由同时匹配 HEAD）， 这是已知代价，暂不做额外优化；但 HEAD 只探活——它**不写** model.package_download 审计。 大小上限按**交付物**判定：估算计入每条目的 zip 结构开销（本地头 + 中央目录 + 两次名字）， 条目数上限 10000，且在写入过程中与收尾时各复查一次落盘字节，绝不交付超限包。
+         *     - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**； - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。 HEAD **不受支持**，返回 405 METHOD_NOT_ALLOWED（`Allow: GET`）。 原因：Go 1.22+ 的 GET 路由同时匹配 HEAD，若放行就会完整打包（大目录 = 数十秒 CPU + 一份临时 zip）而响应体被丢弃，且不写 model.package_download 审计—— 等于零痕迹地反复消耗资源。本路由的语义是"取走一个 zip"，探活没有意义。 大小上限按**交付物**判定：估算计入每条目的 zip 结构开销（本地头 + 中央目录 + 两次名字）， 条目数上限 10000，且在写入过程中与收尾时各复查一次落盘字节，绝不交付超限包。
          */
         get: {
             parameters: {
@@ -579,9 +579,11 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 待审条目 */
+                /** @description 待审条目（按 updated_at DESC 排序，最新优先）。返回满一页时附带 `X-Next-Cursor` 响应头：把它作为下一次请求的 `cursor` 即可取更早的条目。 没有这个头表示已到末页。 */
                 200: {
                     headers: {
+                        /** @description 续页游标（不透明）。响应体是冻结的裸数组，因此游标走响应头；老客户端忽略即可。 */
+                        "X-Next-Cursor"?: string;
                         [name: string]: unknown;
                     };
                     content: {
@@ -1170,7 +1172,36 @@ export interface paths {
             };
             cookie?: never;
         };
-        get?: never;
+        /**
+         * 组成员 ID（整体替换前先看得到成员）
+         * @description `PUT` 是**整体替换**：没有这条读接口时，界面只剩一个"逗号分隔的用户 ID"输入框， 用户看不到现在有谁、也看不出自己正在清空谁。组是受限标签的唯一授权依据， 一次手滑就等于把该组的读取权限撤光。
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description 成员 ID */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            userIds: string[];
+                        };
+                    };
+                };
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
         /** 整体替换组成员 */
         put: {
             parameters: {
@@ -2069,6 +2100,11 @@ export interface components {
             redacted: boolean;
             /** @description 模型当前 row_version（审核聚合版本）。PATCH /admin/reviews/{rev} 的 If-Match 必须使用 "r-<revisionId>-<version>"；审核会改变该版本，旧值将被 412 拒绝。 */
             version?: number;
+            /**
+             * Format: date-time
+             * @description 队列排序键（`updated_at DESC, id ASC`），也是 `X-Next-Cursor` 的依据。 注意它不同于 `submittedAt`（后者是候选版本的创建时间）。
+             */
+            updatedAt?: string;
             /** Format: date-time */
             submittedAt: string;
         };

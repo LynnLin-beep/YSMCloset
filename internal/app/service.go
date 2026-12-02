@@ -51,7 +51,11 @@ type Service interface {
 	PreviewResource(ctx context.Context, p domain.Principal, id domain.ModelID, rev domain.RevisionID, artifactID string, adminRoute bool) (*PreviewResource, error)
 
 	// ---- 审核（管理面）----
-	Reviews(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, error)
+	// Reviews 返回一页待审条目与**续页游标**（没有更多时为空串）。
+	//
+	// 游标必须真的回传：只接受不回传时，客户端永远只能拿第一页，积压超过一页后
+	// 最早的待审条目会从界面上消失（看起来像"没人提交"）。
+	Reviews(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, string, error)
 	DecideReview(ctx context.Context, p domain.Principal, rev domain.RevisionID, expectedVersion int64, decision ReviewDecision) (*domain.ReviewItem, error)
 
 	// ---- 根目录与作业 ----
@@ -81,6 +85,8 @@ type Service interface {
 	Groups(ctx context.Context, p domain.Principal) ([]domain.Group, error)
 	CreateGroup(ctx context.Context, p domain.Principal, name string) (*domain.Group, error)
 	SetGroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID, userIDs []domain.UserID) error
+	// GroupMembers 返回组成员 ID（管理员）。整体替换之前必须先看得到成员。
+	GroupMembers(ctx context.Context, p domain.Principal, id domain.GroupID) ([]domain.UserID, error)
 
 	Tags(ctx context.Context, p domain.Principal, typ *domain.TagType, after string, limit int) ([]domain.Tag, error)
 	CreateTag(ctx context.Context, p domain.Principal, typ domain.TagType, name string) (*domain.Tag, error)

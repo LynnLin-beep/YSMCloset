@@ -63,6 +63,7 @@ var routeSpecs = []routeSpec{
 
 	{method: http.MethodGet, path: "/admin/groups", bind: func(s *server) http.HandlerFunc { return s.groups }},
 	{method: http.MethodPost, path: "/admin/groups", bind: func(s *server) http.HandlerFunc { return s.createGroup }},
+	{method: http.MethodGet, path: "/admin/groups/{id}/members", bind: func(s *server) http.HandlerFunc { return s.groupMembers }},
 	{method: http.MethodPut, path: "/admin/groups/{id}/members", bind: func(s *server) http.HandlerFunc { return s.setGroupMembers }},
 
 	// 模型组（同一模型的多个版本）与上面的 ACL 用户组是两种资源，因此另立路径段。

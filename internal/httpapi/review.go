@@ -32,10 +32,15 @@ func (s *server) reviews(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	items, err := s.svc.Reviews(r.Context(), *p, q.Get("cursor"), limit)
+	items, next, err := s.svc.Reviews(r.Context(), *p, q.Get("cursor"), limit)
 	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	// 续页游标走响应头而不是包一层对象：响应体是**冻结的**裸数组，包对象是破坏性变更。
+	// 头是可加的，老客户端忽略它即可；新客户端拿它换下一页。
+	if next != "" {
+		w.Header().Set("X-Next-Cursor", next)
 	}
 	writeJSON(w, http.StatusOK, nonNil(items))
 }

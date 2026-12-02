@@ -302,7 +302,15 @@ paths:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
       responses:
         '200':
-          description: 待审条目
+          description: >-
+            待审条目（按 updated_at DESC 排序，最新优先）。返回满一页时附带
+            `X-Next-Cursor` 响应头：把它作为下一次请求的 `cursor` 即可取更早的条目。
+            没有这个头表示已到末页。
+          headers:
+            X-Next-Cursor:
+              description: >-
+                续页游标（不透明）。响应体是冻结的裸数组，因此游标走响应头；老客户端忽略即可。
+              schema: { type: string }
           content:
             application/json:
               schema:
@@ -556,6 +564,26 @@ paths:
   /admin/groups/{id}/members:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [admin]
+      summary: 组成员 ID（整体替换前先看得到成员）
+      description: >-
+        `PUT` 是**整体替换**：没有这条读接口时，界面只剩一个"逗号分隔的用户 ID"输入框，
+        用户看不到现在有谁、也看不出自己正在清空谁。组是受限标签的唯一授权依据，
+        一次手滑就等于把该组的读取权限撤光。
+      responses:
+        '200':
+          description: 成员 ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [userIds]
+                additionalProperties: false
+                properties:
+                  userIds: { type: array, items: { type: string } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
     put:
       tags: [admin]
       summary: 整体替换组成员
@@ -1204,6 +1232,12 @@ components:
           items: { $ref: '#/components/schemas/Diagnostic' }
         redacted: { type: boolean }
         version: { type: integer, description: "模型当前 row_version（审核聚合版本）。PATCH /admin/reviews/{rev} 的 If-Match 必须使用 \"r-<revisionId>-<version>\"；审核会改变该版本，旧值将被 412 拒绝。" }
+        updatedAt:
+          type: string
+          format: date-time
+          description: >-
+            队列排序键（`updated_at DESC, id ASC`），也是 `X-Next-Cursor` 的依据。
+            注意它不同于 `submittedAt`（后者是候选版本的创建时间）。
         submittedAt: { type: string, format: date-time }
     ReviewDecision:
       type: object

@@ -192,4 +192,10 @@ type ReviewItem struct {
 	// 客户端必须原样回传；用其它版本号提交会被 412 拒绝。
 	Version     int64     `json:"version"`
 	SubmittedAt time.Time `json:"submittedAt"`
+	// UpdatedAt 是队列的**排序键**（`updated_at DESC, id ASC`），也用于续页游标。
+	//
+	// 为什么必须暴露它：`/admin/reviews` 接受 cursor 却从不回传续页游标时，管理界面只能
+	// 一页到头（最早的待审条目永远不出现，看起来像"没人提交"）。要回传游标就得知道
+	// 最后一行的排序键，而 SubmittedAt 是 revision 的 created_at，不是排序键。
+	UpdatedAt time.Time `json:"updatedAt"`
 }

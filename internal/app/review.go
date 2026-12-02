@@ -6,18 +6,26 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// Reviews 返回待审队列。
+// Reviews 返回一页待审队列，并给出**续页游标**（没有更多时为空串）。
 //
 // 脱敏口径（设计稿 §4.2）：管理员不具备某模型受限标签的组时不显示元数据，
 // 只保留不透明 revision ID 与状态；redacted=true。
-func (a *App) Reviews(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, error) {
+//
+// 为什么要回传游标：这个接口一直接受 cursor，却从不回传它——于是任何客户端都只能拿到
+// 第一页。队列按 `updated_at DESC` 排序（最新优先），积压超过一页时**最早的待审条目
+// 永远不出现**，看起来像"没人提交过"。
+//
+// 游标就是本页最后一行的排序键 (updated_at, id)，用与检索同一套不透明编码（planner）：
+// 客户端不该解释它，换页时原样回传即可。
+func (a *App) Reviews(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.ReviewItem, string, error) {
 	if !p.IsAdmin() {
-		return nil, domain.ErrForbidden
+		return nil, "", domain.ErrForbidden
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
 	var out []domain.ReviewItem
+	var next string
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		vis, err := a.authorizer.Resolve(ctx, tx, p)
 		if err != nil {
@@ -65,13 +73,30 @@ func (a *App) Reviews(ctx context.Context, p domain.Principal, after string, lim
 			}
 			out = append(out, item)
 		}
+		// 只有"满页"才可能还有下一页：少于一页说明已经到底，不回传游标（客户端据此停止）。
+		if len(items) == limit && len(items) > 0 {
+			last := items[len(items)-1]
+			next = a.planner.Encode(domain.CursorPosition{
+				UpdatedAtMicro: last.UpdatedAt.UnixMicro(),
+				ModelID:        last.ModelID,
+				// 队列没有筛选条件，但仍要一个非空 hash：Codec.Decode 把空 hash 当
+				// "不是本服务签发的游标"（防伪造）。
+				FilterHash:   reviewFilterHash,
+				UserID:       string(vis.UserID),
+				PolicyEpoch:  vis.PolicyEpoch,
+				CatalogEpoch: vis.CatalogEpoch,
+			})
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return out, nil
+	return out, next, nil
 }
+
+// reviewFilterHash 是审核队列游标的固定筛选标签（该队列没有筛选条件）。
+const reviewFilterHash = "reviews:pending"
 
 // DecideReview 处理审核结论：批准则发布候选版本并按结论绑定年龄分级。
 //
