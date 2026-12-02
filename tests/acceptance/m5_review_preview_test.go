@@ -3,6 +3,7 @@ package acceptance
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -71,6 +72,26 @@ func TestAdminReviewPreviewRoutes(t *testing.T) {
 	}
 	if len(ir) == 0 {
 		t.Fatal("审核预览返回的 IR 是空的")
+	}
+
+	// 审核通道还要能取到**贴图**：审核要判的正是贴图缺失/串色/UV 错，只给几何等于让审核盲批。
+	// 资源路由 (/admin/reviews/{rev}/resources/{rid}) 与预览路由同权限，路径上没有模型 ID。
+	refs, _ := ir["resources"].([]any)
+	if len(refs) == 0 {
+		t.Fatalf("IR 里没有 resources，无法验证贴图通道：%v", ir)
+	}
+	ref, _ := refs[0].(map[string]any)
+	rid, _ := ref["id"].(string)
+	if rid == "" {
+		t.Fatalf("IR resources[0] 缺 id：%v", ref)
+	}
+	res := admin.Do(http.MethodGet, "/api/v1/admin/reviews/"+string(second.RevisionID)+"/resources/"+rid, nil)
+	res.mustStatus(t, http.StatusOK, "review resource")
+	if ct := res.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/") {
+		t.Fatalf("审核资源 Content-Type=%q，期望 image/*", ct)
+	}
+	if len(res.Body) == 0 {
+		t.Fatal("审核资源响应体为空")
 	}
 
 	// 2) 管理权不带来读取权：非管理员打同一条路由必须 404（不是 403：不暴露存在性）。

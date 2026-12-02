@@ -33,7 +33,7 @@ vi.mock('../api/client', async (importOriginal) => {
 
 import { TagPolicyPage } from './TagPolicyPage';
 
-const TAGS: Tag[] = [{ id: 'tag-1', type: 'rating', name: 'R18', canonical: 'r18', count: 3 }];
+const TAGS: Tag[] = [{ id: 'tag-1', type: 'rating', name: 'R18', canonical: 'r18' }];
 const GROUPS: Group[] = [{ id: 'group-a', name: 'A 组' }];
 const POLICY: TagPolicy = {
   tagId: 'tag-1',
@@ -71,7 +71,11 @@ describe('TagPolicyPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
 
     await waitFor(() => expect(mocks.setTagPolicy).toHaveBeenCalledTimes(1));
-    const [tagId, groups, ifMatch] = mocks.setTagPolicy.mock.calls[0];
+    const call = mocks.setTagPolicy.mock.calls[0];
+    if (call === undefined) {
+      throw new Error('setTagPolicy 未被调用');
+    }
+    const [tagId, groups, ifMatch] = call;
     expect(tagId).toBe('tag-1');
     expect(groups).toEqual(['group-a']);
     // 版本必须是 GET 下发的那个微秒值：用 updatedAt 拼会永远对不上（JS Date 只有毫秒）。

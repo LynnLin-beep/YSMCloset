@@ -25,11 +25,12 @@ export type Tag = components['schemas']['Tag'];
 export type TagType = components['schemas']['TagType'];
 export type ReviewItem = components['schemas']['ReviewItem'];
 /**
- * 冻结的 OpenAPI ReviewItem 未声明 `version`，但 httpapi 的 DTO 会额外输出
- * `version`（= revision.generation），用于 PATCH /admin/reviews/{rev} 的 If-Match。
- * 这是契约与实现的已知漂移；前端从响应里读取该字段，并不复制权限规则。
+ * 审核条目。契约里 `version` 是**可选**字段（它等于模型的 row_version，供
+ * PATCH /admin/reviews/{rev} 的 If-Match 使用），而 httpapi 总是会输出它。
+ * 这里收窄成必需：否则每次构造 `"r-<rev>-<version>"` 都要写非空断言，
+ * 一旦后端漏字段就会把 `"r-rev-undefined"` 发出去（412 而不是明确的错误）。
  */
-export type ReviewQueueItem = ReviewItem & { readonly version?: number };
+export type ReviewQueueItem = Omit<ReviewItem, 'version'> & { readonly version: number };
 export type ReviewDecision = components['schemas']['ReviewDecision'];
 export type User = components['schemas']['User'];
 export type Group = components['schemas']['Group'];
@@ -293,18 +294,26 @@ export const api = {
     )}/resources/${encodeURIComponent(resourceId)}`;
   },
 
+  /** 审核预览的资源地址（路径上刻意没有模型 ID，见 httpapi 的审核路由）。 */
+  reviewResourceUrl(revisionId: string, resourceId: string): string {
+    return `${API_BASE}/admin/reviews/${encodeURIComponent(revisionId)}/resources/${encodeURIComponent(
+      resourceId,
+    )}`;
+  },
+
   /** 按资源 ID 取二进制（同源、类型白名单由服务端保证）。 */
   async fetchResource(modelId: string, revisionId: string, resourceId: string): Promise<Blob> {
-    const response = await fetch(api.resourceUrl(modelId, revisionId, resourceId), {
-      credentials: 'same-origin',
-      cache: 'no-store',
-      redirect: 'error',
-      headers: { Accept: 'image/png, image/jpeg' },
-    });
-    if (!response.ok) {
-      throw new ApiError(response.status, `HTTP_${response.status}`, '资源不可用');
-    }
-    return response.blob();
+    return fetchBlob(api.resourceUrl(modelId, revisionId, resourceId));
+  },
+
+  /**
+   * 审核通道取资源。
+   *
+   * 为什么不能复用 fetchResource：审核路由的路径里**没有** modelId（避免被用来枚举模型），
+   * 权限判定是"管理员 + 该模型受限标签的组要求"，服务端已实现并有验收覆盖。
+   */
+  async fetchReviewResource(revisionId: string, resourceId: string): Promise<Blob> {
+    return fetchBlob(api.reviewResourceUrl(revisionId, resourceId));
   },
 
   async listReviews(cursor?: string | null, limit = 20): Promise<ReviewQueueItem[]> {
@@ -430,4 +439,18 @@ export function reviewETag(revisionId: string, version: number): string {
  */
 export function policyETag(tagId: string, version: number): string {
   return `"p-${tagId}-${version}"`;
+}
+
+// fetchBlob 取同源二进制（预览资源）。两条资源路由共用同一套失败语义与 Accept 头。
+async function fetchBlob(url: string): Promise<Blob> {
+  const response = await fetch(url, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+    headers: { Accept: 'image/png, image/jpeg' },
+  });
+  if (!response.ok) {
+    throw new ApiError(response.status, `HTTP_${response.status}`, '资源不可用');
+  }
+  return response.blob();
 }

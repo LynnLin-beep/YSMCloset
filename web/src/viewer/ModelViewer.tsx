@@ -13,7 +13,13 @@ type Phase = 'loading' | 'ready' | 'unsupported' | 'error';
 export interface ModelViewerProps {
   readonly modelId: string;
   readonly revisionId: string;
-  /** library：已发布预览（可加载贴图）；review：待审预览（审核资源路由不在冻结契约内，暂不加载贴图）。 */
+  /**
+   * library：已发布预览（/models/{id}/revisions/{rev}/…）；
+   * review：待审预览（/admin/reviews/{rev}/…，路径上没有模型 ID）。
+   *
+   * 两条通道都加载贴图——审核要判的正是"贴图缺失/串色/UV 错"，只给灰模等于让审核盲批。
+   * 权限由服务端保证（管理员 + 该模型受限标签的组要求，越权 404）。
+   */
   readonly channel?: 'library' | 'review';
 }
 
@@ -72,10 +78,10 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
         channel === 'review'
           ? api.getReviewPreview(revisionId, controller.signal)
           : api.getPreview(modelId, revisionId, controller.signal);
-      const fetcher =
-        channel === 'library'
-          ? (resourceId: string) => api.fetchResource(modelId, revisionId, resourceId)
-          : undefined;
+      const fetcher = (resourceId: string) =>
+        channel === 'review'
+          ? api.fetchReviewResource(revisionId, resourceId)
+          : api.fetchResource(modelId, revisionId, resourceId);
 
       const ir = await loadIR;
       await viewer.load(ir, fetcher);
@@ -232,12 +238,6 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
             modelKey={modelId}
             onPlay={(clipId) => viewerRef.current?.playClip(clipId)}
           />
-
-          {channel === 'review' ? (
-            <p className="muted small">
-              审核预览：冻结契约未包含审核资源路由，因此这里只渲染几何，不加载贴图。
-            </p>
-          ) : null}
 
           {warnings.length > 0 ? (
             <details className="warnings">

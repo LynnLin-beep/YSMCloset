@@ -327,6 +327,9 @@ export function RoulettePanel({ roulette, clipIds, modelKey = null, onPlay }: Ro
                 );
               }
 
+              // onClick 必须传**页内**下标：activate 会先把 index 夹到
+              // [0, SLOTS_PER_PAGE-1] 再取当页槽位。传全局下标（第 2 页是 8..15）会被夹成 7，
+              // 于是翻到第 2 页后点任何槽都激活第 8 个槽（键盘路径本来就用 focus=页内，无此问题）。
               return (
                 <li key={slot.index}>
                   <button
@@ -343,7 +346,7 @@ export function RoulettePanel({ roulette, clipIds, modelKey = null, onPlay }: Ro
                         dispatch({ type: 'focus', index: localIndex });
                       }
                     }}
-                    onClick={() => dispatch({ type: 'activate', index: slot.index })}
+                    onClick={() => dispatch({ type: 'activate', index: localIndex })}
                   >
                     <span className="slot-index" aria-hidden="true">
                       {slot.index + 1}
