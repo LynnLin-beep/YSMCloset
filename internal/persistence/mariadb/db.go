@@ -60,8 +60,8 @@ type DB struct {
 	sql *sql.DB
 	// noGroupHead 是物化组头读路径的**反向**开关（零值 = 用物化，见 db_grouphead.go）。
 	noGroupHead bool
-	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ 默认 4096，见 db_grouphead.go）。
-	groupHeadLimit int
+	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50，见 db_grouphead.go）。
+	groupHeadRatio int
 	// facetParallel 是分面分批的并发上限（0 ⇒ 默认 4，见 SetFacetParallelism）。
 	facetParallel int
 	// facetSem 由 facetParallel 定容，全库共享（见 search.go 的分面并行）。
@@ -333,7 +333,7 @@ func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx)
 		return fmt.Errorf("mariadb: begin: %w", err)
 	}
 	t := &tx{
-		q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadLimit: db.groupHeadLimit,
+		q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadRatio: db.groupHeadRatio,
 		pool: db.facetPool, facetSem: db.facetSem,
 	}
 
@@ -390,8 +390,8 @@ type tx struct {
 
 	// noGroupHead 让事务内的 modelRepo 继承 DB 的物化组头开关（见 db_grouphead.go）。
 	noGroupHead bool
-	// groupHeadLimit 同理：继承 DB 上的回退集上限配置。
-	groupHeadLimit int
+	// groupHeadRatio 同理：继承 DB 上的比例阈值配置。
+	groupHeadRatio int
 }
 
 var _ app.Tx = (*tx)(nil)
@@ -400,7 +400,7 @@ func (t *tx) Identities() app.IdentityRepo { return &identityRepo{q: t.q} }
 func (t *tx) Sessions() app.SessionRepo    { return &sessionRepo{q: t.q} }
 func (t *tx) Models() app.ModelRepo {
 	return &modelRepo{
-		q: t.q, noGroupHead: t.noGroupHead, groupHeadLimit: t.groupHeadLimit,
+		q: t.q, noGroupHead: t.noGroupHead, groupHeadRatio: t.groupHeadRatio,
 		pool: t.pool, facetSem: t.facetSem,
 	}
 }

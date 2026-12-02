@@ -255,14 +255,15 @@ func CacheConfig() app.Config {
 // 生效值都由它派生，doctor 也读同一个函数，不会出现"日志说启用、实际走现算"的分叉。
 func GroupHeadEnabled() bool { return envFlagDefaultOn("YMM_GROUP_HEAD") }
 
-// GroupHeadLimit 返回回退集 H 的**每分支读行预算**（`YMM_GROUP_HEAD_LIMIT`，默认 8192）。
+// GroupHeadRatio 返回"需要补正的组占总组数"的比例阈值（`YMM_GROUP_HEAD_RATIO`，默认 50）。
 //
-// 单位说明见 mariadb/grouphead.go 的 collectMismatchGroups：分支的每一行是一个不匹配成员，
-// 所以这个数实际限住"不匹配模型数"，H 的组数必然 ≤ 它（ADR 0007）。
+// 语义与取值依据见 mariadb/grouphead.go 的 defaultCorrectionRatioPercent（ADR 0008）：
+// 超过这个比例就退回现算。比例制让同一个数据形状在不同规模的库上得到同一个结论，
+// 而旧的绝对行数预算（YMM_GROUP_HEAD_LIMIT）在 50 万模型上会把快路径永久关掉。
 //
 // 未设置/非法/非正一律返回 0（交给适配器回落默认值）——与 envBytes/envDuration 同一裁决：
 // 一个手误不该让服务起不来，也不该把物化静默关掉。
-func GroupHeadLimit() int { return envCount("YMM_GROUP_HEAD_LIMIT") }
+func GroupHeadRatio() int { return envCount("YMM_GROUP_HEAD_RATIO") }
 
 // FacetParallelism 返回分面分批的并发上限（`YMM_FACET_PARALLEL`）。
 //
@@ -401,7 +402,7 @@ func Build(opts Options) (*Runtime, error) {
 			StaleMaxFactor:     cacheCfg.StaleMaxFactor,
 			// 物化组头（§14.2）：与 openStore 里 SetGroupHead 用的是同一个函数。
 			GroupHeadDisabled: !GroupHeadEnabled(),
-			GroupHeadLimit:    GroupHeadLimit(),
+			GroupHeadRatio:    GroupHeadRatio(),
 		},
 	})
 	if err != nil {
@@ -698,7 +699,7 @@ func openStore(opts Options) (Store, error) {
 		}
 		// 物化组头（设计稿 §14.2）：默认开启；YMM_GROUP_HEAD=0 退回现算收敛。
 		db.SetGroupHead(GroupHeadEnabled())
-		db.SetGroupHeadLimit(GroupHeadLimit())
+		db.SetGroupHeadRatio(GroupHeadRatio())
 		// 分面分批并行（YMM_FACET_PARALLEL，默认 4）：写后重建的分面段是最大单项。
 		db.SetFacetParallelism(FacetParallelism())
 		return db, nil
@@ -709,7 +710,7 @@ func openStore(opts Options) (Store, error) {
 		}
 		// 与 MariaDB 同一条：默认用物化组头，YMM_GROUP_HEAD=0 退回现算。
 		db.SetGroupHead(GroupHeadEnabled())
-		db.SetGroupHeadLimit(GroupHeadLimit())
+		db.SetGroupHeadRatio(GroupHeadRatio())
 		return db, nil
 	default:
 		return nil, errors.New("wire: 需要存储后端：设置 DSN（MariaDB）或 SQLitePath（SQLite 备选）")

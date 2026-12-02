@@ -37,8 +37,8 @@ type DB struct {
 	sql *sql.DB
 	// noGroupHead 是物化组头读路径的**反向**开关（零值 = 用物化，见 db_grouphead.go）。
 	noGroupHead bool
-	// groupHeadLimit 是回退集 H 的每分支读行预算（0 ⇒ 默认 8192，见 db_grouphead.go）。
-	groupHeadLimit int
+	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50，见 db_grouphead.go）。
+	groupHeadRatio int
 }
 
 var _ app.Store = (*DB)(nil)
@@ -129,7 +129,7 @@ func (db *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx
 	if err != nil {
 		return fmt.Errorf("sqlite: begin: %w", err)
 	}
-	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadLimit: db.groupHeadLimit}
+	t := &tx{q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadRatio: db.groupHeadRatio}
 
 	// 只要没提交就回滚，无论以何种方式离开（返回、错误、panic、runtime.Goexit）。
 	// 旧写法只在 panic 分支回滚，t.Fatalf（Goexit）会让事务一直开着并占住连接。
@@ -167,8 +167,8 @@ type tx struct {
 
 	// noGroupHead 让事务内的 modelRepo 继承 DB 的物化组头开关（见 db_grouphead.go）。
 	noGroupHead bool
-	// groupHeadLimit 同理：继承 DB 上的回退集上限配置。
-	groupHeadLimit int
+	// groupHeadRatio 同理：继承 DB 上的比例阈值配置。
+	groupHeadRatio int
 
 	identities *identityRepo
 	sessions   *sessionRepo
@@ -203,7 +203,7 @@ func (t *tx) Sessions() app.SessionRepo {
 
 func (t *tx) Models() app.ModelRepo {
 	if t.models == nil {
-		t.models = &modelRepo{q: t.q, noGroupHead: t.noGroupHead, groupHeadLimit: t.groupHeadLimit}
+		t.models = &modelRepo{q: t.q, noGroupHead: t.noGroupHead, groupHeadRatio: t.groupHeadRatio}
 	}
 	return t.models
 }

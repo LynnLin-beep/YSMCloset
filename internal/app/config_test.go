@@ -304,24 +304,27 @@ func TestGroupHeadConfigDefaults(t *testing.T) {
 	}
 }
 
-// TestGroupHeadLimitConfig 钉住回退集上限的默认值与回落（支撑 Fix round 2）。
+// TestGroupHeadRatioConfig 钉住比例阈值的默认值与回落（ADR 0008）。
 //
 // 为什么这条重要：这是**性能开关**，配错不会报错、只会静默把物化路径关掉
-// （0 = 永不物化）或让它在目标规模上翻车（太小）。所以：默认 4096、<=0 一律回落。
-func TestGroupHeadLimitConfig(t *testing.T) {
-	if got := DefaultConfig().GroupHeadLimit; got != DefaultGroupHeadLimit {
-		t.Fatalf("默认 GroupHeadLimit = %d, want %d", got, DefaultGroupHeadLimit)
+// （0 = 永不物化）或让它在目标规模上翻车。所以：默认 50%、<=0 一律回落。
+//
+// 从"绝对行数上限"改成"比例阈值"是因为绝对值与规模绑死（ADR 0007/0008）：
+// 同一个受限比例在 5 万模型上走快路径、在 50 万模型上被永久挡住。
+func TestGroupHeadRatioConfig(t *testing.T) {
+	if got := DefaultConfig().GroupHeadRatio; got != DefaultGroupHeadRatio {
+		t.Fatalf("默认 GroupHeadRatio = %d, want %d", got, DefaultGroupHeadRatio)
 	}
-	if DefaultGroupHeadLimit != 4096 {
-		t.Fatalf("DefaultGroupHeadLimit = %d, want 4096（50k×2 + 3%% 受限头时 H≈736，512 会把整条路径翻回现算）",
-			DefaultGroupHeadLimit)
+	if DefaultGroupHeadRatio != 50 {
+		t.Fatalf("DefaultGroupHeadRatio = %d, want 50（52%% 时快路径 436ms vs 现算 487ms，越过即翻转）",
+			DefaultGroupHeadRatio)
 	}
-	for _, c := range []Config{{}, {GroupHeadLimit: 0}, {GroupHeadLimit: -1}} {
-		if got := c.normalized().GroupHeadLimit; got != DefaultGroupHeadLimit {
-			t.Fatalf("normalized().GroupHeadLimit = %d, want %d（<=0 必须回落）", got, DefaultGroupHeadLimit)
+	for _, c := range []Config{{}, {GroupHeadRatio: 0}, {GroupHeadRatio: -1}} {
+		if got := c.normalized().GroupHeadRatio; got != DefaultGroupHeadRatio {
+			t.Fatalf("normalized().GroupHeadRatio = %d, want %d（<=0 必须回落）", got, DefaultGroupHeadRatio)
 		}
 	}
-	if got := (Config{GroupHeadLimit: 8192}).normalized().GroupHeadLimit; got != 8192 {
-		t.Fatalf("显式 GroupHeadLimit = %d, want 8192", got)
+	if got := (Config{GroupHeadRatio: 25}).normalized().GroupHeadRatio; got != 25 {
+		t.Fatalf("显式 GroupHeadRatio = %d, want 25", got)
 	}
 }

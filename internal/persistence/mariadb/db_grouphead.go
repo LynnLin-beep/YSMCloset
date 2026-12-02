@@ -22,18 +22,20 @@ func (db *DB) SetGroupHead(enabled bool) {
 	db.noGroupHead = !enabled
 }
 
-// SetGroupHeadLimit 设置回退集 H 的规模上限（0/负值 ⇒ 默认 defaultGroupHeadCorrectionLimit）。
+// SetGroupHeadRatio 设置"需要补正的组占总组数"的比例阈值（百分比；0/负值 ⇒ 默认 50）。
 //
-// 为什么可配：这是**性能开关**，而不同部署的组规模差一个数量级（单机 5k 组 vs 50k 组）。
-// 写死的任何值都会在某一边翻车——Fix round 2 的 512 就是在 50k×2 + 3% 受限数据上
-// 把 736 个被挡头判成"超限"，于是每条请求都退回现算（重建 363.6 ms）。默认提到 4096，
-// 并用 YMM_GROUP_HEAD_LIMIT 留给运维按自己的库调。
-func (db *DB) SetGroupHeadLimit(limit int) {
+// 为什么是比例而不是绝对行数（2026-11-30 实测裁决，ADR 0008）：绝对值与规模绑死——
+// "不匹配行数 ≈ 受限比例 × 模型数"随库线性增长，同一个受限比例在 5 万模型上走快路径、
+// 在 50 万模型上被永久挡住（15,000 行 > 8192），每条请求都退回现算。
+//
+// 50% 的依据：50k×2 实测，需要补正的组占比 52% 时快路径 436 ms vs 现算 487 ms（只快 10%，
+// 越过就翻转），26% 时 315 vs 526 ms。比例制让同一个数据形状在不同规模上得到同一个结论。
+func (db *DB) SetGroupHeadRatio(percent int) {
 	if db == nil {
 		return
 	}
-	if limit < 0 {
-		limit = 0
+	if percent < 0 {
+		percent = 0
 	}
-	db.groupHeadLimit = limit
+	db.groupHeadRatio = percent
 }

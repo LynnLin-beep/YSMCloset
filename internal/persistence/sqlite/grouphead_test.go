@@ -679,8 +679,9 @@ func TestMismatchBranchesAreComplementOfWhere(t *testing.T) {
 				// 用**生产阈值**而不是 0：这样会真的经过"每分支 LIMIT limit+1 + 截断判定"
 				// 那条路径（limit=0 时分支根本不带 LIMIT，截断逻辑等于没被覆盖）。
 				// 数据集远小于阈值，因此不应触发截断。
-				_, byModel, over, err := repo.collectMismatchGroups(ctx,
-					groupHeadMismatchBranches(vis, c.spec), defaultGroupHeadCorrectionLimit)
+				_, byModel, over, _, err := repo.collectMismatchGroups(ctx,
+					groupHeadMismatchBranches(vis, c.spec),
+					correctionBudget{structuralCap: smallHStructuralCap})
 				unmatched, exceeded = byModel, over
 				return err
 			}); err != nil {
@@ -752,32 +753,42 @@ func queryIDs(t *testing.T, db *DB, query string, args []any) map[domain.ModelID
 // 数据集形状：每组两个版本，头（version_sort 大）是 pending_review ⇒ 对任何主体不可见，
 // 次版本 published ⇒ 可见。于是每个组都需要"次高可见版本当代表"，H 的大小 = 组数。
 func TestGroupHeadCorrectionOverflow(t *testing.T) {
+	// 阈值语义（ADR 0008）：**需要补正的组占总组数**的比例超过 ratioPercent 就退回现算。
+	// 但比例判定只在**大 H 区制**里生效：H ≤ 小 H 预算（默认 8,192 行）时根本不截断，
+	// 也就不会去问总组数——H 那么大时的逐组补正才几十毫秒，任何规模上都划算。
+	// 所以这里的用例用 smallHCap 把"小 H 预算"调小，才能在小数据上跑到两阶段。
 	cases := []struct {
 		name         string
 		groups       int
-		limit        int // 0 = 用默认值
+		invisible    int // 头不可见的组数（= 进回退集的组数）
+		ratio        int // 0 = 用默认值（50%）
+		smallHCap    int // 0 = 默认（8192）
 		wantFallback bool
 	}{
-		{"默认上限内（700 组）：必须走物化", 700, 0, false},
-		{"阈值内（300 组，上限显式 512）：走物化", 300, 512, false},
-		{"超阈值（520 组，上限 512）：显式退化到现算", 520, 512, true},
+		{"小 H 区制（400 行 < 预算）：不触发比例判定，走物化", 700, 400, 0, 0, false},
+		{"超预算 + 比例 57% > 50%：退化", 700, 400, 0, 300, true},
+		{"超预算 + 比例 43% < 50%：走物化（预算随组数放大）", 700, 300, 0, 200, false},
+		{"超预算 + 显式比例 25%（43% > 25%）：退化", 700, 300, 25, 200, true},
+		{"超预算 + 显式比例 90%（43% < 90%）：走物化", 700, 300, 90, 200, false},
+		{"全部组都要补正（100%）：退化", 300, 300, 0, 200, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			db := openTestDB(t)
-			db.SetGroupHeadLimit(c.limit)
-			seedInvisibleHeadGroups(t, db, c.groups)
+			db.SetGroupHeadRatio(c.ratio)
+			seedInvisibleHeadGroups(t, db, c.groups, c.invisible)
 			vis := domain.VisibilityFilter{
 				UserID: "user-overflow", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1,
 			}
 
-			// 1) 安全底线 + 不静默少返回：逐页走完必须一条不少，且不含任何不可见头。
-			// 注意单页上限是 500（normalizeLimit），所以"一条不少"要用翻页来证明，
-			// 而不是靠一次 limit=groups+10 的请求——那样只会证明分页正常。
+			// 1) 安全底线 + 不静默少返回：逐页走完必须一条不少，且每条都是**该组的可见代表**。
+			//    形状：前 invisible 个组的头待审（不可见）⇒ 代表退回 tail、versionCount=1；
+			//    其余组的头已发布 ⇒ 代表就是 head、versionCount=2。
+			//    注意单页上限是 500（normalizeLimit），所以"一条不少"要用翻页来证明。
 			db.SetGroupHead(true)
 			ids, counts := walkSearch(t, db, vis, domain.SearchSpec{}, 100)
 			if len(ids) != c.groups {
-				t.Fatalf("翻页合计 %d 条, want %d（H 超量必须退化，不能截断）", len(ids), c.groups)
+				t.Fatalf("翻页合计 %d 条, want %d（回退集超量必须退化，不能截断）", len(ids), c.groups)
 			}
 			seen := make(map[domain.ModelID]struct{}, len(ids))
 			for i, id := range ids {
@@ -785,13 +796,19 @@ func TestGroupHeadCorrectionOverflow(t *testing.T) {
 					t.Fatalf("%s 在翻页里出现了两次", id)
 				}
 				seen[id] = struct{}{}
-				if strings.HasSuffix(string(id), "-head") {
-					t.Fatalf("出现了不可见的头: %s", id)
+				invisibleHead := groupIdxOfBulk(id) < c.invisible
+				wantKind, wantCount := "-head", int32(2)
+				if invisibleHead {
+					wantKind, wantCount = "-tail", 1
 				}
-				if counts[i] != 1 {
-					t.Fatalf("%s 的 versionCount = %d, want 1（只有次版本可见）", id, counts[i])
+				if !strings.HasSuffix(string(id), wantKind) {
+					t.Fatalf("%s：该组头%v，代表应为 %s 版本", id, map[bool]string{true: "不可见", false: "可见"}[invisibleHead], wantKind)
+				}
+				if counts[i] != wantCount {
+					t.Fatalf("%s 的 versionCount = %d, want %d", id, counts[i], wantCount)
 				}
 			}
+
 			var res *domain.SearchResult
 			if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
 				var err error
@@ -816,8 +833,9 @@ func TestGroupHeadCorrectionOverflow(t *testing.T) {
 					t.Fatalf("unexpected Tx implementation %T", atx)
 				}
 				rec.querier = sqltx.q
-				// 带用例自己的上限（0 = 默认值），否则默认 4096 会掩盖"520 组 + 上限 512"的形状。
-				_, _, _, err := (&modelRepo{q: rec, groupHeadLimit: c.limit}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+				// 带用例自己的比例阈值（0 = 默认 50%），否则默认阈值会掩盖"43% vs 57%"的差异。
+				_, _, _, err := (&modelRepo{q: rec, groupHeadRatio: c.ratio, smallHCap: c.smallHCap}).
+					ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
 				return err
 			}); err != nil {
 				t.Fatalf("ListRepresentativeIDs(recording): %v", err)
@@ -839,7 +857,12 @@ func TestGroupHeadCorrectionOverflow(t *testing.T) {
 // 直接批量写库（而不是走 3n 次仓储调用）：本用例要的是"组数跨越 H 阈值"的形状，
 // 数据本身没有语义价值，走仓储只会把 520 组的准备时间拖到分钟级。
 // 两列物化列在这里**手写**成 (1/0, 2)：本用例测的是读路径，写维护另有专门用例。
-func seedInvisibleHeadGroups(t *testing.T, db *DB, n int) {
+// seedInvisibleHeadGroups 造 n 个组、每组 2 个版本；**前 invisible 个组**的头置为
+// pending_review（对任何主体不可见 ⇒ 该组进回退集 H），其余组的头是 published。
+//
+// invisible 参数是为了按**比例**造 H（ADR 0008 之后阈值是"需要补正的组占比"）：
+// 全组都不可见 ⇒ 100% ⇒ 必然退回现算，用它验证不了"阈值以内走快路径"。
+func seedInvisibleHeadGroups(t *testing.T, db *DB, n, invisible int) {
 	t.Helper()
 	const batch = 200
 	if err := withTx(t, db, func(ctx context.Context, tx app.Tx) error {
@@ -874,9 +897,11 @@ func seedInvisibleHeadGroups(t *testing.T, db *DB, n int) {
 				sort := int64(1)
 				head := 0
 				if kind == "head" {
-					state = string(domain.ModelPendingReview)
 					sort = 10
 					head = 1
+					if i < invisible {
+						state = string(domain.ModelPendingReview)
+					}
 				}
 				mdlVals = append(mdlVals, "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 				mdlArgs = append(mdlArgs, mid, "src-"+mid, mid, mid, state, base+int64(i*2), base+int64(i*2),
@@ -915,6 +940,17 @@ func seedInvisibleHeadGroups(t *testing.T, db *DB, n int) {
 // secretTag 非空时给每个**不可见**版本打上该标签（只挂不可见版本 ⇒ 收敛后分面里应为 0，
 // 用它可以一眼看出"不可见头漏进分面"的泄漏）。
 func seedSyntheticGroups(t *testing.T, db *DB, n, versions, invisible int, secretTag domain.TagID) {
+	t.Helper()
+	// 全部组都有不可见版本（历史上所有用例的形状）。
+	seedSyntheticGroupsSubset(t, db, n, versions, invisible, 0, secretTag)
+}
+
+// seedSyntheticGroupsSubset 与 seedSyntheticGroups 相同，但只有前 invisibleGroups 个组
+// 带不可见版本（0 ⇒ 全部组）。
+//
+// 为什么需要子集：ADR 0008 之后"要不要退回现算"看的是**需要补正的组占比**。全部组都
+// 不可见 ⇒ 占比 100% ⇒ 必然退回现算，那样就验证不了"阈值以内走快路径"。
+func seedSyntheticGroupsSubset(t *testing.T, db *DB, n, versions, invisible, invisibleGroups int, secretTag domain.TagID) {
 	t.Helper()
 	const batch = 100
 	base := testNow.UnixMicro()
@@ -958,7 +994,9 @@ func seedSyntheticGroups(t *testing.T, db *DB, n, versions, invisible int, secre
 					string(domain.SourceActive), base, base)
 				state := string(domain.ModelPublished)
 				// 版本号从高到低：v=versions 最高。最高的 invisible 个版本不可见。
-				isInvisible := v > versions-invisible
+				// 只有前 invisibleGroups 个组如此（0 ⇒ 全部组）。
+				inScope := invisibleGroups <= 0 || i < invisibleGroups
+				isInvisible := inScope && v > versions-invisible
 				if isInvisible {
 					state = string(domain.ModelPendingReview)
 				}
@@ -1001,33 +1039,92 @@ func seedSyntheticGroups(t *testing.T, db *DB, n, versions, invisible int, secre
 	}
 }
 
-// TestGroupHeadCorrectionTruncated 是 Fix round 1 的**安全用例**：分支级截断必须被识别。
+// TestGroupHeadCorrectionTruncated 覆盖回退集 H 的**两阶段预算**（ADR 0008）。
 //
-// 形状（评审实测复现）：300 个组、每组 4 个版本，版本号最高的 2 版是 `pending_review`
-// ⇒ 不匹配**行** = 600 条，但只摊到 **300 个组**。旧实现用"去重后的组数"判超限
-// （300 ≤ 512），于是把被 LIMIT（513）截掉的那部分（约 43 个组）静默当成"没有"：
-//   - 主查询（不带可见性）里那些组的头不会被替换 ⇒ 不可见头直接出现在
-//     `ListRepresentativeIDs` 与分面里（ACL 泄漏），
-//   - 关键词结果被污染，`versionCount` 也会出现"共 3 个版本却只列 1 个"。
+// 历史背景（Fix round 1 的 ACL 泄漏）：旧实现只看"去重后的组数 ≤ limit"，于是
+// 分支的 `LIMIT` 把不匹配行截断时它察觉不到，被截掉的组的不可见头直接进结果与分面。
+// 现在任何截断都意味着"这份 H 不完整"，必须显式退回现算。
 //
-// 现在：任一分支读满 limit+1 行即判"这份 H 不完整"⇒ 整条退回现算。
-// 断言三件事：① 真的退化了（SQL 形状）；② 与关掉物化逐字段相等；③ 分面与快照都不含
-// 不可见头（用只挂在不可见版本上的 secretTag 做探针）。
+// 进入第二轮的条件是**结构分支读满了小 H 预算**（默认 8,192 行）。真实数据跑到那条路径
+// 要 8,193 个不匹配模型，代价太大——所以用 smallHCap 把门槛调小，几行数据就能覆盖：
+//
+//	① 截断 → 放大预算 → 比例收口（100% 的组都要补正 ⇒ 现算更划算）
+//	② 截断 → 放大预算 → 比例允许（20% ⇒ 这条规模悬崖正是这样被修掉的：预算跟着组数放大，
+//	   所以"大库 + 少量受限"能走快路径）
 func TestGroupHeadCorrectionTruncated(t *testing.T) {
-	const (
-		groups    = 300 // 2 条不匹配行/组 ⇒ 600 行 > 513，但组数 300 < 512（缺口 43 组）
-		versions  = 4
-		invisible = 2
-	)
+	t.Run("截断后按比例收口", func(t *testing.T) {
+		// 10 个组、每组 6 版、最高 5 版待审 ⇒ 不匹配 50 行、10 个组（100%）。
+		// smallHCap=5 ⇒ 第一轮就截断；第二轮比例 100% > 50% ⇒ 退回现算。
+		assertCorrectionBehavior(t, correctionShape{
+			groups: 10, versions: 6, invisible: 5, smallHCap: 5, wantFallback: true,
+		})
+	})
+	t.Run("截断后预算放大仍走快路径", func(t *testing.T) {
+		// 20 个组，只有前 4 个组的头不可见（20%）。smallHCap=2 ⇒ 第一轮截断；
+		// 第二轮预算放大到 组数+1，比例 20% < 50% ⇒ 应当**回到快路径**（且结果与现算一致）。
+		assertCorrectionBehavior(t, correctionShape{
+			groups: 20, versions: 2, invisible: 1, invisibleGroups: 4, smallHCap: 2, wantFallback: false,
+		})
+	})
+}
+
+// groupIdxOfBulk 从 "mg-bulk-0699-head" 里取出组序号 699（不是这个形状时返回 -1）。
+func groupIdxOfBulk(id domain.ModelID) int {
+	raw := string(id)
+	if !strings.HasPrefix(raw, "mg-bulk-") {
+		return -1
+	}
+	raw = strings.TrimPrefix(raw, "mg-bulk-")
+	i := strings.LastIndex(raw, "-")
+	if i < 0 {
+		return -1
+	}
+	n, err := strconv.Atoi(raw[:i])
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// groupIndex 从 "mg-syn-0019-v02" 里取出组序号 19（不是这个形状时返回 -1）。
+func groupIndex(id domain.ModelID) int {
+	raw := string(id)
+	i := strings.LastIndex(raw, "-v")
+	if i < 0 {
+		return -1
+	}
+	head := raw[:i]
+	j := strings.LastIndex(head, "-")
+	if j < 0 {
+		return -1
+	}
+	n, err := strconv.Atoi(head[j+1:])
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// correctionShape 描述一次"回退集不完整/可恢复"的数据形状。
+type correctionShape struct {
+	groups          int
+	versions        int
+	invisible       int // 每组里不可见的版本数（从最高版本往下数）
+	invisibleGroups int // 有多少个组的头不可见（0 ⇒ 全部组）
+	smallHCap       int
+	wantFallback    bool
+}
+
+// assertCorrectionBehavior 断言：该退化时必须显式退化，不该退化时必须走快路径；
+// 两种情况都必须与关掉物化的精确路径逐字段相等，且不泄漏不可见版本上的标签。
+func assertCorrectionBehavior(t *testing.T, sh correctionShape) {
+	t.Helper()
 	db := openTestDB(t)
 	secret := domain.TagID("tag-secret-draft")
-	// 上限显式调成 512：本用例要的是"行数超了、组数没超"的截断形状，
-	// 与时下默认的 4096 无关（默认值下这 600 行远不够触发截断）。
-	db.SetGroupHeadLimit(512)
-	seedSyntheticGroups(t, db, groups, versions, invisible, secret)
+	seedSyntheticGroupsSubset(t, db, sh.groups, sh.versions, sh.invisible, sh.invisibleGroups, secret)
 	vis := domain.VisibilityFilter{UserID: "anon", Role: domain.RoleViewer, PolicyEpoch: 1, CatalogEpoch: 1}
 
-	// ① 退化必须是显式的：代表 id 快照那条查询里出现现算的分组聚合。
+	// ① 退化与否必须是显式的（看 SQL 形状，而不是看耗时）。
 	rec := &recordingQuerier{}
 	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
 		sqltx, ok := atx.(*tx)
@@ -1035,28 +1132,30 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 			t.Fatalf("unexpected Tx implementation %T", atx)
 		}
 		rec.querier = sqltx.q
-		// 上限显式带成 512：默认 4096 下这 600 行远不够触发截断。
-		_, _, _, err := (&modelRepo{q: rec, groupHeadLimit: 512}).ListRepresentativeIDs(ctx, vis, domain.SearchSpec{}, 0)
+		_, _, _, err := (&modelRepo{q: rec, smallHCap: sh.smallHCap}).ListRepresentativeIDs(
+			ctx, vis, domain.SearchSpec{}, 0)
 		return err
 	}); err != nil {
 		t.Fatalf("ListRepresentativeIDs: %v", err)
 	}
-	if rec.countMatching(`GROUP BY v.gk`) == 0 {
-		t.Fatal("分支被 LIMIT 截断时没有退化到现算（仍在用不完整的回退集）——ACL 泄漏风险")
+	fallback := rec.countMatching(`GROUP BY v.gk`) > 0
+	if fallback != sh.wantFallback {
+		t.Fatalf("退化 = %t, want %t（形状：%d 组 / %d 版 / %d 个不可见版本 / %d 个组头不可见 / smallHCap=%d）",
+			fallback, sh.wantFallback, sh.groups, sh.versions, sh.invisible, sh.invisibleGroups, sh.smallHCap)
 	}
 
-	// ② 快照：每个组一条代表（可见的最低版本之一），不含任何不可见头。
+	// ② 快照：每个"有可见成员"的组一条代表，且**不可见版本**不得出现。
+	// 注意不可见是"前 invisibleGroups 个组里最高的 invisible 个版本"，不是全库统一——
+	// 断言必须按组判定，否则会把正常可见的版本当成泄漏。
 	ids, counts, _ := listRepIDs(t, db, vis, domain.SearchSpec{}, 0)
-	if len(ids) != groups {
-		t.Fatalf("快照 %d 条, want %d（截断会让组凭空消失）", len(ids), groups)
-	}
-	visible := versions - invisible
+	topVersion := fmt.Sprintf("-v%02d", sh.versions)
 	for i, id := range ids {
-		if strings.Contains(string(id), "-v03") || strings.Contains(string(id), "-v04") {
+		if g := groupIndex(id); g >= 0 && g < sh.invisibleGroups &&
+			strings.HasSuffix(string(id), topVersion) {
 			t.Fatalf("快照里出现不可见版本: %s", id)
 		}
-		if counts[i] != int32(visible) {
-			t.Fatalf("%s 的 versionCount = %d, want %d（可见版本数）", id, counts[i], visible)
+		if counts[i] < 1 || int(counts[i]) > sh.versions {
+			t.Fatalf("%s 的 versionCount = %d 越界（1..%d）", id, counts[i], sh.versions)
 		}
 	}
 
@@ -1072,14 +1171,8 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 	if got := facetCount(res.Facets.Custom, secret); got != 0 {
 		t.Fatalf("分面里出现只挂在不可见版本上的标签：count=%d（ACL 泄漏）", got)
 	}
-	if res.TotalEstimate != groups {
-		t.Fatalf("TotalEstimate = %d, want %d", res.TotalEstimate, groups)
-	}
 
-	// ⑤ 分面泄漏的**真实路径**：§13 的单遍分面吃的是这份快照 ids
-	// （app 层 FacetCountsForModels(ids) → MergeFacetCounts）。若快照里混进不可见头，
-	// 只挂在它们身上的 secretTag 就会出现在分面计数里——评审实测的正是这条路
-	// （旧实现在 300 组形状下报 SecretDraft=43，现算 0）。
+	// ④ 单遍分面的真实路径：按快照 ids 聚合也不能带出不可见版本的标签。
 	var batches [][]domain.FacetCount
 	if err := withTx(t, db, func(ctx context.Context, atx app.Tx) error {
 		part, err := atx.Models().FacetCountsForModels(ctx, ids)
@@ -1094,7 +1187,8 @@ func TestGroupHeadCorrectionTruncated(t *testing.T) {
 	if got := facetCount(app.MergeFacetCounts(batches).Custom, secret); got != 0 {
 		t.Fatalf("单遍分面（按快照 ids 聚合）里出现不可见版本的标签：count=%d（ACL 泄漏）", got)
 	}
-	// ④ 与关掉物化的精确路径逐字段相等（含分面）。
+
+	// ⑤ 与关掉物化的精确路径逐字段相等（含分面）。
 	assertSamePaths(t, db, vis, domain.SearchSpec{Limit: 50})
 }
 

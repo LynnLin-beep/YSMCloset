@@ -22,34 +22,26 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// defaultGroupHeadCorrectionLimit 是回退集的**每分支读行预算**的默认值（见
-// collectMismatchGroups：一行 = 一个不匹配成员，所以它实际限住"不匹配模型数"，
-// 而 H 的组数必然 ≤ 它）。
+// defaultCorrectionRatioPercent 是"需要补正的组占总组数的比例"超过多少时退回现算。
 //
-// **2026-11-30 四档数据集重测，从 4096 提到 8192**（50k×2，受限比例从 3% 到 30%）：
+// 为什么是比例制而不是绝对行数（ADR 0008）：绝对预算与规模绑死——"不匹配行数 ≈ 受限
+// 比例 × 模型数"随库线性增长，于是同一个受限比例在 5 万模型上走快路径、在 50 万模型上
+// 被永久挡住（15,000 行 > 8,192），每条请求都退回现算。比例制让**同一个数据形状在不同
+// 规模上得到同一个结论**。
 //
-//	受限比例  不匹配行  默认 4096 下              8192 下
-//	  3%       1,500    181 ms（快路径）           同（不触发）
-//	  6%       3,000    213 ms（快路径）           同（不触发）
-//	 15%       7,484    526 ms（**退回现算**）     **322 ms（快路径）**
-//	 30%      15,000    487 ms（**退回现算**）     同（仍退回，快路径只快 10%，不值得再放大）
+// 为什么是 50%：50k×2 实测，需要补正的组占比 52%（13,000/25,000）时快路径 436 ms、
+// 现算 487 ms——快路径只快 10%，再往上必然翻转；而 26%（6,500 组）时快路径 315 ms
+// vs 现算 526 ms。50% 落在"仍然值得"的一侧边界上，同时挡住"几乎全库都要补正"的病态请求。
 //
-// 旧注释估算"逐组点查 1–3 µs/组、4096 组 5–10 ms"被实测推翻：真实约 **20 µs/组**
-// （7,478 组 143 ms），所以旧上限在"超过 4% 模型带不可读标签"的库上会把快路径整条关掉。
-// 代价是关键词请求多读约 4,000 行（52.3 → 58.3 ms）——详见 collectMismatchGroups 的表。
-// 可用 YMM_GROUP_HEAD_LIMIT 覆盖（见 wire.GroupHeadLimit / DB.SetGroupHeadLimit）。
-const defaultGroupHeadCorrectionLimit = 8192
+// 可用 YMM_GROUP_HEAD_RATIO 覆盖（见 wire.GroupHeadRatio / DB.SetGroupHeadRatio）。
+const defaultCorrectionRatioPercent = 50
 
-// correctionLimit 返回本仓储生效的回退集上限（0 ⇒ 默认值）。
-//
-// 为什么要做成实例配置而不是包级常量：这是**性能开关**，不同部署的库规模差一个数量级
-// （单机 5k 组 vs 50k 组），写死在代码里的任何值都会在某一边翻车——Fix round 2 的
-// 512 就是这么来的。零值回落默认值，保证"忘记配置"不会退化成 0（= 永不物化）。
-func (r *modelRepo) correctionLimit() int {
-	if r.groupHeadLimit > 0 {
-		return r.groupHeadLimit
+// correctionRatioPercent 返回生效的比例阈值（0 ⇒ 默认值）。
+func (r *modelRepo) correctionRatioPercent() int {
+	if r.groupHeadRatio > 0 {
+		return r.groupHeadRatio
 	}
-	return defaultGroupHeadCorrectionLimit
+	return defaultCorrectionRatioPercent
 }
 
 // refreshGroupHeads 在既有写事务内重算给定组的 is_group_head 与 group_version_count。
@@ -279,11 +271,154 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 // 实测 104 ms/请求，前者 11 ms。两者的补集关系有专门的对照用例
 // （TestMismatchPredicateIsComplement）逐行钉住，避免"取反写错 ⇒ 某些组不回退 ⇒ 丢行"。
 func (r *modelRepo) groupHeadCorrections(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) ([]string, bool, error) {
-	groups, _, exceeded, err := r.collectMismatchGroups(ctx, groupHeadMismatchBranches(vis, spec), r.correctionLimit())
+	branches := groupHeadMismatchBranches(vis, spec)
+
+	// 第一轮：**不查总组数**，按"小 H"预算跑。绝大多数请求在这里就结束——
+	// 正常库上 H 是 0~几百行，连预算的边都摸不到，于是这条热路径一次额外查询都不发。
+	got, _, exceeded, truncated, err := r.collectMismatchGroups(ctx, branches, correctionBudget{
+		structuralCap: r.smallHCapOrDefault(),
+	})
+	if err != nil || exceeded || !truncated {
+		return got, exceeded, err
+	}
+
+	// 第二轮：结构分支读满了"小 H"预算 ⇒ H 可能很大。这时才值得付一次头数计数，
+	// 把结构分支的预算放大到"每组 1 行"，并按比例阈值收口（ADR 0008）。
+	//
+	// 为什么要放大：上限原来是**绝对**行数（8192），而"不匹配行数 ≈ 受限比例 × 模型数"
+	// 随库线性增长——50 万模型 + 3% 不可读标签 = 15,000 行，会被 8192 永久挡住，
+	// 于是每条请求都退回现算（50k 实测 417 ms，500k 粗估 4 s 量级）。
+	// 放大到 groups+1 之后，同一比例在不同规模的库上得到**同一个结论**。
+	total, err := r.headCount(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	return groups, exceeded, nil
+	got, _, exceeded, _, err = r.collectMismatchGroups(ctx, branches, correctionBudget{
+		structuralCap: total + 1,
+		groups:        total,
+		ratioPercent:  r.correctionRatioPercent(),
+		final:         true,
+	})
+	return got, exceeded, err
+}
+
+// smallHStructuralCap 是第一轮结构分支的读行预算：**只用来区分"小 H"与"大 H"**，不是容量。
+//
+// 为什么是 8192：8192 个组的逐组补正约 160 ms（20 µs/组），低于任何规模的现算
+// （50k 实测 417 ms、15% 受限档 526 ms）。也就是说"H ≤ 8192 行"时可以无条件走快路径，
+// 不必知道总组数——这正是热路径上省掉那次计数查询的依据。
+const smallHStructuralCap = 8192
+
+// smallHCapOrDefault 返回第一轮结构分支的读行预算（测试可调小以覆盖两阶段路径）。
+func (r *modelRepo) smallHCapOrDefault() int {
+	if r.smallHCap > 0 {
+		return r.smallHCap
+	}
+	return smallHStructuralCap
+}
+
+// prunableRowCap 是可剪枝分支（关键词/分面筛选）的读行预算，**不随库规模放大**。
+//
+// 理由见 branchKind：这类分支大起来时，现算能用同一个索引把不匹配集合剪到很小
+// （选择性关键词 50k 实测 52–66 ms），所以尽早退才是对的。把它写成比例制会让
+// 大库上"发现 H 太大"本身读几十万行——实测上限从 4,096 提到 16,384 时，关键词请求
+// 的写后重建从 52.3 ms 涨到 95.3 ms（+82%）。
+const prunableRowCap = 8192
+
+// correctionBudget 是一次回退集收集的预算。
+type correctionBudget struct {
+	// structuralCap 是结构分支（状态/来源/受限标签）的读行上限。
+	structuralCap int
+	// groups 是总组数（0 = 未知 ⇒ 不做比例判定）。只在第二轮里给。
+	groups int
+	// ratioPercent 是比例阈值（0 ⇒ 默认）。需要补正的组超过它就不划算，退回现算。
+	ratioPercent int
+	// final 表示这是**最后一轮**：结构分支再被截断就没有下一轮可以放大预算了，
+	// 只能判"这份 H 不可信"（退回现算）。第一轮为 false —— 截断只意味着"H 可能很大"。
+	final bool
+}
+
+// collectMismatchGroups 依次执行回退集的各个分支，返回：
+//
+//	groups    —— 去重后的组键（真实组 id 或未分组伪组键）；
+//	byModel   —— 模型 id → 组键（对照用例按模型 id 比较补集用）；
+//	exceeded  —— **这一份回退集不可信**：某一分支被预算截断，或组数超过比例阈值；
+//	truncated —— 是否有**结构**分支读了满预算（调用方据此决定要不要去问总组数）。
+func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismatchBranch,
+	budget correctionBudget) ([]string, map[domain.ModelID]string, bool, bool, error) {
+	seen := make(map[string]struct{}, 16)
+	byModel := make(map[domain.ModelID]string, 16)
+	ratioPercent := budget.ratioPercent
+	if ratioPercent <= 0 {
+		ratioPercent = defaultCorrectionRatioPercent
+	}
+	truncatedStructural := false
+	for _, b := range branches {
+		cap := prunableRowCap
+		if b.kind == branchStructural {
+			cap = budget.structuralCap
+		}
+		query := b.sql
+		args := append([]any{}, b.args...)
+		if cap > 0 {
+			query += ` LIMIT ?`
+			args = append(args, cap+1)
+		}
+		rows, err := r.q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, nil, false, false, fmt.Errorf("mariadb: group head corrections: %w", err)
+		}
+		rowsRead := 0
+		for rows.Next() {
+			var (
+				mid domain.ModelID
+				gid string
+			)
+			if err := rows.Scan(&mid, &gid); err != nil {
+				rows.Close()
+				return nil, nil, false, false, fmt.Errorf("mariadb: scan group head correction: %w", err)
+			}
+			byModel[mid] = gid
+			seen[gid] = struct{}{}
+			rowsRead++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, false, false, fmt.Errorf("mariadb: iterate group head corrections: %w", err)
+		}
+		rows.Close()
+		if cap > 0 && rowsRead > cap {
+			// 截断。可剪枝分支被截断 ⇒ 直接退（现算会更快）；
+			// 结构分支在**非最后一轮**被截断 ⇒ 只是"H 可能很大"，交给调用方放大预算重来；
+			// 最后一轮还被截断 ⇒ 这份 H 不可信，退回现算。
+			if b.kind == branchStructural && !budget.final {
+				return nil, nil, false, true, nil
+			}
+			return nil, nil, true, false, nil
+		}
+		// 比例阈值：需要补正的组超过总组数的 ratioPercent ⇒ 逐组补正比现算更贵。
+		if budget.groups > 0 && len(seen)*100 > budget.groups*ratioPercent {
+			return nil, nil, true, false, nil
+		}
+	}
+	groups := make([]string, 0, len(seen))
+	for g := range seen {
+		groups = append(groups, g)
+	}
+	return groups, byModel, false, truncatedStructural, nil
+}
+
+// headCount 返回物化组头的行数（= 组数，未分组库上 = 模型数）。
+//
+// 只在"结构分支读满了小 H 预算"时调用一次：它是比例阈值的分母，也是放大后结构分支
+// 预算的依据。走 idx_models_head_desc 的覆盖索引计数。
+func (r *modelRepo) headCount(ctx context.Context) (int, error) {
+	var n int
+	if err := r.q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM models WHERE is_group_head = 1`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("mariadb: count group heads: %w", err)
+	}
+	return n, nil
 }
 
 // correctedGroupHeads 对 H 里的每个成员求"最高可见版本"作为代表，并给出可见版本数。
@@ -451,7 +586,25 @@ func stringArgs(ids []string) []any {
 type mismatchBranch struct {
 	sql  string
 	args []any
+	// kind 决定这个分支的读行预算怎么算（见 correctionBudget）。
+	kind branchKind
 }
+
+// branchKind 区分两类"不匹配"集合，因为它们的**退路代价**完全不同（ADR 0008）：
+//
+//   - branchStructural：发布状态 / 来源失效 / 受限标签。H 大是**数据本身**的性质
+//     （库里就是有很多待审或不可读的模型），现算并不便宜——现算要扫全表并按组聚合。
+//     所以这类分支的读行预算**随库规模放大**：它只是在"每组 1 行"的量级上设个圈。
+//   - branchPrunable：关键词前缀 / CJK 字面 / 分面筛选。这里的不匹配集合是"除命中外的
+//     全体"，而**现算能用同一个索引剪枝**（50k 实测选择性关键词的现算只要 52–66 ms）。
+//     所以一旦这类分支很大，正确动作就是尽早退——预算必须很小，且**不随规模放大**，
+//     否则大库上"发现 H 太大"本身就要读几十万行。
+type branchKind int
+
+const (
+	branchStructural branchKind = iota
+	branchPrunable
+)
 
 // groupHeadMismatchBranches 构造回退集 H 的候选集合（§14.2）。
 //
@@ -497,6 +650,7 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 			sql: `SELECT m.id AS mid, COALESCE(m.group_id, CONCAT('model:', m.id)) AS gid FROM models m
 			       WHERE m.id NOT IN (SELECT kt.model_id FROM model_terms kt WHERE kt.term LIKE ? ESCAPE '\\')`,
 			args: []any{escapeLike(term) + "%"},
+			kind: branchPrunable,
 		})
 	}
 	for _, lit := range spec.CJKLiterals {
@@ -504,7 +658,8 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 		if !ok {
 			// 关键词本身不可能命中：于是"不匹配"对所有行成立（整条请求随后会被阈值挡住）。
 			branches = append(branches, mismatchBranch{
-				sql: `SELECT m.id AS mid, COALESCE(m.group_id, CONCAT('model:', m.id)) AS gid FROM models m`,
+				sql:  `SELECT m.id AS mid, COALESCE(m.group_id, CONCAT('model:', m.id)) AS gid FROM models m`,
+				kind: branchPrunable,
 			})
 			continue
 		}
@@ -513,6 +668,7 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 				sql: `SELECT m.id AS mid, COALESCE(m.group_id, CONCAT('model:', m.id)) AS gid FROM models m
 				       WHERE m.id NOT IN (SELECT kt.model_id FROM model_terms kt WHERE kt.term = ?)`,
 				args: []any{req},
+				kind: branchPrunable,
 			})
 		}
 	}
@@ -526,90 +682,10 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 			       WHERE m.id NOT IN (SELECT fct.model_id FROM model_tags fct WHERE fct.tag_id IN (` +
 				placeholders(len(ids)) + `))`,
 			args: idArgs(ids),
+			kind: branchPrunable,
 		})
 	}
 	return branches
-}
-
-// collectMismatchGroups 依次执行回退集的各个分支，返回：
-//
-//	groups   —— 去重后的组键（真实组 id 或未分组伪组键）；
-//	byModel  —— 模型 id → 组键（对照用例按模型 id 比较补集用）；
-//	exceeded —— **这一份回退集不可信**：某一分支被 LIMIT 截断，或去重后的组数超过 limit。
-//
-// 为什么逐分支发查询、而不是拼成一条 UNION ALL：两个后端都**不允许**"带 LIMIT 的
-// SELECT 直接参与 UNION ALL"（除非整条包在括号里，而 SQLite 又只接受特定位置的括号），
-// 拼一条就得为方言差异写两套。逐分支发反而更简单，且每个分支天然只读它自己的
-// k+1 行；一旦发现不可信，立刻返回、连剩下的分支都不发。
-//
-// **截断判定必须看"返回行数"，不能只看"去重后的组数"**（Fix round 1 的安全修复）：
-// 每条分支都带 `LIMIT limit+1`，一条分支完全可能"不匹配行很多、但摊到的组很少"——
-// 例如 260 个组、每组 2 条不匹配版本 ⇒ 520 行只覆盖 260 个组，`len(seen)=260 ≤ 512`，
-// 旧实现据此判"没超限"，于是**静默少算 260 行里被截掉的那部分组**。后果不是变慢，
-// 而是主查询（不带可见性）里那些组不被替换 ⇒ 不可见头直接进结果与分面（ACL 泄漏）。
-// 因此：任一分支读满行上限即视为"被截断 ⇒ 这一份 H 不完整"，整条请求退回现算。
-//
-// **limit 的单位是"每个分支的读行预算"**（2026-11-30 用四档数据集校准）：
-//
-// 分支的每一行是"一个成员"（2 个版本的组，7,478 个组就有 14,932 行），所以
-// limit 实际上限住的是"不匹配**模型**数"，而 H（组数）必然 ≤ 它。文档与
-// YMM_GROUP_HEAD_LIMIT 一直把它写成"H 的上限（按组计）"，那个口径只在一个组只有 1 个
-// 成员时成立——这是个容易踩的误解，所以现在按实测的语义写清楚。
-//
-// 为什么不能只放大这个数（关键取舍，实测）：
-//
-//	上限      h15（|H|≈6,500 组 / 7,484 行）      关键词请求（h3 库，`mik`）
-//	 4,096    526 ms（**退回现算**）                52.3 ms
-//	 8,192    315 ms（快路径）                      58.3 ms（+6 ms）
-//	16,384    322 ms（快路径）                      95.3 ms（+43%）
-//
-// 也就是说：放大预算能救"很多模型带不可读标签"的库，但会**拖慢关键词请求**——
-// 带选择性关键词时几乎所有模型都"不匹配"，分支必须读满预算才敢判"太大"，
-// 每行约 2.4 µs。8,192 是两者的平衡点（关键词只贵 6 ms，而 6,500 组的库从
-// 退回现算（526 ms）变回快路径（315 ms））。再往上就变成拿最常见的检索形态去补贴极端形态。
-func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismatchBranch, limit int) ([]string, map[domain.ModelID]string, bool, error) {
-	seen := make(map[string]struct{}, 16)
-	byModel := make(map[domain.ModelID]string, 16)
-	for _, b := range branches {
-		query := b.sql
-		args := append([]any{}, b.args...)
-		if limit > 0 {
-			query += ` LIMIT ?`
-			args = append(args, limit+1)
-		}
-		rows, err := r.q.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, nil, false, fmt.Errorf("mariadb: group head corrections: %w", err)
-		}
-		rowsRead := 0
-		for rows.Next() {
-			var (
-				mid domain.ModelID
-				gid string
-			)
-			if err := rows.Scan(&mid, &gid); err != nil {
-				rows.Close()
-				return nil, nil, false, fmt.Errorf("mariadb: scan group head correction: %w", err)
-			}
-			byModel[mid] = gid
-			seen[gid] = struct{}{}
-			rowsRead++
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, nil, false, fmt.Errorf("mariadb: iterate group head corrections: %w", err)
-		}
-		rows.Close()
-		// 截断（本分支读满了 limit+1 行）意味着"这份 H 不完整"——退回现算。
-		if limit > 0 && rowsRead > limit {
-			return nil, nil, true, nil
-		}
-	}
-	groups := make([]string, 0, len(seen))
-	for g := range seen {
-		groups = append(groups, g)
-	}
-	return groups, byModel, false, nil
 }
 
 // headIDsOfGroups 取回这些组**当前的头** id（一条走 idx_models_group_version 的点查）。

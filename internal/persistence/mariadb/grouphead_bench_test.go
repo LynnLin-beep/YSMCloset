@@ -299,7 +299,7 @@ func BenchmarkGroupHeadRestrictedHeads50k(b *testing.B) {
 		if err := db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 			repo := &modelRepo{q: querierOfTx(b, tx)}
 			h, exceeded, err := repo.groupHeadCorrections(ctx, s.vis, spec)
-			b.Logf("%s：回退集 H = %d 组，exceeded = %t（上限 %d）", s.name, len(h), exceeded, repo.correctionLimit())
+			b.Logf("%s：回退集 H = %d 组，exceeded = %t（比例阈值 %d%%）", s.name, len(h), exceeded, repo.correctionRatioPercent())
 			return err
 		}); err != nil {
 			b.Fatalf("groupHeadCorrections: %v", err)

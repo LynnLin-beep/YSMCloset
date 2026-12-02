@@ -384,12 +384,13 @@ func runDoctor(args []string) error {
 
 	// 物化组头（设计稿 §14.2/§14.4）：报**生效开关**；"头与现算不一致"的行数由 doctorDB
 	// 在连上库之后补（groupHeadMismatch），因为那需要真的跑一次全量自检。
-	limit := wire.GroupHeadLimit()
-	if limit <= 0 {
-		limit = app.DefaultGroupHeadLimit
+	ratio := wire.GroupHeadRatio()
+	if ratio <= 0 {
+		ratio = app.DefaultGroupHeadRatio
 	}
-	report["groupHead"] = fmt.Sprintf("materialized=%t limit=%d (YMM_GROUP_HEAD=0 退回现算；YMM_GROUP_HEAD_LIMIT 调回退集上限)",
-		wire.GroupHeadEnabled(), limit)
+	report["groupHead"] = fmt.Sprintf(
+		"materialized=%t correctionRatio=%d%% (YMM_GROUP_HEAD=0 退回现算；YMM_GROUP_HEAD_RATIO 调需要补正的组占比阈值)",
+		wire.GroupHeadEnabled(), ratio)
 
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
 	doctorDB(report, *dbDSN, *sqliteFlag)

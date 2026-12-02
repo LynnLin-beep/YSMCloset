@@ -24,9 +24,16 @@ type modelRepo struct {
 	// 两者为 nil 时（例如用例里直接构造的 &modelRepo{q: rec}）退化为串行。
 	pool     *sql.DB
 	facetSem chan struct{}
-	// groupHeadLimit 是回退集 H 的规模上限（0 ⇒ defaultGroupHeadCorrectionLimit）。
-	// 来自 DB.SetGroupHeadLimit（wire 读 YMM_GROUP_HEAD_LIMIT），见 correctionLimit()。
-	groupHeadLimit int
+	// smallHCap 是第一轮（"小 H"判定）结构分支的读行预算（0 ⇒ 默认 8192）。
+	//
+	// 它只是"要不要去问总组数"的分界线，不是容量上限：8192 个组的逐组补正约 160 ms，
+	// 低于任何规模上的现算代价，所以"H ≤ 8192 行"时可以无条件走快路径、省掉那次计数查询。
+	// 只有测试会把它调小——两阶段（截断 → 放大预算 → 按比例收口）那条路径在 8,192 行
+	// 的门槛上没法用真实数据覆盖，调小之后几行数据就能跑到。
+	smallHCap int
+	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50）。
+	// 来自 DB.SetGroupHeadRatio（wire 读 YMM_GROUP_HEAD_RATIO），见 correctionRatioPercent()。
+	groupHeadRatio int
 }
 
 // previewUnavailableReason 是详情/列表里"可读但无预览"的稳定原因码（设计稿 §7.2）。

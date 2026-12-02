@@ -22,37 +22,21 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
 
-// defaultGroupHeadCorrectionLimit 是**回退集 H** 的规模上限（按组计）的默认值。
+// defaultCorrectionRatioPercent 是"需要补正的组占总组数的比例"超过多少时退回现算。
 //
-// 为什么要有上限：H 的每个组都要单独求一次"最高可见版本 + 可见计数"，这是一批
-// 随 H 线性增长的点查；一旦 H 大到"逐组点查比现算收敛更贵"，退回 collapsedGroupsSQL
-// 才是正确的（结果逐字段相同）。
-//
-// **为什么是 8192 而不是 512**（Fix round 2 的实测裁决）：512 是拿"绝对组数"当
-// 性能开关，在目标规模上会翻转整条路径——50k×2 且约 3% 受限数据时，被 ACL 挡掉的
-// 头有 736 个（> 512），于是**每一条请求**都退回现算（slow_log 里 is_group_head
-// 出现 0 次、GROUP BY 出现 27 次），写后重建 363.6 ms（目标 ≤200）。这与上一轮
-// hiddenGroupCap=1024 是同一类病：上限必须放在"目标规模的典型值之上"，只用来挡住
-// 病理输入（例如带筛选的请求里全库都不匹配），而不是用来自动降级正常负载。
-//
-// 8192 的量级依据（2026-11-30 在 MariaDB 上四档数据集实测，SQLite 侧沿用同一口径以保证
-// 两个后端**在同一个请求上不会一个走快路径、一个退回现算**）：逐组补正的真实代价约
-// 20 µs/组（7,478 组 = 143 ms），旧注释"1–3 µs/组、4096 组 5–10 ms"低估了 10 倍，
-// 于是 4096 在"约 4% 以上模型带不可读标签"的库上会把快路径整条关掉（526 ms vs 315 ms）。
-// 上限单位是**每分支读行预算**（一行 = 一个不匹配成员），详见 MariaDB 侧同名注释与 ADR 0007。
-// 可用 YMM_GROUP_HEAD_LIMIT 覆盖（见 wire.GroupHeadLimit / DB.SetGroupHeadLimit）。
-const defaultGroupHeadCorrectionLimit = 8192
+// 与 MariaDB 侧同名常量**必须一致**：两个后端在同一个请求上必须走同一条路径，
+// 否则"同一份数据灌两边、逐字段对比"的 parity 虽然仍绿（结果相同），但一边快一边慢，
+// 排障时会以为是数据差异。取值依据见 mariadb/grouphead.go（50k×2 实测：52% 时快路径
+// 436 ms vs 现算 487 ms，26% 时 315 vs 526 ms）与 ADR 0008。
+// 可用 YMM_GROUP_HEAD_RATIO 覆盖（见 wire.GroupHeadRatio / DB.SetGroupHeadRatio）。
+const defaultCorrectionRatioPercent = 50
 
-// correctionLimit 返回本仓储生效的回退集上限（0 ⇒ 默认值）。
-//
-// 为什么要做成实例配置而不是包级常量：这是**性能开关**，不同部署的库规模差一个数量级
-// （单机 5k 组 vs 50k 组），写死在代码里的任何值都会在某一边翻车——Fix round 2 的
-// 512 就是这么来的。零值回落默认值，保证"忘记配置"不会退化成 0（= 永不物化）。
-func (r *modelRepo) correctionLimit() int {
-	if r.groupHeadLimit > 0 {
-		return r.groupHeadLimit
+// correctionRatioPercent 返回生效的比例阈值（0 ⇒ 默认值）。
+func (r *modelRepo) correctionRatioPercent() int {
+	if r.groupHeadRatio > 0 {
+		return r.groupHeadRatio
 	}
-	return defaultGroupHeadCorrectionLimit
+	return defaultCorrectionRatioPercent
 }
 
 // refreshGroupHeads 在既有写事务内重算给定组的 is_group_head 与 group_version_count。
@@ -267,11 +251,59 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 // 实测 104 ms/请求，前者 11 ms。两者的补集关系有专门的对照用例
 // （TestMismatchPredicateIsComplement）逐行钉住，避免"取反写错 ⇒ 某些组不回退 ⇒ 丢行"。
 func (r *modelRepo) groupHeadCorrections(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) ([]string, bool, error) {
-	groups, _, exceeded, err := r.collectMismatchGroups(ctx, groupHeadMismatchBranches(vis, spec), r.correctionLimit())
+	branches := groupHeadMismatchBranches(vis, spec)
+
+	// 第一轮：不查总组数，按"小 H"预算跑（绝大多数请求在这里结束）。
+	got, _, exceeded, truncated, err := r.collectMismatchGroups(ctx, branches, correctionBudget{
+		structuralCap: r.smallHCapOrDefault(),
+	})
+	if err != nil || exceeded || !truncated {
+		return got, exceeded, err
+	}
+
+	// 第二轮：结构分支读满了小 H 预算 ⇒ 付一次头数计数，把预算放大到"每组 1 行"并按比例收口。
+	total, err := r.headCount(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	return groups, exceeded, nil
+	got, _, exceeded, _, err = r.collectMismatchGroups(ctx, branches, correctionBudget{
+		structuralCap: total + 1,
+		groups:        total,
+		ratioPercent:  r.correctionRatioPercent(),
+		final:         true,
+	})
+	return got, exceeded, err
+}
+
+// smallHStructuralCap / prunableRowCap / correctionBudget 的说明见 MariaDB 侧同名定义。
+const smallHStructuralCap = 8192
+
+// smallHCapOrDefault 返回第一轮结构分支的读行预算（测试可调小以覆盖两阶段路径）。
+func (r *modelRepo) smallHCapOrDefault() int {
+	if r.smallHCap > 0 {
+		return r.smallHCap
+	}
+	return smallHStructuralCap
+}
+
+const prunableRowCap = 8192
+
+type correctionBudget struct {
+	structuralCap int
+	groups        int
+	ratioPercent  int
+	// final 表示这是最后一轮（结构分支再截断就只能退回现算）。见 MariaDB 侧同名注释。
+	final bool
+}
+
+// headCount 返回物化组头的行数（= 组数，未分组库上 = 模型数）。
+func (r *modelRepo) headCount(ctx context.Context) (int, error) {
+	var n int
+	if err := r.q.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM models WHERE is_group_head = 1`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("sqlite: count group heads: %w", err)
+	}
+	return n, nil
 }
 
 // correctedGroupHeads 对 H 里的每个成员求"最高可见版本"作为代表，并给出可见版本数。
@@ -439,7 +471,18 @@ func stringArgs(ids []string) []any {
 type mismatchBranch struct {
 	sql  string
 	args []any
+	// kind 决定读行预算怎么算（与 MariaDB 侧同义，见 ADR 0008）。
+	kind branchKind
 }
+
+// branchKind 区分两类"不匹配"集合：结构性的（H 大是数据属性，现算并不便宜 ⇒ 预算随
+// 规模放大）与可剪枝的（关键词/分面筛选，现算能用同一索引剪枝 ⇒ 尽早退）。
+type branchKind int
+
+const (
+	branchStructural branchKind = iota
+	branchPrunable
+)
 
 // groupHeadMismatchBranches 构造回退集 H 的候选集合（§14.2）。
 //
@@ -525,19 +568,28 @@ func groupHeadMismatchBranches(vis domain.VisibilityFilter, spec domain.SearchSp
 // 旧实现据此判"没超限"，于是**静默少算 260 行里被截掉的那部分组**。后果不是变慢，
 // 而是主查询（不带可见性）里那些组不被替换 ⇒ 不可见头直接进结果与分面（ACL 泄漏）。
 // 因此：任一分支返回 `limit+1` 行即视为"被截断 ⇒ 这一份 H 不完整"，整条请求退回现算。
-func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismatchBranch, limit int) ([]string, map[domain.ModelID]string, bool, error) {
+func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismatchBranch,
+	budget correctionBudget) ([]string, map[domain.ModelID]string, bool, bool, error) {
 	seen := make(map[string]struct{}, 16)
 	byModel := make(map[domain.ModelID]string, 16)
+	ratioPercent := budget.ratioPercent
+	if ratioPercent <= 0 {
+		ratioPercent = defaultCorrectionRatioPercent
+	}
 	for _, b := range branches {
+		rowCap := prunableRowCap
+		if b.kind == branchStructural {
+			rowCap = budget.structuralCap
+		}
 		query := b.sql
 		args := append([]any{}, b.args...)
-		if limit > 0 {
+		if rowCap > 0 {
 			query += ` LIMIT ?`
-			args = append(args, limit+1)
+			args = append(args, rowCap+1)
 		}
 		rows, err := r.q.QueryContext(ctx, query, args...)
 		if err != nil {
-			return nil, nil, false, fmt.Errorf("sqlite: group head corrections: %w", err)
+			return nil, nil, false, false, fmt.Errorf("sqlite: group head corrections: %w", err)
 		}
 		rowsRead := 0
 		for rows.Next() {
@@ -547,7 +599,7 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 			)
 			if err := rows.Scan(&mid, &gid); err != nil {
 				rows.Close()
-				return nil, nil, false, fmt.Errorf("sqlite: scan group head correction: %w", err)
+				return nil, nil, false, false, fmt.Errorf("sqlite: scan group head correction: %w", err)
 			}
 			byModel[mid] = gid
 			seen[gid] = struct{}{}
@@ -555,20 +607,28 @@ func (r *modelRepo) collectMismatchGroups(ctx context.Context, branches []mismat
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, nil, false, fmt.Errorf("sqlite: iterate group head corrections: %w", err)
+			return nil, nil, false, false, fmt.Errorf("sqlite: iterate group head corrections: %w", err)
 		}
 		rows.Close()
 		// 截断（本分支读满了 limit+1 行）与超量（跨分支去重后超过 limit）都意味着
 		// "这份 H 不完整"——两者的后果相同，处理也相同：退回现算。
-		if limit > 0 && (rowsRead > limit || len(seen) > limit) {
-			return nil, nil, true, nil
+		if rowCap > 0 && rowsRead > rowCap {
+			// 与 MariaDB 侧同义：结构分支在非最后一轮被截断只是"H 可能很大"，
+			// 最后一轮（预算已按组数放大）还被截断才判不可信。
+			if b.kind == branchStructural && !budget.final {
+				return nil, nil, false, true, nil
+			}
+			return nil, nil, true, false, nil
+		}
+		if budget.groups > 0 && len(seen)*100 > budget.groups*ratioPercent {
+			return nil, nil, true, false, nil
 		}
 	}
 	groups := make([]string, 0, len(seen))
 	for g := range seen {
 		groups = append(groups, g)
 	}
-	return groups, byModel, false, nil
+	return groups, byModel, false, false, nil
 }
 
 // headIDsOfGroups 取回这些组**当前的头** id（一条走 idx_models_group_version 的点查）。
