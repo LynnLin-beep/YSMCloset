@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -181,9 +182,15 @@ func runServe(args []string) error {
 	}
 	go sessionJanitor(ctx, rt.DB, logger)
 
+	// 登录限速两层（见 httpapi.Config 的注释）：第一层按「用户名 + 远端」，
+	// 第二层只按远端。0 = 未配置，交给 httpapi 的默认值。
 	api := httpapi.New(rt.App, httpapi.Config{
-		CookieSecure:   *secureCookie,
-		AllowedOrigins: splitCSV(*allowedOrigins),
+		CookieSecure:         *secureCookie,
+		AllowedOrigins:       splitCSV(*allowedOrigins),
+		LoginRatePerSecond:   envFloat("YMM_LOGIN_RATE"),
+		LoginBurst:           envCount("YMM_LOGIN_BURST"),
+		LoginIPRatePerSecond: envFloat("YMM_LOGIN_IP_RATE"),
+		LoginIPBurst:         envCount("YMM_LOGIN_IP_BURST"),
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/api/v1/", api)
@@ -487,6 +494,35 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envCount 读非负整数环境变量；未设置/非法/负数一律返回 0（交给调用方回落默认值）。
+//
+// 与 internal/wire 的 envCount 同一裁决：**不**把"写错了"当成"用 0"以外的语义，
+// 0 在所有使用处都表示"没配，用默认值"。
+func envCount(key string) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// envFloat 读非负浮点环境变量；未设置/非法/负数一律返回 0。
+func envFloat(key string) float64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 {
+		return 0
+	}
+	return f
 }
 
 func splitCSV(s string) []string {

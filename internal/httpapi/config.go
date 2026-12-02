@@ -21,9 +21,21 @@ const (
 	defaultCSRFCookieName = "ymm_csrf"
 	// defaultMaxBodyBytes 是请求体上限 1 MiB（计划 Global Constraints）。
 	defaultMaxBodyBytes = 1 << 20
-	// defaultLoginRate / defaultLoginBurst 是登录令牌桶默认值（按用户名 + 远端分桶）。
+	// defaultLoginRate / defaultLoginBurst 是第一层登录限速默认值（按用户名 + 远端分桶）。
 	defaultLoginRate  = 1.0
 	defaultLoginBurst = 5
+	// defaultLoginIPRate / defaultLoginIPBurst 是第二层的默认值（**只按远端地址**分桶）：
+	// 12 次/分钟、突发 10 次。
+	//
+	// 为什么需要第二层：第一层的桶键含攻击者可控的用户名，换一个用户名就得到一个满桶，
+	// 单 IP 可以用随机用户名无限尝试；而每次尝试都要付一次完整 Argon2id
+	// （t=3、m=64 MiB、p=2），未认证即可打满内存与 CPU（见 auth.go 的 login）。
+	// 这一层的键不可控，轮换用户名会立刻撞墙。
+	//
+	// 为什么比第一层宽：它限的是"同一个来源换账号"，不是"同一个账号被爆破"。
+	// 太严会让 NAT 后共用出口的多个人互相挡；12/min 对真人登录仍宽松。
+	defaultLoginIPRate  = 0.2
+	defaultLoginIPBurst = 10
 	// defaultSSEHeartbeat 是 SSE 心跳与重新授权间隔。
 	defaultSSEHeartbeat = 15 * time.Second
 	// defaultRetryHint 是 SSE 断线重连提示（毫秒）。
@@ -61,9 +73,15 @@ type Config struct {
 	AllowedOrigins []string
 	// MaxBodyBytes 是请求体上限，默认 1 MiB；超出返回 413。
 	MaxBodyBytes int64
-	// LoginRatePerSecond / LoginBurst 是登录令牌桶参数（按用户名 + 远端分桶）。
+	// LoginRatePerSecond / LoginBurst 是第一层登录令牌桶参数（按用户名 + 远端分桶）。
 	LoginRatePerSecond float64
 	LoginBurst         int
+	// LoginIPRatePerSecond / LoginIPBurst 是第二层登录令牌桶参数（只按远端地址分桶）。
+	//
+	// 这一层的键**不含任何请求内容**，因此不受"换用户名/换大小写"影响；它是
+	// Argon2id 放大的第一道闸（见 auth.go 的 login 与 defaultLoginIPRate 的注释）。
+	LoginIPRatePerSecond float64
+	LoginIPBurst         int
 	// SSEHeartbeat 是 SSE 心跳间隔，同时也是重新授权的检查间隔。
 	SSEHeartbeat time.Duration
 	// CSP 覆盖默认内容安全策略（只影响 HTML 响应）。
@@ -99,6 +117,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.LoginBurst <= 0 {
 		c.LoginBurst = defaultLoginBurst
+	}
+	if c.LoginIPRatePerSecond <= 0 {
+		c.LoginIPRatePerSecond = defaultLoginIPRate
+	}
+	if c.LoginIPBurst <= 0 {
+		c.LoginIPBurst = defaultLoginIPBurst
 	}
 	if c.SSEHeartbeat <= 0 {
 		c.SSEHeartbeat = defaultSSEHeartbeat

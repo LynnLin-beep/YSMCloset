@@ -33,8 +33,20 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	// 限速按「用户名 + 远端」分桶：同一远端爆破不同用户名也会被各自限速，
-	// 且不同远端之间互不影响。
+	// 两层限速，先按来源、再按账号：
+	//
+	//  1. loginIPLimiter：键只有远端地址，**不含任何请求内容**。它挡的是"同一来源换着
+	//     用户名试"——第一层的桶键里用户名由请求方决定，换一个就得到一个满桶，单 IP
+	//     可以用随机用户名无限调用；而每次调用都要付一次完整 Argon2id
+	//     （t=3、m=64 MiB、p=2），未认证即可打满内存与 CPU。
+	//  2. loginLimiter：键 =「用户名 + 远端」，挡"同一账号被反复爆破"，
+	//     且不同远端之间互不影响。
+	//
+	// 顺序不能反：先过不可控的那一层，攻击者连制造桶的机会都没有。
+	if !s.loginIPLimiter.allow(loginHost(r.RemoteAddr)) {
+		s.fail(w, r, domain.ErrRateLimited)
+		return
+	}
 	if !s.loginLimiter.allow(loginKey(body.Username, r.RemoteAddr)) {
 		s.fail(w, r, domain.ErrRateLimited)
 		return

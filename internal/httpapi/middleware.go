@@ -318,13 +318,17 @@ func isWriteMethod(method string) bool {
 	return false
 }
 
-// loginKey 是登录限速的桶键：用户名 + 远端主机（去掉端口）。
-func loginKey(username, remoteAddr string) string {
-	host := remoteAddr
+// loginHost 取远端主机（去掉端口）；解析不出端口时原样返回。
+func loginHost(remoteAddr string) string {
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		host = h
+		return h
 	}
-	return strings.ToLower(username) + "|" + host
+	return remoteAddr
+}
+
+// loginKey 是登录限速第一层的桶键：用户名 + 远端主机（去掉端口）。
+func loginKey(username, remoteAddr string) string {
+	return strings.ToLower(username) + "|" + loginHost(remoteAddr)
 }
 
 // rateLimiter 是按 key 的令牌桶，用于登录限速（防用户枚举与口令爆破）。
@@ -360,7 +364,7 @@ func newRateLimiter(ratePerSecond float64, capacity int, now func() time.Time) *
 	}
 }
 
-// allow 消耗一个令牌；桶空则拒绝。桶数量有上限，避免内存被任意用户名撑爆。
+// allow 消耗一个令牌；桶空则拒绝。桶数量有硬上限，避免内存被任意键撑爆。
 func (l *rateLimiter) allow(key string) bool {
 	const maxBuckets = 4096
 
@@ -372,6 +376,14 @@ func (l *rateLimiter) allow(key string) bool {
 	if !ok {
 		if len(l.buckets) >= maxBuckets {
 			l.evictLocked(now)
+		}
+		// evict 可能一个都清不掉（桶都还新）。此时**拒绝新键**而不是继续增长：
+		// 上界是硬性的，内存不会被"键由调用方决定"撑爆。
+		//
+		// 这条路走不到对正常用户的影响：能填满 4096 个键的登录尝试，必然先被
+		// 按来源的那一层（loginIPLimiter，12 次/分钟）挡住。
+		if len(l.buckets) >= maxBuckets {
+			return false
 		}
 		b = &tokenBucket{tokens: l.burst, last: now}
 		l.buckets[key] = b

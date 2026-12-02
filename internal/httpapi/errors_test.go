@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -242,5 +243,45 @@ func TestDomainPayloadTooLarge413(t *testing.T) {
 	}
 	if body := decodeError(t, rec); body.Code != "PAYLOAD_TOO_LARGE" {
 		t.Errorf("code = %q, want PAYLOAD_TOO_LARGE", body.Code)
+	}
+}
+
+// TestLoginRateLimitPerSourceIgnoresUsernameRotation 钉住登录限速的**第二层**。
+//
+// 事故形状：桶键是「用户名|远端」，而用户名由请求方决定 ⇒ 换一个用户名就得到一个满桶，
+// 单 IP 可以用随机用户名无限尝试；而每次尝试只要走到口令校验就要付一次完整 Argon2id
+// （t=3、m=64 MiB、p=2）——未认证即可打满内存与 CPU，同时也让"按账号限速"防不住喷洒。
+// 第二层的桶键只有远端地址，轮换用户名会立刻撞墙。
+func TestLoginRateLimitPerSourceIgnoresUsernameRotation(t *testing.T) {
+	svc := &fakeService{}
+	svc.loginFn = func(_ context.Context, username, password string) (*app.LoginResult, error) {
+		return nil, domain.ErrUnauthorized
+	}
+	// 第一层放宽到几乎无限，单独检验第二层。
+	h := httpapi.New(svc, httpapi.Config{
+		LoginRatePerSecond:   1000,
+		LoginBurst:           1000,
+		LoginIPRatePerSecond: 0.0001,
+		LoginIPBurst:         3,
+	})
+	src := remoteAddr("203.0.113.9:5555")
+	org := origin("http://example.com")
+
+	// 同一个来源、三个**不同**用户名：都还在突发额度内。
+	for i := 1; i <= 3; i++ {
+		body := fmt.Sprintf(`{"username":"rotating-%d","password":"pw"}`, i)
+		if rec := serve(h, http.MethodPost, "/api/v1/sessions", body, src, org); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("第 %d 次 status=%d want 401（body=%s）", i, rec.Code, rec.Body.String())
+		}
+	}
+	// 第四个：即使换成一个全新的用户名，也必须被第二层挡住。
+	if rec := serve(h, http.MethodPost, "/api/v1/sessions",
+		`{"username":"brand-new-name","password":"pw"}`, src, org); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("轮换用户名后 status=%d want 429（第二层没生效，单 IP 可无限刷 Argon2id）", rec.Code)
+	}
+	// 换来源仍可尝试：第二层按来源分桶，不该牵连其他客户端。
+	if rec := serve(h, http.MethodPost, "/api/v1/sessions",
+		`{"username":"rotating-1","password":"pw"}`, remoteAddr("198.51.100.4:9999"), org); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("另一个来源 status=%d want 401（限速按来源分桶）", rec.Code)
 	}
 }

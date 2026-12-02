@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -191,5 +192,31 @@ func TestRateLimiterPerKey(t *testing.T) {
 	}
 	if !lim.allow("b") {
 		t.Fatal("不同 key 不应互相影响")
+	}
+}
+
+// TestRateLimiterBoundedBuckets 钉住桶数量的**硬**上限。
+//
+// 键由调用方决定（用户名、远端地址都可能是攻击者选的），所以 map 不能只靠"清掉已回满的桶"
+// 来收敛：桶都很新时一个也清不掉，旧实现会继续插入、无界增长。现在满了就拒绝新键
+// （fail-closed）——内存有上界，而且这条路走不到正常用户：能填满 4096 个键的登录尝试
+// 必然先被"按来源"的那一层挡住。
+func TestRateLimiterBoundedBuckets(t *testing.T) {
+	// 速率极低 ⇒ 桶永远回不满 ⇒ evictLocked 清不掉任何东西。
+	lim := newRateLimiter(0.0001, 100, testConfig().Now)
+	for i := 0; i < 4096; i++ {
+		if !lim.allow("key-" + strconv.Itoa(i)) {
+			t.Fatalf("第 %d 个新键应放行（还没到上限）", i)
+		}
+	}
+	if lim.allow("one-more") {
+		t.Fatal("达到上限后必须拒绝新键（否则键由调用方决定 ⇒ 内存无界）")
+	}
+	if got := len(lim.buckets); got != 4096 {
+		t.Fatalf("buckets=%d want 4096", got)
+	}
+	// 已有键仍照常可用：拒绝新键只影响"新键"，不该把现有客户端一起挡死。
+	if !lim.allow("key-0") {
+		t.Fatal("已有键应继续放行（它还有 99 个令牌）")
 	}
 }
