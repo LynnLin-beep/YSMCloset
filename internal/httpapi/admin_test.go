@@ -337,10 +337,10 @@ func TestAdminTagsPoliciesAudit(t *testing.T) {
 		return nil
 	}
 	var gotAudit domain.AuditFilter
-	svc.auditFn = func(_ context.Context, _ domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error) {
+	svc.auditFn = func(_ context.Context, _ domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, string, error) {
 		gotAudit = f
 		return []domain.AuditEvent{{ID: "a1", Action: "policy.set", ObjectType: "tag", ObjectID: "t9",
-			At: time.Unix(1700000000, 0).UTC()}}, nil
+			At: time.Unix(1700000000, 0).UTC()}}, "aud-next", nil
 	}
 	h := adminHandler(t, svc)
 

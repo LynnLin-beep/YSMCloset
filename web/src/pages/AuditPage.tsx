@@ -15,6 +15,10 @@ export function AuditPage({ onSessionExpired }: AuditPageProps): ReactNode {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [reload, setReload] = useState(0);
+  // 续页游标：审计是**最新在前**，超过一页之后更早的 policy.set / source.rename
+  // 只能靠它翻出来（否则事后追责断链）。
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const handleError = useCallback(
     (cause: unknown) => {
@@ -41,8 +45,12 @@ export function AuditPage({ onSessionExpired }: AuditPageProps): ReactNode {
         null,
         100,
       )
-      .then((list) => {
-        if (!cancelled) setEvents(list);
+      .then((page) => {
+        if (cancelled) {
+          return;
+        }
+        setEvents(page.items);
+        setNextCursor(page.nextCursor);
       })
       .catch((cause: unknown) => {
         if (!cancelled) handleError(cause);
@@ -54,6 +62,31 @@ export function AuditPage({ onSessionExpired }: AuditPageProps): ReactNode {
       cancelled = true;
     };
   }, [reload, handleError]);
+
+  const loadMore = (): void => {
+    if (nextCursor === null || loadingMore) {
+      return;
+    }
+    setLoadingMore(true);
+    setError(null);
+    api
+      .listAudit(
+        {
+          ...(action.trim() ? { action: action.trim() } : {}),
+          ...(objectType.trim() ? { objectType: objectType.trim() } : {}),
+          ...(objectId.trim() ? { objectId: objectId.trim() } : {}),
+        },
+        nextCursor,
+        100,
+      )
+      .then((page) => {
+        // 追加：审计是"往下翻历史"，替换会把当前正在看的这一段弄丢。
+        setEvents((current) => [...current, ...page.items]);
+        setNextCursor(page.nextCursor);
+      })
+      .catch(handleError)
+      .finally(() => setLoadingMore(false));
+  };
 
   const applyFilters = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
@@ -122,6 +155,16 @@ export function AuditPage({ onSessionExpired }: AuditPageProps): ReactNode {
           </table>
         </div>
       ) : null}
+
+      <div className="pager">
+        {nextCursor !== null ? (
+          <button type="button" onClick={loadMore} disabled={loadingMore}>
+            {loadingMore ? '加载中…' : `加载更早的审计（已加载 ${events.length} 条）`}
+          </button>
+        ) : events.length > 0 ? (
+          <span className="muted small">已加载全部 {events.length} 条</span>
+        ) : null}
+      </div>
     </div>
   );
 }

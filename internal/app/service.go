@@ -102,7 +102,11 @@ type Service interface {
 	// 其余 = 期望的当前版本。条件不成立返回 domain.ErrPreconditionFailed（对外 412）。
 	SetPolicy(ctx context.Context, p domain.Principal, tagID domain.TagID, groupIDs []domain.GroupID, expectedVersion *int64) error
 
-	Audit(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error)
+	// Audit 返回一页审计事件与**续页游标**（没有更多时为空串）。
+	//
+	// 游标必须真的回传：只接受不回传时界面只能看第一页，超过一页之后更早的
+	// `policy.set` / `source.rename` 永远翻不到，事后追责断链。
+	Audit(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, string, error)
 
 	// ---- 预览绑定（原包 ↔ 明文预览源）----
 	CreateBinding(ctx context.Context, p domain.Principal, packageSourceID, plainSourceID domain.SourceID, packageVersion string) (*domain.PreviewBinding, error)

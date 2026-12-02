@@ -175,18 +175,34 @@ func (a *App) SetPolicy(ctx context.Context, p domain.Principal, tagID domain.Ta
 }
 
 // Audit 查询审计（管理员）。
-func (a *App) Audit(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, error) {
+// Audit 查询审计（管理员），并给出**续页游标**（没有更多时为空串）。
+//
+// 为什么要回传游标：`GET /admin/audit` 一直接受 `cursor` 却不回传它，于是界面只能看
+// 第一页。超过一页之后，更早的 `policy.set` / `source.rename` 再也翻不到——事后追责
+// 断链，而这正是审计表存在的意义。游标就是本页最后一行的 ID（仓储按 at/id 倒序续页）。
+func (a *App) Audit(ctx context.Context, p domain.Principal, f domain.AuditFilter) ([]domain.AuditEvent, string, error) {
 	if !p.IsAdmin() {
-		return nil, domain.ErrForbidden
+		return nil, "", domain.ErrForbidden
 	}
 	if f.Limit <= 0 || f.Limit > 200 {
 		f.Limit = 50
 	}
 	var out []domain.AuditEvent
+	var next string
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		var err error
 		out, err = tx.Audit().List(ctx, f)
-		return err
+		if err != nil {
+			return err
+		}
+		// 只有满页才可能还有更早的行。
+		if len(out) == f.Limit {
+			next = string(out[len(out)-1].ID)
+		}
+		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	return out, next, nil
 }

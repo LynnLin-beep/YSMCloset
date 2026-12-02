@@ -834,7 +834,13 @@ paths:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
       responses:
         '200':
-          description: 审计事件
+          description: >-
+            审计事件（按 at/id 倒序，最新在前）。返回满一页时附带 `X-Next-Cursor` 响应头，
+            把它作为下一次请求的 `cursor` 即可取更早的事件；没有该头表示已到末页。
+          headers:
+            X-Next-Cursor:
+              description: 续页游标（本页最后一行的审计事件 ID，不透明）
+              schema: { type: string }
           content:
             application/json:
               schema:

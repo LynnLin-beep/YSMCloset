@@ -494,7 +494,7 @@ func (s *server) audit(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	items, err := s.svc.Audit(r.Context(), *p, domain.AuditFilter{
+	items, next, err := s.svc.Audit(r.Context(), *p, domain.AuditFilter{
 		Action:     q.Get("action"),
 		ObjectType: q.Get("objectType"),
 		ObjectID:   q.Get("objectId"),
@@ -504,6 +504,10 @@ func (s *server) audit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	// 续页游标走响应头（响应体是冻结的裸数组）；没有这个头表示已到末页。
+	if next != "" {
+		w.Header().Set("X-Next-Cursor", next)
 	}
 	writeJSON(w, http.StatusOK, nonNil(items))
 }

@@ -472,18 +472,26 @@ export const api = {
     });
   },
 
+  /**
+   * 审计事件的一页 + 续页游标。
+   *
+   * 游标来自响应头 `X-Next-Cursor`：没有它就只能看第一页，而审计是**最新在前**，
+   * 超过一页之后更早的 `policy.set` / `source.rename` 再也翻不到（事后追责断链）。
+   */
   async listAudit(
     filters: { action?: string; objectType?: string; objectId?: string } = {},
     cursor?: string | null,
     limit = 50,
-  ): Promise<AuditEvent[]> {
+  ): Promise<{ items: AuditEvent[]; nextCursor: string | null }> {
     const query = new URLSearchParams();
     if (filters.action) query.set('action', filters.action);
     if (filters.objectType) query.set('objectType', filters.objectType);
     if (filters.objectId) query.set('objectId', filters.objectId);
     if (cursor) query.set('cursor', cursor);
     query.set('limit', String(limit));
-    return request<AuditEvent[]>('GET', '/admin/audit', { query });
+    const { body, headers } = await requestWithMeta<AuditEvent[]>('GET', '/admin/audit', { query });
+    const next = headers.get('X-Next-Cursor');
+    return { items: body, nextCursor: next && next.length > 0 ? next : null };
   },
 };
 
