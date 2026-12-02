@@ -63,10 +63,13 @@ type DB struct {
 	noGroupHead bool
 	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50，见 db_grouphead.go）。
 	groupHeadRatio int
-	// facetParallel 是分面分批的并发上限（0 ⇒ 默认 4，见 SetFacetParallelism）。
-	facetParallel int
-	// facetSem 由 facetParallel 定容，全库共享（见 search.go 的分面并行）。
-	facetSem chan struct{}
+	// facetLimit 是分面并行的一组**不可变**快照（并发上限 + 信号量 + 专用连接池）。
+	//
+	// 为什么整组替换、而不是三个字段各写一次：SetFacetParallelism、Close 与"每次开事务
+	// 的读者"之间没有同步。分成三个字段时存在撕裂窗口——读者可能读到新的 facetSem 配旧的
+	// pool，或读到已经 Close 的 pool（`sql: database is closed`）。一个 atomic.Pointer
+	// 换一次，读者要么看到旧的完整组、要么看到新的完整组。
+	facetLimit atomic.Pointer[facetLimit]
 	// headFallback 统计"回退集太大、整条请求退回现算"的次数（见 grouphead.go）。
 	//
 	// 为什么要计数：退回现算是**正确但慢**（1.6–3 倍）的路径，触发条件取决于数据形状
@@ -90,18 +93,34 @@ type DB struct {
 // 再高的并发只会占更多连接池名额。池是 16 条，4 个名额保证"多个重建并发"时也不会抽干。
 const defaultFacetParallelism = 4
 
+// facetLimit 是分面并行的不可变快照：并发上限、限流信号量、专用连接池。
+//
+// pool 为 nil 表示"没有可用的并行池"（尚未打开或已 Close），读者据此退回串行。
+type facetLimit struct {
+	parallel int
+	sem      chan struct{}
+	pool     *sql.DB
+}
+
 // facetParallelism 返回生效的并发上限。
 func (db *DB) facetParallelism() int {
-	if db == nil || db.facetParallel <= 0 {
+	if db == nil {
 		return defaultFacetParallelism
 	}
-	return db.facetParallel
+	if lim := db.facetLimit.Load(); lim != nil && lim.parallel > 0 {
+		return lim.parallel
+	}
+	return defaultFacetParallelism
 }
 
 // SetFacetParallelism 设置分面分批的并发上限（0/负值 ⇒ 默认 4；1 ⇒ 串行）。
 //
 // 与 SetGroupHeadLimit 同一类旋钮：**性能开关**，跨进程配置走 YMM_FACET_PARALLEL（wire 读取）。
 // 关到 1 时行为与旧版逐字节相同（同一批 SQL、同一条连接），用于对照与排障。
+//
+// 可在运行期调用（与查询并发安全）：它整组替换 facetLimit 快照，正在飞的请求继续用
+// 它们取到的旧快照。注意旧的 sem 通道不会被打断——瞬间在飞的分批数上限是
+// max(旧 parallel, 新 parallel)，随后收敛到新值。
 func (db *DB) SetFacetParallelism(n int) {
 	if db == nil {
 		return
@@ -109,12 +128,16 @@ func (db *DB) SetFacetParallelism(n int) {
 	if n <= 0 {
 		n = defaultFacetParallelism
 	}
-	db.facetParallel = n
-	db.facetSem = make(chan struct{}, n)
-	if db.facetPool != nil {
-		db.facetPool.SetMaxOpenConns(n)
-		db.facetPool.SetMaxIdleConns(n)
+	prev := db.facetLimit.Load()
+	var pool *sql.DB
+	if prev != nil {
+		pool = prev.pool
 	}
+	if pool != nil {
+		pool.SetMaxOpenConns(n)
+		pool.SetMaxIdleConns(n)
+	}
+	db.facetLimit.Store(&facetLimit{parallel: n, sem: make(chan struct{}, n), pool: pool})
 }
 
 var _ app.Store = (*DB)(nil)
@@ -178,8 +201,8 @@ func Open(dsn string) (*DB, error) {
 		return nil, fmt.Errorf("mariadb: ping facet pool: %w", err)
 	}
 
-	db := &DB{sql: pool, facetPool: facetPool}
-	db.facetSem = make(chan struct{}, n)
+	db := &DB{sql: pool}
+	db.facetLimit.Store(&facetLimit{parallel: n, sem: make(chan struct{}, n), pool: facetPool})
 	return db, nil
 }
 
@@ -188,9 +211,10 @@ func (db *DB) Close() error {
 	if db == nil || db.sql == nil {
 		return nil
 	}
-	if db.facetPool != nil {
-		_ = db.facetPool.Close()
-		db.facetPool = nil
+	if prev := db.facetLimit.Swap(&facetLimit{parallel: db.facetParallelism()}); prev != nil && prev.pool != nil {
+		// 先换快照再关池：换完之后新的读者只会看到 pool=nil（退回串行），
+		// 不会拿到一个正在被关闭的池。
+		_ = prev.pool.Close()
 	}
 	return db.sql.Close()
 }
@@ -212,10 +236,14 @@ func (db *DB) Stats() sql.DBStats { return db.sql.Stats() }
 // FacetPoolStats 暴露分面并行池统计（与 Stats 分开：两条池的容量与占用水位不同，
 // 混在一起看不出"分面在等连接"还是"请求在等事务连接"）。
 func (db *DB) FacetPoolStats() sql.DBStats {
-	if db == nil || db.facetPool == nil {
+	if db == nil {
 		return sql.DBStats{}
 	}
-	return db.facetPool.Stats()
+	lim := db.facetLimit.Load()
+	if lim == nil || lim.pool == nil {
+		return sql.DBStats{}
+	}
+	return lim.pool.Stats()
 }
 
 type txCtxKey struct{}
@@ -340,10 +368,15 @@ func (db *DB) runTx(ctx context.Context, fn func(ctx context.Context, tx app.Tx)
 	if err != nil {
 		return fmt.Errorf("mariadb: begin: %w", err)
 	}
+	var facetPool *sql.DB
+	var facetSem chan struct{}
+	if lim := db.facetLimit.Load(); lim != nil {
+		facetPool, facetSem = lim.pool, lim.sem
+	}
 	t := &tx{
 		q: sqlTx, sqlTx: sqlTx, noGroupHead: db.noGroupHead, groupHeadRatio: db.groupHeadRatio,
 		headFallback: &db.headFallback,
-		pool:         db.facetPool, facetSem: db.facetSem,
+		pool:         facetPool, facetSem: facetSem,
 	}
 
 	// 无论以何种方式离开（正常返回、返回错误、panic、runtime.Goexit），
