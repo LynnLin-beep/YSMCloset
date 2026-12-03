@@ -65,6 +65,44 @@ func TestScanSkipsNamesThatAreNotUTF8(t *testing.T) {
 	}
 }
 
+// TestScanSkipsSubtreesUnderNonUTF8Directory 覆盖更常见的真实形状：
+// **目录名**是 GBK（下载来的模型包目录），里面的文件本身都是合法的。
+//
+// 整个子树都不该入库（它的 rel_path 前缀表示不了），但也不能让扫描失败；
+// 旁边合法的包照常登记。
+func TestScanSkipsSubtreesUnderNonUTF8Directory(t *testing.T) {
+	root := t.TempDir()
+	// 合法的包目录。
+	mustWrite(t, filepath.Join(root, "good", "manifest.json"), `{"format_version":"1.0"}`)
+	mustWrite(t, filepath.Join(root, "good", "geometry.json"), `{"format_version":"1.12.0","minecraft:geometry":[]}`)
+
+	// GBK 目录名，里面是完整的合法包。
+	gbkDir := string([]byte{0xb3, 0xf5, 0xd2, 0xf4})
+	bad := filepath.Join(root, gbkDir)
+	mustWrite(t, filepath.Join(bad, "manifest.json"), `{"format_version":"1.0"}`)
+	mustWrite(t, filepath.Join(bad, "geometry.json"), `{"format_version":"1.12.0","minecraft:geometry":[]}`)
+
+	store := newStubStore()
+	store.addRoot(testRootID, root, true)
+	sc := newScanner(t, store, nil)
+
+	rep, err := sc.Reconcile(context.Background(), testRootID, ModeFull)
+	if err != nil {
+		t.Fatalf("GBK 目录名不该让整根对账失败: %v", err)
+	}
+	sources := store.sourcesOf(testRootID)
+	if len(sources) != 1 || sources[0].RelPath != "good" {
+		var got []string
+		for _, s := range sources {
+			got = append(got, s.RelPath)
+		}
+		t.Fatalf("只应登记合法目录：got %v", got)
+	}
+	if !hasDiag(rep.Diagnostics, DiagNameNotUTF8) {
+		t.Fatalf("缺少 %s 诊断：%+v", DiagNameNotUTF8, rep.Diagnostics)
+	}
+}
+
 func diagMentionsEscapedBytes(diags []domain.Diagnostic, needle string) bool {
 	for _, d := range diags {
 		// strconv.Quote 会把 0xb3 渲染成 `\xb3`；这里同时接受大小写两种写法。
