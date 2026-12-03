@@ -771,15 +771,19 @@ fuzz 发现 `"m-mdl-1-007"` 能被解析成版本 7：数值相等就算匹配�
 比较，"客户端必须原样回传"这条纪律因此被悄悄放宽（将来若在 ETag 里编入分片/变体信息，
 这种宽容会静默放行错误的前置条件）。现在只接受**规范形式**（无前导零），其余一律 412。
 
-### 35.3 fuzz 落地的四个目标（常驻）
+### 35.3 fuzz 落地的目标（常驻）
 
 `FuzzParse`（版本解析：不 panic、非法 UTF-8 不产生分组凭据、分解可复现）、
 `FuzzParseBuild`（文件名往返：词元不含分隔符、`Build→Parse→Build` 幂等）、
 `FuzzCodecDecode`（游标：敌意输入只回 `CURSOR_STALE`，合法往返精确）、
 `FuzzParseIfMatch`（If-Match：非法必 412，成功必能重建原串）、
-`FuzzParserParse`（检索语法：错误一律是带字段名的校验错误）。
+`FuzzParserParse`（检索语法：错误一律是带字段名的校验错误）、
+`FuzzLoadModelGeometry` / `FuzzLoadModelAnimation`（解码：geometry/animation 的每个字节）、
+`FuzzNormalizePipeline`（**端到端**：解析 → IR 归一的组合，两侧上限的接缝在这里）、
+`FuzzSafeRelPath`（zip 条目路径：**接受即安全**——不含 `..`、不是绝对路径、与根拼接后
+逃不出去，覆盖 zip-slip 的所有变体）。
 
-累计执行约 440 万次输入：除 35.2 外没有别的失败。日常 `go test ./...` 只跑种子语料，
+累计执行约 550 万次输入：除 35.2 外没有别的失败。日常 `go test ./...` 只跑种子语料，
 耗时无感。
 
 ### 35.4 顺带验证"没有中招"的三处（结论也是证据）
@@ -791,6 +795,9 @@ fuzz 发现 `"m-mdl-1-007"` 能被解析成版本 7：数值相等就算匹配�
 - **SSE 撤权**：订阅前用 Cookie 重新换主体，心跳（默认 15 s）时重新校验账户启用状态与
   策略代次，任一变化即关流；作业级订阅且只要管理员。→ 撤销后最多再推一个心跳周期的旧流
   （设计已声明），不会无限推送。
+- **嵌套压缩包 / zip-slip**：`zip.NewReader` 全包只有一处调用（只打开快照本身），
+  包内的 `.zip` 不会被递归解压 ⇒ 不存在嵌套炸弹；条目路径全部经 `safeRelPath` 规范化，
+  1.1M 次 fuzz 没有出现一次"接受后能逃出根"的输入。
 - **测试顺序无关性**：`go test ./internal/... ./tests/... -shuffle=on` 全绿；
   最快的六个包 `-count=3`、acceptance `-count=2` 全绿（上一轮修的 10 s 作业等待
   是当时唯一的 flake）。
