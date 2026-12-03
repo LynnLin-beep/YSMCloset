@@ -7,8 +7,10 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -25,13 +27,17 @@ const (
 
 // 诊断码。对外稳定码；ScopeID 只放规范化相对路径，不含本机物理路径。
 const (
-	DiagSymlinkRejected      = "SYMLINK_REJECTED"
-	DiagSpecialFileRejected  = "SPECIAL_FILE_REJECTED"
-	DiagPathUnsafe           = "PATH_UNSAFE"
-	DiagPathCaseConflict     = "PATH_CASE_CONFLICT"
-	DiagDepthExceeded        = "DIR_DEPTH_EXCEEDED"
-	DiagDirUnreadable        = "DIR_UNREADABLE"
-	DiagEntryUnreadable      = "ENTRY_UNREADABLE"
+	DiagSymlinkRejected     = "SYMLINK_REJECTED"
+	DiagSpecialFileRejected = "SPECIAL_FILE_REJECTED"
+	DiagPathUnsafe          = "PATH_UNSAFE"
+	DiagPathCaseConflict    = "PATH_CASE_CONFLICT"
+	DiagDepthExceeded       = "DIR_DEPTH_EXCEEDED"
+	DiagDirUnreadable       = "DIR_UNREADABLE"
+	DiagEntryUnreadable     = "ENTRY_UNREADABLE"
+	// DiagNameNotUTF8 表示条目名不是合法 UTF-8，**无法被存储层表示**（utf8mb4 列），
+	// 因此该条目（及其子树）被跳过。区别于其它"不安全名字"：那些是路径穿越风险，
+	// 这个是编码问题，处置方式是"把文件改名成 UTF-8"而不是"这里有攻击"。
+	DiagNameNotUTF8          = "NAME_NOT_UTF8"
 	DiagFileUnreadable       = "FILE_UNREADABLE"
 	DiagFileTooLarge         = "FILE_TOO_LARGE"
 	DiagScanCancelled        = "SCAN_CANCELLED"
@@ -222,6 +228,15 @@ func (w *walker) readDir(job dirJob) ([]dirChild, bool) {
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
+		if !utf8.ValidString(name) {
+			// 编码问题，不是路径安全。**不**降级 complete：这个目录里每一条我们都看到了，
+			// 只是有一条表示不了——若降级，该根将永远不再把已删来源标成 missing。
+			// 点名时用字节转义（`\xb3\xf5...`），否则多个不同的 GBK 名字会被 U+FFFD
+			// 折成一模一样的字符串，运维根本找不到是哪个文件。
+			w.inv.errors++
+			w.addDiag(DiagNameNotUTF8, scopeOf(job.rel), strconv.Quote(name))
+			continue
+		}
 		if !validName(name) {
 			w.inv.complete = false
 			w.inv.errors++
@@ -371,6 +386,13 @@ func candidateKind(name string) (domain.FileKind, bool) {
 // validName 校验单个目录项名：拒绝分隔符、NUL、控制字符、盘符与 UNC 形态。
 func validName(name string) bool {
 	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	// 名字必须是合法 UTF-8。理由不是"安全"，而是**表示能力**：rel_path 落在 utf8mb4 列里，
+	// 非法字节会被 MariaDB 以 1366 拒收，进而让整笔扫描回滚；SQLite 虽然能存，
+	// 后续的组键归一又会把每个非法字节折成 U+FFFD，于是**不同**的 GBK 名字会折成同一个
+	// 组键、被误并成"同一模型的多个版本"。所以在边界上就拒绝，两个后端行为一致。
+	if !utf8.ValidString(name) {
 		return false
 	}
 	if strings.ContainsAny(name, "/\\") || strings.ContainsRune(name, 0) {

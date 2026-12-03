@@ -1,6 +1,7 @@
 package filenametags
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -603,5 +604,20 @@ func TestTokenEqualIgnoresSeparator(t *testing.T) {
 	}
 	if TokenEqual(p, "black", "black-rock") {
 		t.Fatal("black 与 black-rock 不该等价")
+	}
+}
+
+// TestParseRejectsInvalidUTF8 钉住"非法 UTF-8 文件名直接判为非法"。
+//
+// 词元会被写进文件名与标签表（utf8mb4 表示不了非法字节），而 tokenCanon 的逐 rune
+// 归一又会把非法字节折成 U+FFFD —— 不同的名字因此可能折成同一个词元、互相覆盖。
+func TestParseRejectsInvalidUTF8(t *testing.T) {
+	p := DefaultPolicy()
+	bad := string([]byte{0xb3, 0xf5, 0xd2, 0xf4}) + "_1.0.ysm"
+	if _, err := Parse(p, bad); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("Parse(非法 UTF-8) err = %v, want ErrInvalidName", err)
+	}
+	if _, err := TokenFromTagName(p, bad); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("TokenFromTagName(非法 UTF-8) err = %v, want ErrInvalidName", err)
 	}
 }

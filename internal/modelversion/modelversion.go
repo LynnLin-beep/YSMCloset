@@ -44,6 +44,20 @@ func Parse(p Policy, base string) Parsed {
 	if p.MaxLabelLen <= 0 {
 		p = DefaultPolicy()
 	}
+	// 非法 UTF-8 一律当作"没有版本词元"。
+	//
+	// 为什么：widthNormalize 逐 rune 折叠宽度，非法字节会变成 U+FFFD——于是**不同**的
+	// GBK 名字（`初音` 与 `初音` 只差一个字节）会折成同一个组键，被误并成"同一模型的两个
+	// 版本"。扫描边界（internal/scanner 的 validName）已经拒收这类名字，这里是纵深防御：
+	// SQLite 后端可能存着旧版本写进去的非法名字，不能靠"入口已经拦住了"来保证。
+	//
+	// 返回 plain：不带组键、不参与版本分组，每个这样的文件自成一个模型，
+	// 而不是和别的文件合并。
+	if !utf8.ValidString(base) {
+		// 注意**不**调用 plain()：它会给出非空组键，而组键正是"可以被并成一组"的凭据。
+		// 这里返回空组键 + 无版本，明确表示"这个名字表示不了，不要参与分组"。
+		return Parsed{Title: strings.ToValidUTF8(base, "\uFFFD")}
+	}
 	name := stripExt(widthNormalize(base))
 	// 用 start/size 切分而不是 idx+1：分隔符不一定是单字节字符。
 	_, start, size := trailingSeparator(name)

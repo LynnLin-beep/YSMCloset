@@ -731,3 +731,60 @@ updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后�
 - 详情页从检索返回时**保留**关键词、分面与已加载的多页（检索页改为常驻挂载）。
 - 标签变更后的派生改名不再继承请求上下文：客户端断开不会让"库里标签已改、文件名没改"
   的偏斜留下来（独立 5 s 期限）。
+
+## §35 2026-12-04：调试轮（fuzz + 复现）
+
+这一轮没有加功能，全部时间用在"找真 bug 并复现"。手段是可执行的：给四个纯函数/边界
+加 fuzz 目标，再对两个已怀疑的故障做端到端复现。
+
+### 35.1 一个 GBK 文件名会让**整根目录**扫不进去（已修，已复现）
+
+复现步骤（修复前）：根目录里放一个 GBK 编码的文件名（`初音` 在 GBK 下是
+`0xb3 0xf5 0xd2 0xf4`，在 UTF-8 下非法），扫描作业直接 `failed`：
+
+```
+mariadb: upsert source: Error 1366 (22007): Incorrect string value:
+  '\xB3\xF5\xD2\xF4_2...' for column `sources`.`rel_path`
+```
+
+危害不是"那个文件进不来"，而是**整笔扫描事务回滚**：`sources=0`，同目录下合法文件
+一条都进不了库，用户看到的是驱动层的字节转义报错。中文用户从老站点下载的 GBK 命名
+资源并不罕见。
+
+修法（在**表示能力的边界**上，不是症状）：
+
+- 扫描器拒绝非 UTF-8 的条目名（`DiagNameNotUTF8`），逐条跳过并**用字节转义点出文件名**
+  （`\xb3\xf5...`；若折成 U+FFFD，多个不同的 GBK 名字会变得一模一样，运维根本找不到是哪个）；
+- 这种跳过**不**降级 `complete`：目录里每一条我们都看到了，只是有一条表示不了；降级会让
+  该根永远不再把已删来源标成 missing；
+- 纵深防御：`modelversion.Parse` 对非法 UTF-8 返回"无版本、无组键"（此前
+  `widthNormalize` 会把非法字节折成 U+FFFD，**不同**的 GBK 名字因此可能折成同一个组键、
+  被误并成"同一模型的两个版本"——SQLite 后端可复现）；`filenametags.Parse` 直接判非法。
+
+验证：`TestScanSurvivesNonUTF8Filename`（真库真 HTTP；变异验证：把两处校验都绕过后，
+用例以**一模一样的 1366 报错**失败）、`TestScanSkipsNamesThatAreNotUTF8`、
+`TestValidNameRejectsInvalidUTF8`、两个解析器的 `TestParseRejectsInvalidUTF8`。
+
+### 35.2 If-Match 接受过"本服务从未签发过"的 ETag（已收紧）
+
+fuzz 发现 `"m-mdl-1-007"` 能被解析成版本 7：数值相等就算匹配。强 ETag 的语义是按字节
+比较，"客户端必须原样回传"这条纪律因此被悄悄放宽（将来若在 ETag 里编入分片/变体信息，
+这种宽容会静默放行错误的前置条件）。现在只接受**规范形式**（无前导零），其余一律 412。
+
+### 35.3 fuzz 落地的四个目标（常驻）
+
+`FuzzParse`（版本解析：不 panic、非法 UTF-8 不产生分组凭据、分解可复现）、
+`FuzzParseBuild`（文件名往返：词元不含分隔符、`Build→Parse→Build` 幂等）、
+`FuzzCodecDecode`（游标：敌意输入只回 `CURSOR_STALE`，合法往返精确）、
+`FuzzParseIfMatch`（If-Match：非法必 412，成功必能重建原串）、
+`FuzzParserParse`（检索语法：错误一律是带字段名的校验错误）。
+
+累计执行约 440 万次输入：除 35.2 外没有别的失败。日常 `go test ./...` 只跑种子语料，
+耗时无感。
+
+### 35.4 一个**不是** bug 的发现（写进用例以免下次重查）
+
+`modelversion.Parse` 只剥**一个**末尾版本词元，所以 `Parse("0 v0 v0")` 的 Title `"0 v0"`
+再解析还会得到 `v0`。这曾被 fuzz 判为"不幂等"，但生产上没有把 Title 再解析的路径，
+且 filename-sync 重建文件名时正是"Title + `_` + Label"，分解可复现（`FuzzParse` 现在钉的是
+这条更强的性质）。把它当成 bug 去"修"会改变真实用户的组键，属于误伤。

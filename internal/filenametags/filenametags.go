@@ -119,6 +119,13 @@ type Name struct {
 func Parse(p Policy, base string) (Name, error) {
 	p = p.normalized()
 
+	// 非法 UTF-8 直接拒绝：词元会被写进文件名与标签表（utf8mb4），
+	// 而且 tokenCanon 的逐 rune 归一会把非法字节折成 U+FFFD——不同的名字因此可能折成
+	// 同一个词元，互相覆盖。扫描边界已经拒收这类名字（internal/scanner 的 validName），
+	// 这里是不依赖调用方的纵深防御。
+	if !utf8.ValidString(base) {
+		return Name{}, fmt.Errorf("%w: %q 不是合法 UTF-8", ErrInvalidName, base)
+	}
 	// 整个名字先过字符检查：这样"被丢弃的空片段里藏控制字符"也能被发现。
 	if i := strings.IndexAny(base, `/\`); i >= 0 {
 		return Name{}, fmt.Errorf("%w: %q 含路径分隔符 %q", ErrInvalidName, base, base[i:i+1])
@@ -276,6 +283,11 @@ func Build(p Policy, name Name, add []string) (out string, changed bool, err err
 // → ErrInvalidName。
 func TokenFromTagName(p Policy, tagName string) (string, error) {
 	p = p.normalized()
+	// 非法 UTF-8 必须先拒绝：归一化会把非法字节折成 U+FFFD，于是 validateToken 看到的
+	// 已经是"合法"文本，两个不同的坏名字会折成同一个词元、互相覆盖。
+	if !utf8.ValidString(tagName) {
+		return "", fmt.Errorf("%w: 标签名不是合法 UTF-8", ErrInvalidName)
+	}
 	tok := tokenCanon(p.Separator, tagName)
 	if err := validateToken(p, tok); err != nil {
 		return "", err

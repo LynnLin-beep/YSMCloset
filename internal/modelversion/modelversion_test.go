@@ -271,3 +271,26 @@ func TestPolicyZeroValueFallsBackToDefault(t *testing.T) {
 		t.Fatalf("零值 Policy 应回落到默认策略：%+v", got)
 	}
 }
+
+// TestParseRejectsInvalidUTF8 钉住"非法 UTF-8 名字不参与版本分组"。
+//
+// 事故形状（SQLite 后端可复现）：两个**不同**的 GBK 文件名在 widthNormalize 里被逐 rune
+// 折成 U+FFFD 序列，于是折成同一个组键，被误并成"同一模型的两个版本"——两个无关模型
+// 在列表里变成一行，版本下拉把它们并列。扫描边界已经拒收这类名字，这里是纵深防御。
+func TestParseRejectsInvalidUTF8(t *testing.T) {
+	p := DefaultPolicy()
+	// 两个只差一个字节的 GBK 名字（初音 / 初音）。
+	a := string([]byte{0xb3, 0xf5, 0xd2, 0xf4}) + "_1.0"
+	b := string([]byte{0xb3, 0xf5, 0xd2, 0xf5}) + "_1.0"
+
+	pa, pb := Parse(p, a), Parse(p, b)
+	if pa.HasVersion || pb.HasVersion {
+		t.Fatalf("非法 UTF-8 名字不该被识别出版本：%+v / %+v", pa, pb)
+	}
+	if pa.GroupKey != "" || pb.GroupKey != "" {
+		t.Fatalf("非法 UTF-8 名字不该产生组键（会让不同文件并成一组）：%q / %q", pa.GroupKey, pb.GroupKey)
+	}
+	if pa.GroupKey == pb.GroupKey && pa.GroupKey != "" {
+		t.Fatalf("两个不同名字得到了同一个组键：%q", pa.GroupKey)
+	}
+}
