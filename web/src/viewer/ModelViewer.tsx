@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import type { Clip, ResourceRef, Roulette } from './ir';
 import type { MaterialView, Viewer } from './scene';
 import { RoulettePanel } from './RoulettePanel';
+import { PLAYHEAD_POLL_MS, clampPosition, formatPosition } from './playback';
 import { ErrorBanner, Loading } from '../components/ui';
 
 type Phase = 'loading' | 'ready' | 'unsupported' | 'error';
@@ -35,6 +36,8 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
   const [warnings, setWarnings] = useState<readonly string[]>([]);
   const [selectedClip, setSelectedClip] = useState('');
   const [speed, setSpeed] = useState(1);
+  // 播放位置：滑杆读它、也显示"当前 / 总长"。没有 clip 时恒为 0。
+  const [position, setPosition] = useState(0);
 
   useEffect(() => {
     let closed = false;
@@ -113,6 +116,24 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
   }, [modelId, revisionId, channel]);
 
   const clipIds = clips.map((clip) => clip.id);
+  const activeClip = clips.find((clip) => clip.id === selectedClip);
+  const clipDuration = activeClip?.durationSec ?? 0;
+
+  // 播放头轮询：只读一个数，且值不变时 **不** setState（否则 10 Hz 的无意义重渲染
+  // 会把整个面板（含材质下拉、轮盘）每秒重渲 10 次）。
+  useEffect(() => {
+    if (phase !== 'ready' || activeClip === undefined) {
+      return;
+    }
+    const timer = setInterval(() => {
+      const now = viewerRef.current?.currentTime();
+      if (now === undefined || now.clipId === null) {
+        return;
+      }
+      setPosition((previous) => (Math.abs(previous - now.timeSec) < 0.005 ? previous : now.timeSec));
+    }, PLAYHEAD_POLL_MS);
+    return () => clearInterval(timer);
+  }, [phase, activeClip]);
   const imageResources = resources.filter((resource) => resource.mediaType === 'image/png' || resource.mediaType === 'image/jpeg');
 
   return (
@@ -148,13 +169,17 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
               动画
               <select
                 value={selectedClip}
-                onChange={(event) => setSelectedClip(event.target.value)}
+                onChange={(event) => {
+                  setSelectedClip(event.target.value);
+                  // 换了 clip：滑杆的最大值变了，旧位置没有意义。
+                  setPosition(0);
+                }}
                 aria-label="选择动画"
               >
                 <option value="">（未选择）</option>
                 {clips.map((clip) => (
                   <option key={clip.id} value={clip.id}>
-                    {clip.id} · {clip.loop}
+                    {clip.id} · {clip.loop} · {clip.durationSec.toFixed(2)} s
                   </option>
                 ))}
               </select>
@@ -180,6 +205,7 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
               type="button"
               onClick={() => {
                 viewerRef.current?.stopClip();
+                setPosition(0);
               }}
             >
               停止
@@ -199,6 +225,33 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
                 }}
               />
             </label>
+          </div>
+
+          {/*
+            逐时间跳转（规格 §6）：拖动即 seek，暂停时也能看到对应姿势——审核要判
+            "某一帧的姿势对不对"时，光有播放/暂停是做不到的。读数同时是"停在末帧"的
+            可观测证据（`hold` 模式到点后 time ≈ duration）。
+          */}
+          <div className="control-row">
+            <label className="grow">
+              播放位置
+              <input
+                type="range"
+                min={0}
+                max={Math.max(clipDuration, 0.01)}
+                step={0.02}
+                value={clampPosition(position, clipDuration)}
+                disabled={activeClip === undefined}
+                aria-label="播放位置"
+                aria-valuetext={formatPosition(position, clipDuration)}
+                onChange={(event) => {
+                  const next = clampPosition(Number(event.target.value), clipDuration);
+                  setPosition(next);
+                  viewerRef.current?.seek(next);
+                }}
+              />
+            </label>
+            <span className="muted small">{formatPosition(position, clipDuration)}</span>
           </div>
 
           {materials.length > 0 ? (
@@ -236,7 +289,13 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
             roulette={roulette}
             clipIds={clipIds}
             modelKey={modelId}
-            onPlay={(clipId) => viewerRef.current?.playClip(clipId)}
+            onPlay={(clipId) => {
+              // 轮盘点播也要反映到"动画"下拉与播放位置滑杆：否则界面说"未选择"、
+              // 滑杆还是灰的，而模型其实已经在播了。
+              setSelectedClip(clipId);
+              setPosition(0);
+              viewerRef.current?.playClip(clipId);
+            }}
           />
 
           {warnings.length > 0 ? (

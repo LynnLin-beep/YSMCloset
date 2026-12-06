@@ -68,6 +68,13 @@ export interface Viewer {
   listMaterials(): readonly MaterialView[];
   setMaterialResource(materialId: string, resourceId: string): void;
   getWarnings(): readonly string[];
+  /**
+   * 当前播放位置（没有 clip 时 clipId 为 null）。
+   *
+   * 为什么需要它：界面上要有"逐时间跳转"的进度感——只有 seek 没有读数，用户拖动滑杆
+   * 时看不到自己在哪。它也是"停在末帧"的可观测证据（timeSec ≈ durationSec）。
+   */
+  currentTime(): { readonly clipId: string | null; readonly timeSec: number };
   /** 同步渲染一帧并读回像素（缩略图与自动化验收共用）。 */
   captureFrame(): FrameCapture;
 }
@@ -648,6 +655,9 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       if (!clip) return;
       clipTime = Math.min(clip.durationSec, Math.max(0, seconds));
       applyClipPose(clipTime);
+    },
+    currentTime(): { clipId: string | null; timeSec: number } {
+      return clip ? { clipId: clip.id, timeSec: clipTime } : { clipId: null, timeSec: 0 };
     },
     setSpeed(speed: number): void {
       clipSpeed = Math.min(4, Math.max(0.1, speed));
