@@ -177,3 +177,34 @@ describe('骨骼父子关系校验', () => {
     expect(() => parsePreviewIR(withSkeletons(skeletons))).not.toThrow();
   });
 });
+
+// 有限但巨大的数能通过 Number.isFinite，进 GPU 之后只能得到退化矩阵（模型塌成一点或
+// 干脆不可见），用户看到的是"预览是空的"却没有任何提示。服务端 validator 有同一个上限
+// （maxAbsNumber = 1e6），客户端镜像它——只为"不信任服务端"的自建场景兜底。
+describe('数值范围与服务端同一口径', () => {
+  it('拒绝超出 IR 范围的顶点坐标', () => {
+    const ir = minimalIR();
+    const mesh = (ir.scene as { meshes: Array<Record<string, unknown>> }).meshes[0];
+    if (mesh === undefined) {
+      throw new Error('fixture 缺 mesh');
+    }
+    mesh.positions = [1e7, 0, 0, 0, 1, 0, 0, 0, 1];
+    expect(() => parsePreviewIR(ir)).toThrow(/有限数值|范围/);
+  });
+
+  it('拒绝超出范围的骨骼 pivot', () => {
+    const ir = minimalIR();
+    (ir.scene as Record<string, unknown>).skeletons = [{ id: 'root', pivot: [0, -1e7, 0] }];
+    expect(() => parsePreviewIR(ir)).toThrow(InvalidIRError);
+  });
+
+  it('接受边界内的值（不误伤真模型）', () => {
+    const ir = minimalIR();
+    const mesh = (ir.scene as { meshes: Array<Record<string, unknown>> }).meshes[0];
+    if (mesh === undefined) {
+      throw new Error('fixture 缺 mesh');
+    }
+    mesh.positions = [1e6, 0, 0, 0, 1e6, 0, 0, 0, 1e6];
+    expect(() => parsePreviewIR(ir)).not.toThrow();
+  });
+});

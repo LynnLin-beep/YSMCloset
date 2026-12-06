@@ -127,12 +127,25 @@ export class InvalidIRError extends Error {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/**
+ * IR 数值的上限，与服务端 `internal/preview/validator.go` 的 `maxAbsNumber` 同一个数。
+ *
+ * 为什么客户端也要卡：有限但巨大的数（1e300）能通过 `Number.isFinite`，进到 GPU 之后
+ * 只能得到退化矩阵（整个模型塌成一点或干脆不可见），用户看到的是"预览是空的"而没有任何
+ * 提示。服务端不会产出这种值；这一条只为"不信任服务端"的自建场景兜底。
+ */
+const MAX_ABS_NUMBER = 1e6;
+
 const isFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
 
+/** 渲染前必须通过的数：有限且在 IR 范围内（见 MAX_ABS_NUMBER）。 */
+const isRenderableNumber = (value: unknown): value is number =>
+  isFiniteNumber(value) && Math.abs(value) <= MAX_ABS_NUMBER;
+
 function assertVec3(value: unknown, path: string): Vec3 {
-  if (!Array.isArray(value) || value.length !== 3 || !value.every(isFiniteNumber)) {
-    throw new InvalidIRError(`${path} 必须是 3 个有限数值`);
+  if (!Array.isArray(value) || value.length !== 3 || !value.every(isRenderableNumber)) {
+    throw new InvalidIRError(`${path} 必须是 3 个有限数值（且绝对值 ≤ ${MAX_ABS_NUMBER}）`);
   }
   return [value[0] as number, value[1] as number, value[2] as number];
 }
@@ -271,15 +284,21 @@ export function parsePreviewIR(value: unknown): PreviewIR {
         throw new InvalidIRError(`mesh 引用了未知材质: ${String(item.materialId)}`);
       }
     }
-    if (
-      !Array.isArray(item.positions) ||
-      !Array.isArray(item.uvs) ||
-      !Array.isArray(item.triangles) ||
-      !item.positions.every(isFiniteNumber) ||
-      !item.uvs.every(isFiniteNumber) ||
-      !item.triangles.every((v) => Number.isInteger(v) && (v as number) >= 0)
-    ) {
-      throw new InvalidIRError(`scene.meshes[${index}] 几何数据无效`);
+    // 分开报，别把"数组类型""数值范围""索引非负整数"三种错误混成一句"几何数据无效"：
+    // 用户拿着这句话既不知道是哪个字段，也不知道该找模型作者还是该报 bug。
+    if (!Array.isArray(item.positions) || !Array.isArray(item.uvs) || !Array.isArray(item.triangles)) {
+      throw new InvalidIRError(`scene.meshes[${index}] positions/uvs/triangles 必须是数组`);
+    }
+    if (!item.positions.every(isRenderableNumber)) {
+      throw new InvalidIRError(
+        `scene.meshes[${index}] 顶点坐标必须是有限数值（绝对值 ≤ ${MAX_ABS_NUMBER}）`,
+      );
+    }
+    if (!item.uvs.every(isRenderableNumber)) {
+      throw new InvalidIRError(`scene.meshes[${index}] UV 必须是有限数值（绝对值 ≤ ${MAX_ABS_NUMBER}）`);
+    }
+    if (!item.triangles.every((v) => Number.isInteger(v) && (v as number) >= 0)) {
+      throw new InvalidIRError(`scene.meshes[${index}] 三角形索引必须是非负整数`);
     }
     if (item.positions.length % 3 !== 0) {
       throw new InvalidIRError(`scene.meshes[${index}] 顶点数据长度不是 3 的倍数`);
@@ -324,7 +343,7 @@ export function parsePreviewIR(value: unknown): PreviewIR {
           throw new InvalidIRError(`clips[${index}].tracks[${trackIndex}].${field} 必须是关键帧数组`);
         }
         for (const key of keys) {
-          if (!isRecord(key) || !isFiniteNumber(key.t) || key.t < 0 || key.t > 86400) {
+          if (!isRecord(key) || !isRenderableNumber(key.t) || key.t < 0 || key.t > 86400) {
             throw new InvalidIRError(`clips[${index}].tracks[${trackIndex}].${field} 关键帧时间无效`);
           }
           assertVec3(key.v, `clips[${index}].tracks[${trackIndex}].${field} 关键帧值`);
@@ -334,7 +353,7 @@ export function parsePreviewIR(value: unknown): PreviewIR {
     for (const [eventIndex, event] of item.events.entries()) {
       if (
         !isRecord(event) ||
-        !isFiniteNumber(event.atSec) ||
+        !isRenderableNumber(event.atSec) ||
         (event.kind !== 'sound' && event.kind !== 'particle' && event.kind !== 'unsupported')
       ) {
         throw new InvalidIRError(`clips[${index}].events[${eventIndex}] 无效`);
@@ -399,10 +418,10 @@ function assertWheelAction(action: Record<string, unknown>, path: string): void 
       ) {
         throw new InvalidIRError(`${path}：setting.valueType 无效`);
       }
-      if (action.min !== undefined && !isFiniteNumber(action.min)) {
+      if (action.min !== undefined && !isRenderableNumber(action.min)) {
         throw new InvalidIRError(`${path}：setting.min 无效`);
       }
-      if (action.max !== undefined && !isFiniteNumber(action.max)) {
+      if (action.max !== undefined && !isRenderableNumber(action.max)) {
         throw new InvalidIRError(`${path}：setting.max 无效`);
       }
       return;
