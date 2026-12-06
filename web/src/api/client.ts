@@ -407,11 +407,19 @@ export const api = {
     return request<JobView>('GET', `/admin/jobs/${encodeURIComponent(id)}`);
   },
 
-  async listUsers(cursor?: string | null, limit = 50): Promise<User[]> {
+  /**
+   * 账户列表的一页 + 续页游标。
+   *
+   * 游标来自响应头 `X-Next-Cursor`：没有它就只能显示第一页且没有"还有更多"的提示，
+   * 账户较多的部署里后创建的管理员在界面上根本不存在。
+   */
+  async listUsers(cursor?: string | null, limit = 50): Promise<{ items: User[]; nextCursor: string | null }> {
     const query = new URLSearchParams();
     if (cursor) query.set('cursor', cursor);
     query.set('limit', String(limit));
-    return request<User[]>('GET', '/admin/users', { query });
+    const { body, headers } = await requestWithMeta<User[]>('GET', '/admin/users', { query });
+    const next = headers.get('X-Next-Cursor');
+    return { items: body, nextCursor: next && next.length > 0 ? next : null };
   },
 
   async createUser(body: CreateUserRequest): Promise<User> {

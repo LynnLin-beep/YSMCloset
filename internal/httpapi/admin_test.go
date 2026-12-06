@@ -200,11 +200,11 @@ func TestAdminUsers(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	user := domain.User{ID: "u1", Username: "amy", Role: domain.RoleEditor, Active: true, RowVersion: 2,
 		CreatedAt: now, UpdatedAt: now}
-	svc.usersFn = func(_ context.Context, _ domain.Principal, after string, limit int) ([]domain.User, error) {
+	svc.usersFn = func(_ context.Context, _ domain.Principal, after string, limit int) ([]domain.User, string, error) {
 		if after != "" || limit != 50 {
 			t.Errorf("after=%q limit=%d（默认应 50）", after, limit)
 		}
-		return []domain.User{user}, nil
+		return []domain.User{user}, "u1", nil
 	}
 	var created app.CreateUserRequest
 	svc.createUserFn = func(_ context.Context, _ domain.Principal, req app.CreateUserRequest) (*domain.User, error) {
@@ -224,6 +224,11 @@ func TestAdminUsers(t *testing.T) {
 	rec := serve(h, http.MethodGet, "/api/v1/admin/users", "", sessionCookie("s"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
+	}
+	// 续页游标必须真的下发：没有它，界面只能显示第一页且没有任何"还有更多"的提示，
+	// 账户较多的部署里后创建的管理员在界面上根本不存在。
+	if got := rec.Header().Get("X-Next-Cursor"); got != "u1" {
+		t.Fatalf("X-Next-Cursor = %q, want u1", got)
 	}
 	var users []struct {
 		ID         string `json:"id"`

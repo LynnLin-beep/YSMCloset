@@ -137,10 +137,14 @@ func (s *server) users(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	items, err := s.svc.Users(r.Context(), *p, q.Get("cursor"), limit)
+	items, next, err := s.svc.Users(r.Context(), *p, q.Get("cursor"), limit)
 	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	// 续页游标走响应头（响应体是冻结的裸数组）；没有这个头表示已到末页。
+	if next != "" {
+		w.Header().Set("X-Next-Cursor", next)
 	}
 	writeJSON(w, http.StatusOK, nonNil(items))
 }

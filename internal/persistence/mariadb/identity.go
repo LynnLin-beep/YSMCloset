@@ -131,6 +131,21 @@ func (r *identityRepo) UpdateUserPassword(ctx context.Context, id domain.UserID,
 
 // ListUsers 按 ID 升序返回一页账户。
 func (r *identityRepo) ListUsers(ctx context.Context, afterID domain.UserID, limit int) ([]domain.User, error) {
+	// 非空 afterID 必须指向真实账户。
+	//
+	// 为什么：`WHERE id > ?` 对**不存在**的 ID 没有任何约束效果——随便写一个游标就能拿到
+	// 第一页。客户端因此会"翻页翻回第一页"并无限循环，或者把同一批账户重复追加两遍。
+	// 与审计/审核队列同一裁决：坏游标报 ErrNotFound（对外 404），**不**静默回首页。
+	if afterID != "" {
+		var one int
+		err := r.q.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ?`, string(afterID)).Scan(&one)
+		switch {
+		case errNotFound(err):
+			return nil, domain.ErrNotFound
+		case err != nil:
+			return nil, fmt.Errorf("mariadb: user cursor: %w", err)
+		}
+	}
 	rows, err := r.q.QueryContext(ctx,
 		`SELECT `+userColumns+` FROM users WHERE id > ? ORDER BY id ASC LIMIT ?`,
 		string(afterID), normalizeLimit(limit))

@@ -79,7 +79,8 @@ type Service interface {
 	JobEvents(ctx context.Context, p domain.Principal, id domain.JobID) (<-chan JobEvent, error)
 
 	// ---- 账户、组、标签、策略、审计（管理面）----
-	Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error)
+	// Users 返回一页账户与**续页游标**（没有更多时为空串）。
+	Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, string, error)
 	CreateUser(ctx context.Context, p domain.Principal, req CreateUserRequest) (*domain.User, error)
 	UpdateUser(ctx context.Context, p domain.Principal, id domain.UserID, req UpdateUserRequest) (*domain.User, error)
 	Groups(ctx context.Context, p domain.Principal) ([]domain.Group, error)

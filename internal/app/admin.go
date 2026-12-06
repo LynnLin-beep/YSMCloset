@@ -165,20 +165,35 @@ func (a *App) JobEvents(ctx context.Context, p domain.Principal, id domain.JobID
 // ---- 账户、组 ----
 
 // Users 列出账户（管理员）。
-func (a *App) Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error) {
+// Users 返回一页账户与**续页游标**（没有更多时为空串）。
+//
+// 游标是"最后一个账户的 ID"（仓储按 id 升序续页）。回传它是因为界面此前只能显示
+// 前 100 个账户、且没有任何"还有更多"的提示——账户较多的部署里，后创建的管理员
+// 在界面上根本不存在。
+func (a *App) Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, string, error) {
 	if !p.IsAdmin() {
-		return nil, domain.ErrForbidden
+		return nil, "", domain.ErrForbidden
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 	var out []domain.User
+	var next string
 	err := a.store.WithTx(ctx, func(ctx context.Context, tx Tx) error {
 		var err error
 		out, err = tx.Identities().ListUsers(ctx, domain.UserID(after), limit)
-		return err
+		if err != nil {
+			return err
+		}
+		if len(out) == limit && len(out) > 0 {
+			next = string(out[len(out)-1].ID)
+		}
+		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, "", err
+	}
+	return out, next, nil
 }
 
 // CreateUser 创建账户（管理员）。口令哈希在事务外计算，避免占用 SQLite 单写锁。

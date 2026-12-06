@@ -45,7 +45,7 @@ type fakeService struct {
 	requestScanFn         func(ctx context.Context, p domain.Principal, rootID domain.RootID) (*app.ScanAccepted, error)
 	jobFn                 func(ctx context.Context, p domain.Principal, id domain.JobID) (*domain.JobView, error)
 	jobEventsFn           func(ctx context.Context, p domain.Principal, id domain.JobID) (<-chan app.JobEvent, error)
-	usersFn               func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error)
+	usersFn               func(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, string, error)
 	createUserFn          func(ctx context.Context, p domain.Principal, req app.CreateUserRequest) (*domain.User, error)
 	updateUserFn          func(ctx context.Context, p domain.Principal, id domain.UserID, req app.UpdateUserRequest) (*domain.User, error)
 	groupsFn              func(ctx context.Context, p domain.Principal) ([]domain.Group, error)
@@ -226,10 +226,10 @@ func (f *fakeService) JobEvents(ctx context.Context, p domain.Principal, id doma
 	return f.jobEventsFn(ctx, p, id)
 }
 
-func (f *fakeService) Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, error) {
+func (f *fakeService) Users(ctx context.Context, p domain.Principal, after string, limit int) ([]domain.User, string, error) {
 	f.note("Users")
 	if f.usersFn == nil {
-		return nil, errNotImplemented
+		return nil, "", errNotImplemented
 	}
 	return f.usersFn(ctx, p, after, limit)
 }

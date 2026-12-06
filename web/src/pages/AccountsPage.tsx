@@ -5,7 +5,7 @@ import { Empty, ErrorBanner, Loading, formatTime } from '../components/ui';
 import { GroupMembersEditor } from '../features/accounts/GroupMembersEditor';
 
 const ROLES: readonly User['role'][] = ['viewer', 'editor', 'admin'];
-// 账户列表的服务端单页上限（GET /admin/users 的 limit 默认/上限都是 50/100，这里按 100 取）。
+// 账户列表的服务端单页上限（GET /admin/users 的 limit 上限是 100）。
 const USERS_PAGE_LIMIT = 100;
 
 export interface AccountsPageProps {
@@ -19,6 +19,10 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [reload, setReload] = useState(0);
+  // 续页游标：账户超过一页时界面上要说明"还有更多"并能翻，否则后创建的管理员
+  // 在界面上根本不存在（用户只会以为"没建成功"）。
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<User['role']>('viewer');
@@ -40,9 +44,10 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
     setLoading(true);
     setError(null);
     Promise.all([api.listUsers(null, USERS_PAGE_LIMIT), api.listGroups()])
-      .then(([nextUsers, nextGroups]) => {
+      .then(([page, nextGroups]) => {
         if (!cancelled) {
-          setUsers(nextUsers);
+          setUsers(page.items);
+          setNextCursor(page.nextCursor);
           setGroups(nextGroups);
         }
       })
@@ -56,6 +61,23 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
       cancelled = true;
     };
   }, [reload, handleError]);
+
+  const loadMoreUsers = (): void => {
+    if (nextCursor === null || loadingMore) {
+      return;
+    }
+    setLoadingMore(true);
+    setError(null);
+    api
+      .listUsers(nextCursor, USERS_PAGE_LIMIT)
+      .then((page) => {
+        // 追加而不是替换：正在编辑的角色/启用状态与已加载的行都不该被翻页弄丢。
+        setUsers((current) => [...current, ...page.items]);
+        setNextCursor(page.nextCursor);
+      })
+      .catch(handleError)
+      .finally(() => setLoadingMore(false));
+  };
 
   const createUser = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -155,6 +177,16 @@ export function AccountsPage({ onSessionExpired }: AccountsPageProps): ReactNode
               </li>
             ))}
           </ul>
+
+          <div className="pager">
+            {nextCursor !== null ? (
+              <button type="button" onClick={loadMoreUsers} disabled={loadingMore}>
+                {loadingMore ? '加载中…' : `加载更多账户（已加载 ${users.length} 个）`}
+              </button>
+            ) : users.length > 0 ? (
+              <span className="muted small">已加载全部 {users.length} 个账户</span>
+            ) : null}
+          </div>
 
           <form className="inline-form" onSubmit={(event) => void createUser(event)}>
             <h3>新建账户</h3>
