@@ -38,3 +38,24 @@ export function clampPosition(seconds: number, durationSec: number): number {
  * 被降到 1 s 一次，但那不影响正确性（只是慢一点）。
  */
 export const PLAYHEAD_POLL_MS = 100;
+
+/**
+ * 统计"本版播不了"的音频事件数量。
+ *
+ * 为什么要有这个数：IR 的 `mediaType` 枚举只有 `image/png` / `image/jpeg`（冻结契约），
+ * 音频资源根本不会被传输，所以 `sound` 事件在浏览器里**永远**播不出来。静默忽略会让
+ * 用户以为"这个模型没有音频"——把数量显示出来，才是诚实的降级。
+ */
+export function countAudioEvents(
+  clips: ReadonlyArray<{ readonly events: ReadonlyArray<{ readonly kind: string }> }>,
+): number {
+  let count = 0;
+  for (const clip of clips) {
+    for (const event of clip.events) {
+      if (event.kind === 'sound') {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}

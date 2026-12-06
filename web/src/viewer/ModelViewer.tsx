@@ -6,7 +6,7 @@ import { api } from '../api/client';
 import type { Clip, ResourceRef, Roulette } from './ir';
 import type { MaterialView, Viewer } from './scene';
 import { RoulettePanel } from './RoulettePanel';
-import { PLAYHEAD_POLL_MS, clampPosition, formatPosition } from './playback';
+import { PLAYHEAD_POLL_MS, clampPosition, countAudioEvents, formatPosition } from './playback';
 import { ErrorBanner, Loading } from '../components/ui';
 
 type Phase = 'loading' | 'ready' | 'unsupported' | 'error';
@@ -116,6 +116,7 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
   }, [modelId, revisionId, channel]);
 
   const clipIds = clips.map((clip) => clip.id);
+  const audioEvents = countAudioEvents(clips);
   const activeClip = clips.find((clip) => clip.id === selectedClip);
   const clipDuration = activeClip?.durationSec ?? 0;
 
@@ -298,7 +299,14 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
             }}
           />
 
-          {warnings.length > 0 ? (
+          {audioEvents > 0 ? (
+        <p className="banner banner-info small">
+          该模型的动画里声明了 {audioEvents} 个音频事件，本版**不播放**：预览 IR 只传输图片资源
+          （冻结契约的 mediaType 只有 PNG/JPEG），音频不在可传输范围内。
+        </p>
+      ) : null}
+
+      {warnings.length > 0 ? (
             <details className="warnings">
               <summary>预览警告（{warnings.length}）</summary>
               <ul>

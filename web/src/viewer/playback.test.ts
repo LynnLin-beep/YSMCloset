@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { clampPosition, formatPosition } from './playback';
+import { clampPosition, countAudioEvents, formatPosition } from './playback';
 
 describe('formatPosition', () => {
   it('两位小数并带单位', () => {
@@ -31,5 +31,20 @@ describe('clampPosition', () => {
     expect(clampPosition(1, 0)).toBe(0);
     expect(clampPosition(1, Number.NaN)).toBe(0);
     expect(clampPosition(Number.NaN, 2)).toBe(0);
+  });
+});
+
+describe('countAudioEvents', () => {
+  it('只数 sound 事件（particle/unsupported 不算）', () => {
+    const count = countAudioEvents([
+      { events: [{ kind: 'sound' }, { kind: 'particle' }] },
+      { events: [{ kind: 'sound' }, { kind: 'unsupported' }] },
+    ]);
+    expect(count).toBe(2);
+  });
+
+  it('没有事件时是 0', () => {
+    expect(countAudioEvents([])).toBe(0);
+    expect(countAudioEvents([{ events: [] }])).toBe(0);
   });
 });
