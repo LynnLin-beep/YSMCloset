@@ -41,6 +41,12 @@ type Queue struct {
 	lease  time.Duration
 	idle   time.Duration
 	policy domain.RetryPolicy
+	// jobTimeout 是单作业的执行上限（0 = 不设上限）。
+	//
+	// 为什么需要它：作业队列在单进程里是**一个** worker 串行执行。一条"合法但巨大"的输入
+	// （例如一个 512 MiB 的包）会让解码长时间占着 worker，而心跳会一直续期租约，
+	// 于是别的 worker 也抢不走——整条队列队头阻塞，扫描与入库一起排队。
+	jobTimeout time.Duration
 }
 
 // New 构造队列。时钟或 ID 生成器为 nil 时使用内置实现。
@@ -156,6 +162,29 @@ func (q *Queue) prepare(ctx context.Context, spec domain.Job) (domain.Job, error
 	}
 	job.UpdatedAt = now
 	return job, nil
+}
+
+// WithJobTimeout 设置单作业的执行上限；0 表示不设上限（默认）。设置时机同 WithLease。
+//
+// 超时按 **quota** 类失败、不自动重排：输入本身决定了它会再超时一次，自动重排只会
+// 把队头再堵一个上限周期。要放宽就调 YMM_JOB_TIMEOUT 或排查该来源。
+func (q *Queue) WithJobTimeout(d time.Duration) *Queue {
+	if q == nil {
+		return q
+	}
+	if d < 0 {
+		d = 0
+	}
+	q.jobTimeout = d
+	return q
+}
+
+// JobTimeout 返回当前生效的单作业上限（0 = 不设上限），供 doctor 展示。
+func (q *Queue) JobTimeout() time.Duration {
+	if q == nil {
+		return 0
+	}
+	return q.jobTimeout
 }
 
 // defaultDedupeKey 用不可打印分隔符拼接 kind 与 payload，避免字段边界歧义。

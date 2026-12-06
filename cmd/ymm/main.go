@@ -399,6 +399,14 @@ func runDoctor(args []string) error {
 		"materialized=%t correctionRatio=%d%% (YMM_GROUP_HEAD=0 退回现算；YMM_GROUP_HEAD_RATIO 调需要补正的组占比阈值)",
 		wire.GroupHeadEnabled(), ratio)
 
+	// 单作业上限（资源保护）：0 表示不设上限。doctor 展示它，运维排"作业一直 running"
+	// 时才知道自己被什么限制住了。
+	if timeout := wire.JobTimeout(); timeout > 0 {
+		report["jobTimeout"] = fmt.Sprintf("%s (YMM_JOB_TIMEOUT；超时按 quota 失败、不自动重排)", timeout)
+	} else {
+		report["jobTimeout"] = "off (YMM_JOB_TIMEOUT=0：单作业无上限)"
+	}
+
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
 	doctorDB(report, *dbDSN, *sqliteFlag)
 	if *asJSON {

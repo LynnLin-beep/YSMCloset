@@ -3,6 +3,7 @@ package wire
 import (
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestWorkerCandidatesIncludeWindowsExe 锁定 worker 的候选文件名。
@@ -112,5 +113,33 @@ func TestPackageTempDirUnderDataDir(t *testing.T) {
 	dataDir := filepath.Join("srv", "ymm")
 	if got, want := PackageTempDir(dataDir), filepath.Join(dataDir, "tmp"); got != want {
 		t.Fatalf("PackageTempDir = %q, want %q", got, want)
+	}
+}
+
+// TestJobTimeout 钉住 YMM_JOB_TIMEOUT 的解析口径。
+//
+// 三条边界值得单独钉：写错（非法值）必须**回落默认并保持保护开启**（一个手误不该把队列
+// 变成无上限）、`0`/`off` 明确表示"不设上限"（与"没设置"不同），以及纯秒数写法
+// （运维文档里写 600 与 10m 的意图一样）。
+func TestJobTimeout(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want time.Duration
+		why  string
+	}{
+		{"", defaultJobTimeout, "未设置：默认 30m"},
+		{"10m", 10 * time.Minute, "Go 时长写法"},
+		{"600", 10 * time.Minute, "纯秒数写法"},
+		{"0", 0, "显式关闭"},
+		{"off", 0, "显式关闭（别名）"},
+		{"none", 0, "显式关闭（别名）"},
+		{"-5m", 0, "非正时长按关闭处理"},
+		{"banana", defaultJobTimeout, "非法值回落默认、保护不关"},
+	}
+	for _, c := range cases {
+		t.Setenv("YMM_JOB_TIMEOUT", c.raw)
+		if got := JobTimeout(); got != c.want {
+			t.Fatalf("YMM_JOB_TIMEOUT=%q → %v，want %v（%s）", c.raw, got, c.want, c.why)
+		}
 	}
 }

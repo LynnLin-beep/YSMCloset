@@ -64,7 +64,7 @@ bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm
 | `CURSOR_STALE` 反复 | 策略或目录代次频繁变化 | 属预期；前端应重置游标重新查询 |
 | 登录 429 | 限速触发 | 等待窗口或按运维流程放行；不要关闭限速 |
 | 预览 404 | 能力为 `indexed` 或版本未发布 | 属预期（仅索引路径），不是故障 |
-| 作业卡 running | 租约过期 | 队列会自动 `RequeueExpired`；确认 worker 未挂死 |
+| 作业卡 running | 租约过期，或单条作业过重 | 队列会自动 `RequeueExpired`；确认 worker 未挂死。单作业上限默认 30m（`YMM_JOB_TIMEOUT`），超时按 `quota` 失败且**不**自动重排——报错文案会点名上限，`bin/ymm doctor` 的 `jobTimeout` 一栏是当前生效值 |
 
 ## 6. 可信根（trusted root）：解码的唯一可用路径
 

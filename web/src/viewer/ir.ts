@@ -167,7 +167,16 @@ export function parsePreviewIR(value: unknown): PreviewIR {
     throw new InvalidIRError('resources/clips/warnings 必须是数组');
   }
 
+  // 骨骼先做两遍：第一遍收 id + pivot，第二遍才校验 parentId。
+  //
+  // 为什么要单独校验父子关系：渲染器按 parentId 挂节点（scene.ts 的 `parent.group.add`），
+  // 而 three.js 的 `Object3D.add` 只挡"把自己加给自己"，挡不住 A→B→C→A 这种环 ——
+  // 环会进到 `updateMatrixWorld` 的递归里，浏览器给的是 RangeError（栈溢出），
+  // viewer 永远停在"加载中"。悬空 parentId 更隐蔽：骨骼被静默挂到根，层级悄悄错了。
+  // 服务端不会产出这种 IR，但浏览器侧校验器的职责就是**不信任服务端**（自建部署、
+  // 老版本、反代篡改都在威胁模型里）。
   const skeletonIds = new Set<string>();
+  const parents = new Map<string, string>();
   for (const [index, item] of skeletons.entries()) {
     if (!isRecord(item) || typeof item.id !== 'string' || item.id.length === 0) {
       throw new InvalidIRError(`scene.skeletons[${index}].id 无效`);
@@ -177,6 +186,32 @@ export function parsePreviewIR(value: unknown): PreviewIR {
     }
     skeletonIds.add(item.id);
     assertVec3(item.pivot, `scene.skeletons[${index}].pivot`);
+    if (item.parentId !== undefined && item.parentId !== null) {
+      if (typeof item.parentId !== 'string' || item.parentId.length === 0) {
+        throw new InvalidIRError(`scene.skeletons[${index}].parentId 无效`);
+      }
+      parents.set(item.id, item.parentId);
+    }
+  }
+  for (const [id, parentId] of parents) {
+    if (!skeletonIds.has(parentId)) {
+      throw new InvalidIRError(`骨骼 ${id} 的 parentId 引用了未知骨骼: ${parentId}`);
+    }
+  }
+  // 环检测：从每个节点沿 parent 往上走，步数超过骨骼总数就一定是环
+  // （不需要额外内存，也不怕"深链"被误判——真模型的层级深度是个位数）。
+  const limit = parents.size + 1;
+  for (const start of parents.keys()) {
+    let cursor: string | undefined = start;
+    for (let steps = 0; steps <= limit; steps += 1) {
+      cursor = cursor === undefined ? undefined : parents.get(cursor);
+      if (cursor === undefined) {
+        break;
+      }
+      if (cursor === start) {
+        throw new InvalidIRError(`骨骼父子关系存在环: ${start}`);
+      }
+    }
   }
 
   // 资源白名单：首版只允许 PNG/JPEG；渲染器不会尝试任何其他类型或远程地址。

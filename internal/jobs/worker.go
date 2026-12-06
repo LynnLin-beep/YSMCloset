@@ -126,14 +126,25 @@ func (q *Queue) wait(ctx context.Context) bool {
 
 // runOne 执行一个已领取的作业，并按结果落最终状态。
 func (q *Queue) runOne(ctx context.Context, owner string, job *domain.Job, fn func(context.Context, *domain.Job) error) error {
+	// 先加"单作业上限"，再加可取消层：两层都在时，超时取消与租约丢失取消都能合作式中止。
 	jobCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if q.jobTimeout > 0 {
+		var cancelTimeout context.CancelFunc
+		jobCtx, cancelTimeout = context.WithTimeout(jobCtx, q.jobTimeout)
+		defer cancelTimeout()
+	}
 
 	var leaseLost atomic.Bool
 	heartbeatDone := make(chan struct{})
 	go q.heartbeat(jobCtx, owner, job.ID, cancel, &leaseLost, heartbeatDone)
 
 	runErr := safeCall(jobCtx, job, fn)
+	// 超时是"这个输入太重/解码卡住"，不是暂态故障：归到 quota 类，**不**自动重排
+	// （重排只会把队头再堵一个上限周期）。父 ctx 未取消时才算超时——否则那是退出信号。
+	if q.jobTimeout > 0 && ctx.Err() == nil && errors.Is(runErr, context.DeadlineExceeded) {
+		runErr = WithClass(&jobTimeoutError{limit: q.jobTimeout}, domain.ErrorQuota)
+	}
 
 	cancel()
 	<-heartbeatDone
@@ -144,6 +155,15 @@ func (q *Queue) runOne(ctx context.Context, owner string, job *domain.Job, fn fu
 	}
 	return q.finish(ctx, owner, job, runErr)
 }
+
+// jobTimeoutError 表示作业超过单作业上限（见 Queue.SetJobTimeout）。
+type jobTimeoutError struct{ limit time.Duration }
+
+func (e *jobTimeoutError) Error() string {
+	return fmt.Sprintf("job exceeded time limit %s (tune YMM_JOB_TIMEOUT or investigate this source)", e.limit)
+}
+
+func (e *jobTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
 // safeCall 执行作业并捕获 panic；panic 转为不可重试的失败原因。
 func safeCall(ctx context.Context, job *domain.Job, fn func(context.Context, *domain.Job) error) (err error) {

@@ -525,3 +525,85 @@ func TestLastErrorTruncated(t *testing.T) {
 		t.Fatalf("LastError length = %d, want <= %d", len(job.LastError), maxLastError)
 	}
 }
+
+// TestRunJobTimeoutFailsWithoutRetry 钉住"单作业上限"。
+//
+// 场景：一条合法但巨大的输入把 worker 占住（队列是单 worker 串行；心跳还会一直续租，
+// 所以别的 worker 也抢不走）——整条队列队头阻塞。上限到点后用**合作式**取消中止，
+// 按 quota 类失败且**不**自动重排（重排只会把队头再堵一个上限周期）。
+//
+// 断言四件事：慢作业 failed、错误文案点名上限、attempts == 1（没重排）、
+// 队列在它之后**继续**执行下一个作业（worker 没被拖死）。
+func TestRunJobTimeoutFailsWithoutRetry(t *testing.T) {
+	store := newMemStore()
+	q := newTestQueue(store, newFakeClock(), &seqIDs{}).
+		WithLease(2 * time.Second).
+		WithIdleInterval(time.Millisecond).
+		WithJobTimeout(50 * time.Millisecond)
+
+	slow, _, err := q.Enqueue(context.Background(), domain.Job{Kind: domain.JobIngestSource, DedupeKey: "slow"})
+	if err != nil {
+		t.Fatalf("enqueue slow: %v", err)
+	}
+	next, _, err := q.Enqueue(context.Background(), domain.Job{Kind: domain.JobScanRoot, DedupeKey: "next"})
+	if err != nil {
+		t.Fatalf("enqueue next: %v", err)
+	}
+
+	cancel, done := startRun(t, q, "owner-a", func(ctx context.Context, j *domain.Job) error {
+		if j.DedupeKey == "slow" {
+			// 合作式中止：等上下文取消（超时），把取消原因回给队列。
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	})
+	waitFor(t, 5*time.Second, "slow failed and next succeeded", func() bool {
+		a, okA := store.job(slow)
+		b, okB := store.job(next)
+		return okA && okB && a.State == domain.JobFailed && b.State == domain.JobSucceeded
+	})
+	stopRun(t, cancel, done)
+
+	job, _ := store.job(slow)
+	if !strings.Contains(job.LastError, "time limit") {
+		t.Fatalf("LastError = %q，应当点名单作业上限（运维要知道去调 YMM_JOB_TIMEOUT）", job.LastError)
+	}
+	if job.Attempts != 1 {
+		t.Fatalf("attempts = %d，want 1：超时是输入属性，自动重排只会再堵一个周期", job.Attempts)
+	}
+	if got := q.JobTimeout(); got != 50*time.Millisecond {
+		t.Fatalf("JobTimeout() = %v，want 50ms（doctor 读它展示）", got)
+	}
+}
+
+// TestRunJobTimeoutZeroDisablesLimit 确认 0 = 不设上限（默认行为不变）。
+func TestRunJobTimeoutZeroDisablesLimit(t *testing.T) {
+	store := newMemStore()
+	q := newTestQueue(store, newFakeClock(), &seqIDs{}).
+		WithLease(2 * time.Second).
+		WithIdleInterval(time.Millisecond).
+		WithJobTimeout(0)
+	if q.JobTimeout() != 0 {
+		t.Fatalf("JobTimeout() = %v, want 0", q.JobTimeout())
+	}
+
+	job, _, err := q.Enqueue(context.Background(), domain.Job{Kind: domain.JobScanRoot, DedupeKey: "slow"})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	cancel, done := startRun(t, q, "owner-a", func(ctx context.Context, j *domain.Job) error {
+		// 比上限（若误设成 50ms）长得多的"合法慢作业"：不该被杀。
+		select {
+		case <-time.After(150 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	waitFor(t, 5*time.Second, "slow job succeeded", func() bool {
+		j, ok := store.job(job)
+		return ok && j.State == domain.JobSucceeded
+	})
+	stopRun(t, cancel, done)
+}

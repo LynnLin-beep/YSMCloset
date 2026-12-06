@@ -271,6 +271,41 @@ func GroupHeadRatio() int { return envCount("YMM_GROUP_HEAD_RATIO") }
 // 设成 1 等于关掉并行（与旧版逐字节相同，用于对照与排障）。
 func FacetParallelism() int { return envCount("YMM_FACET_PARALLEL") }
 
+// defaultJobTimeout 是单作业执行上限的默认值（30 分钟）。
+//
+// 依据：本机实测一次 50k 规模的全量扫描是分钟级；单包解码的输入上限是 512 MiB。
+// 30 分钟对"合法但慢"留足余量，同时挡住"永远不会结束"的输入——队列在单进程里是一个
+// worker 串行执行，心跳会一直续租，所以一条卡住的作业会把扫描与入库一起堵在后面。
+const defaultJobTimeout = 30 * time.Minute
+
+// JobTimeout 返回单作业执行上限（`YMM_JOB_TIMEOUT`，默认 30m）。
+//
+// 取值写法：Go 时长（`30s`/`10m`）或纯秒数（`600`）；`0`/`off`/`none` 表示**不设上限**。
+//
+// 这是**资源保护**而不是正确性开关：超时按 quota 类失败、不自动重排（见
+// jobs.Queue.WithJobTimeout）。环境变量写错（非法值）时**回落默认值**、保持保护开启——
+// 一个手误不该把队列变成无上限。
+func JobTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("YMM_JOB_TIMEOUT"))
+	if raw == "" {
+		return defaultJobTimeout
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "none", "false":
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d <= 0 {
+			return 0
+		}
+		return d
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return defaultJobTimeout
+}
+
 // Build 组装全部依赖。任何必需目录或依赖缺失都立即失败，不做隐式降级。
 func Build(opts Options) (*Runtime, error) {
 	if opts.Backend() == "" {
@@ -347,7 +382,7 @@ func Build(opts Options) (*Runtime, error) {
 		Validator: validator,
 	})
 
-	queue := jobs.New(store, clock, ids)
+	queue := jobs.New(store, clock, ids).WithJobTimeout(JobTimeout())
 
 	// 扫描器发现新候选时，在同事务内入队 ingest 作业（无嵌套事务）。
 	sc := scanner.New(scanner.Deps{

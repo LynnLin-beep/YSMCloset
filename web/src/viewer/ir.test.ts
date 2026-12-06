@@ -120,3 +120,60 @@ describe('parsePreviewIR (browser-side validation)', () => {
     expect(() => parsePreviewIR(value)).toThrow(/动作/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 骨骼父子关系（这是浏览器侧校验器漏掉的一整类"会破坏渲染循环"的形状）
+//
+// 渲染器按 parentId 把骨骼挂到父节点上（scene.ts:418）。三类病态输入的后果：
+//   - **悬空 parentId**：骨骼被静默挂到根，层级悄悄错了（模型姿势整体偏移，用户只会
+//     看到"模型歪了"，没人会想到是 IR 错了）；
+//   - **自引用 / 环**：three.js 的 `Object3D.add` 只挡"把自己加给自己"，挡不住 A→B→C→A，
+//     于是 `updateMatrixWorld` 无递归终止条件 —— 浏览器里是 RangeError（栈溢出），
+//     viewer 永远停在"加载中"。
+//
+// 服务端不会产出这种 IR（它自己建层级），但浏览器侧校验器的职责就是"不信任服务端"：
+// 自建部署、老版本、反代篡改都在威胁模型里。
+describe('骨骼父子关系校验', () => {
+  const withSkeletons = (skeletons: unknown[]): Record<string, unknown> => {
+    const ir = minimalIR();
+    (ir.scene as Record<string, unknown>).skeletons = skeletons;
+    // 网格挂到 root 上（root 必须存在，否则会先撞"未知骨骼"）。
+    return ir;
+  };
+
+  it('拒绝悬空的 parentId', () => {
+    const ir = withSkeletons([{ id: 'root', pivot: [0, 0, 0] }, { id: 'arm', parentId: 'nope', pivot: [0, 0, 0] }]);
+    expect(() => parsePreviewIR(ir)).toThrow(/parentId|未知骨骼/);
+  });
+
+  it('拒绝自引用', () => {
+    const ir = withSkeletons([{ id: 'root', pivot: [0, 0, 0], parentId: 'root' }]);
+    expect(() => parsePreviewIR(ir)).toThrow(InvalidIRError);
+  });
+
+  it('拒绝二元环', () => {
+    const ir = withSkeletons([
+      { id: 'a', parentId: 'b', pivot: [0, 0, 0] },
+      { id: 'b', parentId: 'a', pivot: [0, 0, 0] },
+    ]);
+    expect(() => parsePreviewIR(ir)).toThrow(/环|cycle/);
+  });
+
+  it('拒绝三元环', () => {
+    const ir = withSkeletons([
+      { id: 'a', parentId: 'c', pivot: [0, 0, 0] },
+      { id: 'b', parentId: 'a', pivot: [0, 0, 0] },
+      { id: 'c', parentId: 'b', pivot: [0, 0, 0] },
+    ]);
+    expect(() => parsePreviewIR(ir)).toThrow(InvalidIRError);
+  });
+
+  it('接受合法的深链（不误伤真模型）', () => {
+    // 第一根必须叫 root：网格（fixture 里）挂在 root 上。
+    const skeletons: Array<Record<string, unknown>> = [{ id: 'root', pivot: [0, 0, 0] }];
+    for (let i = 1; i < 64; i += 1) {
+      skeletons.push({ id: `b${i}`, parentId: i === 1 ? 'root' : `b${i - 1}`, pivot: [0, 0, 0] });
+    }
+    expect(() => parsePreviewIR(withSkeletons(skeletons))).not.toThrow();
+  });
+});
