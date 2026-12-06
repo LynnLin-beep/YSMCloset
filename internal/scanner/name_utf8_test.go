@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -130,3 +131,68 @@ func TestValidNameRejectsInvalidUTF8(t *testing.T) {
 
 // 让 strconv 的引用在测试文件里可见（诊断格式由实现决定，这里只是断言"能被找到"）。
 var _ = strconv.Quote
+
+// TestRenameTargetAllowedDecision 逐条钉住"改名落点"的判定。
+//
+// 为什么要抽成纯函数来测：其中一条（"目标存在，但它就是源自己"）只在**大小写不敏感**的
+// 文件系统上出现——Windows 上把 `AA_BB` 规范化成 `aa_bb` 时，`Stat("aa_bb")` 命中的正是
+// 源文件本身。旧实现一律报 TARGET_EXISTS，于是这个文件永远无法被规范化，而用户在目录里
+// 找不到任何冲突文件。Linux（大小写敏感）复现不了这个形状，只能测判定本身。
+func TestRenameTargetAllowedDecision(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "AA_BB.ysm")
+	if err := os.WriteFile(srcPath, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	srcInfo, err := os.Lstat(srcPath)
+	if err != nil {
+		t.Fatalf("lstat src: %v", err)
+	}
+
+	// 1) 目标不存在 → 允许。
+	allow, reason := renameTargetAllowed(srcInfo, nil, os.ErrNotExist)
+	if !allow || reason != nil {
+		t.Fatalf("目标不存在应允许改名，got allow=%v reason=%v", allow, reason)
+	}
+
+	// 2) 目标存在且**是同一份文件**（用硬链接构造：同 inode）→ 允许。
+	linkPath := filepath.Join(dir, "aa_bb.ysm")
+	if err := os.Link(srcPath, linkPath); err != nil {
+		t.Fatalf("hardlink: %v", err)
+	}
+	linkInfo, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatalf("lstat link: %v", err)
+	}
+	allow, reason = renameTargetAllowed(srcInfo, linkInfo, nil)
+	if !allow || reason != nil {
+		t.Fatalf("目标就是源自己时应允许（仅大小写改名），got allow=%v reason=%v", allow, reason)
+	}
+
+	// 3) 目标存在且是**另一份文件** → 拒绝，且原因是 TARGET_EXISTS。
+	otherPath := filepath.Join(dir, "other.ysm")
+	if err := os.WriteFile(otherPath, []byte("y"), 0o600); err != nil {
+		t.Fatalf("write other: %v", err)
+	}
+	otherInfo, err := os.Lstat(otherPath)
+	if err != nil {
+		t.Fatalf("lstat other: %v", err)
+	}
+	allow, reason = renameTargetAllowed(srcInfo, otherInfo, nil)
+	if allow || reason == nil {
+		t.Fatalf("目标存在且是别的文件必须拒绝，got allow=%v", allow)
+	}
+	var syncErr *fileNameSyncError
+	if !errors.As(reason, &syncErr) || syncErr.reason != domain.FilenameSyncTargetExists {
+		t.Fatalf("拒绝原因 = %v，want TARGET_EXISTS", reason)
+	}
+
+	// 4) 检查目标时出错（权限等）→ 拒绝，原因是 WRITE_DENIED。
+	allow, reason = renameTargetAllowed(srcInfo, nil, os.ErrPermission)
+	if allow {
+		t.Fatal("无法检查目标时不该放行")
+	}
+	if !errors.As(reason, &syncErr) || syncErr.reason != domain.FilenameSyncWriteDenied {
+		t.Fatalf("拒绝原因 = %v，want WRITE_DENIED", reason)
+	}
+}

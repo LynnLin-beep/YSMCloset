@@ -338,16 +338,51 @@ type fileNameSyncError struct {
 
 func (e *fileNameSyncError) Error() string { return e.msg }
 
+// renameTargetAllowed 决定"目标路径能不能作为这次改名的落点"。
+//
+// 抽成纯函数是为了让三条判定能逐条测（尤其是"目标存在但就是源自己"这条——
+// 它只在大小写不敏感的文件系统上出现，Linux 上无法直接复现）。
+func renameTargetAllowed(srcInfo os.FileInfo, dstInfo os.FileInfo, dstErr error) (bool, error) {
+	switch {
+	case dstErr == nil:
+		// 目标存在：是同一份文件（仅大小写改名）才允许，其余一律拒绝，绝不覆盖。
+		if srcInfo != nil && os.SameFile(srcInfo, dstInfo) {
+			return true, nil
+		}
+		return false, &fileNameSyncError{
+			reason: domain.FilenameSyncTargetExists,
+			msg:    "目标文件名已存在，拒绝覆盖",
+		}
+	case errors.Is(dstErr, os.ErrNotExist):
+		return true, nil
+	default:
+		return false, &fileNameSyncError{
+			reason: domain.FilenameSyncWriteDenied,
+			msg:    "无法检查目标路径: " + dstErr.Error(),
+		}
+	}
+}
+
 // renameSource 执行「改文件 → 改数据库 → 审计」，失败时把文件改回去。
 func (s *Scanner) renameSource(ctx context.Context, root *domain.Root, src domain.Source, model *domain.Model, oldRel, newRel string) error {
 	oldAbs := filepath.Join(root.Path, filepath.FromSlash(oldRel))
 	newAbs := filepath.Join(root.Path, filepath.FromSlash(newRel))
 
 	// 目标已存在（含大小写不敏感冲突）→ 拒绝，绝不覆盖。
-	if _, err := os.Stat(newAbs); err == nil {
-		return &fileNameSyncError{reason: domain.FilenameSyncTargetExists, msg: "目标文件名已存在，拒绝覆盖"}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return &fileNameSyncError{reason: domain.FilenameSyncWriteDenied, msg: "无法检查目标路径: " + err.Error()}
+	//
+	// "★ 除非目标就是源自己"：大小写不敏感的文件系统（Windows NTFS 默认）上，把
+	// `AA_BB` 规范化成 `aa_bb` 时 `Stat("aa_bb")` 命中的正是**源文件本身**——旧实现
+	// 因此永远报 TARGET_EXISTS，用户看到"目标文件名已存在"却找不到冲突文件，
+	// 这个文件从此再也没法被同步。用 os.SameFile 判断"是不是同一个 inode/文件"，
+	// 是同一份就允许这次（仅大小写的）改名。
+	srcInfo, err := os.Lstat(oldAbs)
+	if err != nil {
+		return &fileNameSyncError{reason: domain.FilenameSyncWriteDenied, msg: "无法检查源路径: " + err.Error()}
+	}
+	dstInfo, dstErr := os.Lstat(newAbs)
+	allow, reason := renameTargetAllowed(srcInfo, dstInfo, dstErr)
+	if !allow {
+		return reason
 	}
 	// 同目录内改名；不跨目录（跨目录属于移动，不在本功能范围）。
 	if path.Dir(oldRel) != path.Dir(newRel) {
