@@ -602,8 +602,17 @@ func TestGroupHeadReadPathShape(t *testing.T) {
 	if got := rec.countMatching(`EXISTS(SELECT 1 FROM models WHERE group_id IS NOT NULL`); got != 0 {
 		t.Fatalf("物化路径发了 %d 次组探测, want 0（未分组行在物化列里就是头，不需要探测）", got)
 	}
-	if got := rec.countMatching(`GROUP BY v.gk`); got == 0 {
-		t.Fatal("分面仍应走现算收敛（§14.2 只改列表与代表 id 快照）；这里 0 次说明分面也换路径了，需重新评估一致性")
+	// 分面**也**不再走现算收敛（2026-12-11）：它改用代表版本集合单遍聚合
+	// （facetsFromRepresentatives），50k×2 实测 542 ms → 108 ms（整条 SearchVisible
+	// 640 ms → 120 ms）。
+	//
+	// 这条断言原来要求"分面必须仍是现算收敛"，作用是**改了路径就必须重新评估一致性**。
+	// 一致性由 assertSamePaths 兜住（物化 vs 现算逐字段比较，含 Facets，覆盖带筛选/
+	// 受限标签/多版本的各种 spec），这里保留形状断言：任何读路径都不该再出现
+	// `GROUP BY v.gk`——那是"每组重算一次收敛"，正是要消掉的那一遍。
+	if got := rec.countMatching(`GROUP BY v.gk`); got != 0 {
+		t.Fatalf("读路径里仍有 %d 次现算收敛的聚合（GROUP BY v.gk）；"+
+			"列表/快照/分面都应改走物化代表集合", got)
 	}
 	// 代表 id 快照（ListRepresentativeIDs）单独再看一次：它必须没有分组聚合。
 	snap := &recordingQuerier{}

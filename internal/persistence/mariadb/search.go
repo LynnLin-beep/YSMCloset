@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
@@ -642,6 +643,26 @@ func (r *modelRepo) facets(ctx context.Context, vis domain.VisibilityFilter, spe
 		Rating:    []domain.FacetCount{},
 		Custom:    []domain.FacetCount{},
 	}
+	// 物化路（热路径优化）：没有筛选时五个类型共用同一份可见集，直接用**代表版本集合**
+	// 单遍聚合，省掉"再算一次收敛"。
+	//
+	// 为什么必须换掉：分面原先走 visibleSetSQL（collapsedGroupsSQL），而它每次都把整份
+	// 可见集重新 GROUP BY 一遍。50k×2 实测：分面 508 ms，其中 ~220 ms 是这次重复收敛；
+	// 而代表版本集合在物化路径上本来就算过一次（同一个事务、同一份快照）。有筛选时
+	// 仍走原 SQL——那条有"排除自身类型的筛选"语义，且实测只要 13–60 ms，不值得冒险。
+	//
+	// 适用条件刻意收窄到"**无关键词、无筛选**"：关键词查询下可见集被词元条件剪得很小，
+	// 原 SQL 只要 10–30 ms，而代表集合单遍要先把整份代表列表取出来（50k 实测 108 ms）——
+	// 那会把 kw_* 用例从 62 ms 拖到 82 ms（实测），属于"优化了错的形态"。
+	groups := facetGroups(spec.Filters)
+	keywordFree := len(spec.PrefixTerms) == 0 && len(spec.CJKLiterals) == 0
+	if keywordFree && len(groups) == 1 && groups[0].skip == nil && !r.noGroupHead {
+		if f, ok, err := r.facetsFromRepresentatives(ctx, vis, spec, groups[0].types); err != nil {
+			return domain.Facets{}, err
+		} else if ok {
+			return f, nil
+		}
+	}
 	for _, group := range facetGroups(spec.Filters) {
 		counts, err := r.facetGroupCounts(ctx, vis, spec, group)
 		if err != nil {
@@ -663,6 +684,48 @@ func (r *modelRepo) facets(ctx context.Context, vis domain.VisibilityFilter, spe
 		}
 	}
 	return out, nil
+}
+
+// facetsFromRepresentatives 用代表版本集合（ListRepresentativeIDs 的全量形态）单遍
+// 聚合分面，替代"再算一次收敛"。ok=false 表示这条请求不适合该路径（调用方退回原 SQL）。
+//
+// 正确性依据：分面的口径是"每个可见**组**计一次"，而代表版本集合就是"每组一个可见代表"
+// ——与 collapsedGroupsSQL 的 rep_id 集合按定义相同（两者的一致性由
+// TestMaterializedHeadMatchesCollapsed 与 sqlite/mariadb 的 parity 用例兜住）。
+// 这里只是把"谁的代表"从 SQL 收敛换成同一次事务里已经解析好的代表集合。
+func (r *modelRepo) facetsFromRepresentatives(ctx context.Context, vis domain.VisibilityFilter,
+	spec domain.SearchSpec, types []domain.TagType) (domain.Facets, bool, error) {
+	ids, _, _, err := r.ListRepresentativeIDs(ctx, vis, spec, 0)
+	if err != nil {
+		return domain.Facets{}, false, err
+	}
+	if len(ids) == 0 {
+		return domain.Facets{
+			Author: []domain.FacetCount{}, Work: []domain.FacetCount{}, Character: []domain.FacetCount{},
+			Rating: []domain.FacetCount{}, Custom: []domain.FacetCount{},
+		}, true, nil
+	}
+	counts, err := r.FacetCountsForModels(ctx, ids)
+	if err != nil {
+		return domain.Facets{}, false, err
+	}
+	// 只保留本组负责的类型：分面按类型分组时，其他类型由它们自己的那一次查询负责
+	// （五个类型在全类型分组里只出现一次，这里过滤是幂等的，但保留判断能让"只算某些
+	// 类型"的调用形态也正确）。
+	if len(types) > 0 && len(types) < len(domain.FacetTypes) {
+		allowed := make(map[domain.TagType]struct{}, len(types))
+		for _, t := range types {
+			allowed[t] = struct{}{}
+		}
+		filtered := counts[:0]
+		for _, c := range counts {
+			if _, ok := allowed[c.Type]; ok {
+				filtered = append(filtered, c)
+			}
+		}
+		counts = filtered
+	}
+	return app.MergeFacetCounts([][]domain.FacetCount{counts}), true, nil
 }
 
 // facetGroup 是一组共用同一份 WHERE 的分面类型。
@@ -798,6 +861,279 @@ func (r *modelRepo) SuggestVisible(ctx context.Context, vis domain.VisibilityFil
 // 关联行（远小于全表），再逐行探测可见集；反过来让优化器自由选择时，它会从 model_tags
 // 全表出发、对每行探测可见集，实测 340 ms → 10 ms。
 func (r *modelRepo) suggestVisible(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int, grouped bool) ([]domain.TagSuggestion, error) {
+	// 物化路（热路径优化）：联想原本每次都要把整份可见集收敛一遍，代价 O(可见集)——
+	// 50k×2 实测 596 ms，而它是在**每次按键**上跑的（没有响应缓存）。换成"可见头 +
+	// 被挡掉的头所在组的可见代表"之后，扫描量只跟**前缀命中的那个标签的关联行**成正比
+	// （实测 1.5k 行），前缀越短也只是多几行，与库规模基本无关。
+	if grouped && !r.noGroupHead {
+		out, ok, err := r.suggestVisibleRepresentatives(ctx, vis, prefix, types, limit)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return out, nil
+		}
+	}
+	return r.suggestVisibleCollapsed(ctx, vis, prefix, types, limit, grouped)
+}
+
+// suggestVisibleRepresentatives 是联想的物化实现：可见头 + 被挡掉的头的替换代表。
+//
+// 与 collapsed 形态的等价性：联想的数字口径是"每个可见**组**计一次"，而
+// "可见头 ∪ 被挡头的组代表"就是那批组（头的可见性不成立时，组代表由
+// correctedGroupHeads 按同一条排序规则选出）。两者集合相同 ⇒ 计数相同。
+//
+// ok=false 表示不适合这条路径（回退集过大），调用方退回现算形态。
+func (r *modelRepo) suggestVisibleRepresentatives(ctx context.Context, vis domain.VisibilityFilter,
+	prefix string, types []domain.TagType, limit int) ([]domain.TagSuggestion, bool, error) {
+	spec := domain.SearchSpec{} // 联想没有关键词/分面筛选；前缀是 tags.canonical 上的条件
+	headCounts, err := r.suggestCounts(ctx, vis, spec, prefix, types, suggestHeadsOnly, nil)
+	if err != nil {
+		return nil, false, err
+	}
+
+	corrections, exceeded, err := r.groupHeadCorrections(ctx, vis, spec)
+	if err != nil {
+		return nil, false, err
+	}
+	if exceeded {
+		return nil, false, nil
+	}
+	// 只补正"前缀命中的标签挂在其中的组"。
+	//
+	// 为什么可以这样收窄：一个组只有在其**代表**身上挂着某个前缀标签时才影响该标签的
+	// 数字，而代表一定也是该标签的持有者 ⇒ 这样的组必然出现在"持有前缀标签的组"里。
+	// 反过来，其余组无论代表是谁都贡献 0。收窄之后补正的工作量只跟前缀命中行数相关，
+	// 与"库里有多少组需要补正"无关 —— 50k 实测 735 组 → 命中组后 34 ms → 2 ms 量级。
+	if len(corrections) > 0 {
+		hit, err := r.groupsCarryingPrefix(ctx, prefix, types)
+		if err != nil {
+			return nil, false, err
+		}
+		corrections = intersectKeys(corrections, hit)
+	}
+	if len(corrections) == 0 {
+		return mergeSuggestions(headCounts, nil, limit), true, nil
+	}
+
+	where, args := searchWhere(vis, spec, nil)
+	reps, err := r.correctedGroupHeads(ctx, where, args, corrections)
+	if err != nil {
+		return nil, false, err
+	}
+	ids := make([]domain.ModelID, 0, len(reps))
+	for _, rep := range reps {
+		ids = append(ids, rep.id)
+	}
+	fixCounts, err := r.suggestCounts(ctx, vis, spec, prefix, types, suggestByIDs, ids)
+	if err != nil {
+		return nil, false, err
+	}
+	return mergeSuggestions(headCounts, fixCounts, limit), true, nil
+}
+
+// groupsCarryingPrefix 返回"持有前缀命中标签"的组键集合（真实组 id 或 `model:<id>`）。
+//
+// 不做可见性判定：这里只用来**收窄**补正范围，多返回一些只会多查几行，不会算错。
+func (r *modelRepo) groupsCarryingPrefix(ctx context.Context, prefix string, types []domain.TagType) (map[string]struct{}, error) {
+	// 形状说明：**不要**在这里写 `SELECT DISTINCT COALESCE(group_id, CONCAT(...))`。
+	// 那会让优化器对全部命中行做一次"计算列排序去重"，50k 实测一条 484 ms——
+	// 比它要服务的联想本体还贵。改成投影两列、由 Go 侧用 map 去重：
+	// 组键的构造规则（空 group_id ⇒ `model:<id>`）本来就是 Go 里的约定（standaloneGroupPrefix）。
+	query := `SELECT STRAIGHT_JOIN m.group_id, m.id
+	          FROM tags t
+	          JOIN model_tags mt ON mt.tag_id = t.id
+	          JOIN models m ON m.id = mt.model_id
+	          WHERE t.canonical LIKE ? ESCAPE '\\'`
+	args := []any{escapeLike(textnorm.Normalize(prefix)) + "%"}
+	if len(types) > 0 {
+		query += ` AND t.type IN (` + placeholders(len(types)) + `)`
+		for _, typ := range types {
+			args = append(args, string(typ))
+		}
+	}
+	rows, err := r.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: groups carrying prefix: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[string]struct{}, 64)
+	for rows.Next() {
+		var (
+			gid *string
+			id  string
+		)
+		if err := rows.Scan(&gid, &id); err != nil {
+			return nil, fmt.Errorf("mariadb: scan group key: %w", err)
+		}
+		if gid != nil && *gid != "" {
+			out[*gid] = struct{}{}
+			continue
+		}
+		out[standaloneGroupPrefix+id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mariadb: iterate group keys: %w", err)
+	}
+	return out, nil
+}
+
+// intersectKeys 保留 want 里出现过的键（保持 corrections 的相对顺序无关紧要：
+// correctedGroupHeads 按组查，顺序不影响结果）。
+func intersectKeys(corrections []string, want map[string]struct{}) []string {
+	out := make([]string, 0, len(corrections))
+	for _, k := range corrections {
+		if _, ok := want[k]; ok {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// suggestCountMode 选 suggestCounts 的取数形态。
+type suggestCountMode int
+
+const (
+	// suggestHeadsOnly 只数可见头（主查询）。
+	suggestHeadsOnly suggestCountMode = iota
+	// suggestByIDs 数给定 id（补正代表），**不再**重复可见性判定：这些 id 已经由
+	// correctedGroupHeads 在同一个 where 下选出，重复判一次只会多付代价。
+	suggestByIDs
+)
+
+// suggestCounts 数"前缀命中的标签在这批模型里出现多少次"。
+func (r *modelRepo) suggestCounts(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec,
+	prefix string, types []domain.TagType, mode suggestCountMode, ids []domain.ModelID) ([]domain.TagSuggestion, error) {
+	if mode == suggestByIDs {
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		acc := make(map[domain.TagID]domain.TagSuggestion, 16)
+		for start := 0; start < len(ids); start += facetChunk {
+			end := start + facetChunk
+			if end > len(ids) {
+				end = len(ids)
+			}
+			part, err := r.suggestCountsChunk(ctx, vis, spec, prefix, types, suggestByIDs, ids[start:end])
+			if err != nil {
+				return nil, err
+			}
+			for _, s := range part {
+				if prev, ok := acc[s.TagID]; ok {
+					prev.Count += s.Count
+					acc[s.TagID] = prev
+					continue
+				}
+				acc[s.TagID] = s
+			}
+		}
+		out := make([]domain.TagSuggestion, 0, len(acc))
+		for _, s := range acc {
+			out = append(out, s)
+		}
+		return out, nil
+	}
+	return r.suggestCountsChunk(ctx, vis, spec, prefix, types, mode, nil)
+}
+
+// suggestCountsChunk 是单条 SQL：tags 前缀 → model_tags → models。
+//
+// 形状与 collapsed 形态同源（STRAIGHT_JOIN 固定 tags 先驱动，见 suggestVisible 的注释），
+// 只是把"可见集派生表"换成"可见头"或"给定 id 列表"。
+func (r *modelRepo) suggestCountsChunk(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec,
+	prefix string, types []domain.TagType, mode suggestCountMode, ids []domain.ModelID) ([]domain.TagSuggestion, error) {
+	// 注意不能直接拼 visibleFrom（它以 ` FROM models m JOIN sources …` 开头，会跟上面
+	// 已经写好的 `JOIN models m` 重复成两句 FROM）。这里只补 sources 那一跳——
+	// 可见性谓词里引用了 `s.`，这一跳不能省。
+	query := `SELECT STRAIGHT_JOIN t.id, t.type, t.name, COUNT(*) AS c
+	          FROM tags t
+	          JOIN model_tags mt ON mt.tag_id = t.id
+	          JOIN models m ON m.id = mt.model_id
+	          JOIN sources s ON s.id = m.source_id`
+	where, whereArgs := searchWhere(vis, spec, nil)
+	args := make([]any, 0, 1+len(types)+len(whereArgs)+len(ids))
+
+	query += ` WHERE t.canonical LIKE ? ESCAPE '\\'`
+	args = append(args, escapeLike(textnorm.Normalize(prefix))+"%")
+	if len(types) > 0 {
+		query += ` AND t.type IN (` + placeholders(len(types)) + `)`
+		for _, t := range types {
+			args = append(args, string(t))
+		}
+	}
+	switch mode {
+	case suggestHeadsOnly:
+		// searchWhere 里已经含可见性谓词（state/source/受限标签），这里只再加"头"。
+		query += ` AND ` + where + ` AND m.is_group_head = 1`
+		args = append(args, whereArgs...)
+	case suggestByIDs:
+		query += ` AND mt.model_id IN (` + placeholders(len(ids)) + `)`
+		for _, id := range ids {
+			args = append(args, string(id))
+		}
+	}
+	query += ` GROUP BY t.id, t.type, t.name`
+
+	rows, err := r.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("mariadb: suggest counts: %w", err)
+	}
+	defer rows.Close()
+	out := make([]domain.TagSuggestion, 0, 8)
+	for rows.Next() {
+		var (
+			s domain.TagSuggestion
+			n int
+		)
+		if err := rows.Scan(&s.TagID, &s.Type, &s.Name, &n); err != nil {
+			return nil, fmt.Errorf("mariadb: scan suggestion: %w", err)
+		}
+		s.Count = n
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("mariadb: iterate suggestions: %w", err)
+	}
+	return out, nil
+}
+
+// mergeSuggestions 累加两批计数并按 **计数降序、名称升序** 截断。
+//
+// 排序规则必须与 collapsed 形态的 `ORDER BY c DESC, t.name ASC` 逐字一致：同一个前缀
+// 在两条路径上必须给出同一个顺序，否则"命中率高的标签在前"这条产品语义会随实现漂移。
+// 计入 id 只为让相等的 (count, name) 有确定顺序（SQL 那边此时顺序未定义，测试不会依赖）。
+func mergeSuggestions(head, fix []domain.TagSuggestion, limit int) []domain.TagSuggestion {
+	acc := make(map[domain.TagID]domain.TagSuggestion, len(head)+len(fix))
+	for _, batch := range [][]domain.TagSuggestion{head, fix} {
+		for _, s := range batch {
+			if prev, ok := acc[s.TagID]; ok {
+				prev.Count += s.Count
+				acc[s.TagID] = prev
+				continue
+			}
+			acc[s.TagID] = s
+		}
+	}
+	out := make([]domain.TagSuggestion, 0, len(acc))
+	for _, s := range acc {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].TagID < out[j].TagID
+	})
+	if n := normalizeLimit(limit); len(out) > n {
+		out = out[:n]
+	}
+	return out
+}
+
+func (r *modelRepo) suggestVisibleCollapsed(ctx context.Context, vis domain.VisibilityFilter, prefix string, types []domain.TagType, limit int, grouped bool) ([]domain.TagSuggestion, error) {
 	// 复用 visibleSetSQL 而不是自己拼可见性条件：联想与分面/总数必须是同一份派生表，
 	// 否则"同一个标签两个数字"的病根会重新长回来。materialize 与 facets 一致。
 	// spec 只带 Ungrouped：联想没有关键词/分面筛选，前缀是 tags.canonical 上的条件。

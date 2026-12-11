@@ -178,6 +178,18 @@ type Runner struct {
 	Warn func(format string, args ...any)
 }
 
+// HeadFallbackCount 是适配器侧"回退集太大 ⇒ 整条请求退回现算"的累计次数。
+//
+// 暴露给压测的意义：物化组头路径是否真的生效，只能靠这个计数看出来 —— 退回现算是
+// **正确但慢**的路径，既不报错也不进响应。把它按用例打出来，"这条 SQL 就是这么慢"
+// 和"快路径根本没走到"才分得开（ADR 0008）。
+func (r *Runner) HeadFallbackCount() int64 {
+	if r == nil || r.DB == nil {
+		return 0
+	}
+	return r.DB.HeadFallbackCount()
+}
+
 // target 是「已解析」的用例：把 Request 变成持久层能直接用的参数。
 // 单独落地是为了让计时循环里不再有任何解析开销。
 type target struct {

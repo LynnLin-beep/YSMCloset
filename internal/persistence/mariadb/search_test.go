@@ -808,7 +808,10 @@ func (q *recordingQuerier) countMatching(fragment string) int {
 // "按组计数"与"按版本计数"逐字节相同，只有 SQL 形状能区分）：
 //
 //   - 无组库：联想不收敛（探测 1 次 → 直接走逐版本可见集），不白付一次全量聚合；
-//   - 有组库：联想收敛（一次分组聚合），与分面同一份派生表。
+//   - 有组库：联想按**组**计数。2026-12-11 起这条不再是"一次分组聚合"（GROUP BY v.gk），
+//     而是"可见头 + 被挡头的组代表"（is_group_head）：前者要扫整份可见集（50k 实测
+//     596 ms），后者只跟前缀命中的关联行成正比（40 ms）。计数口径不变——两条路径的
+//     逐字段相等由 TestSuggestMaterializedMatchesCollapsed 拿现算当预言机钉住。
 //
 // 与 SQLite 侧同名用例同形：两个后端的联想必须用同一口径、同一份探测结论。
 func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
@@ -850,14 +853,19 @@ func TestSuggestSkipsCollapseWithoutGroups(t *testing.T) {
 		}
 	})
 
-	t.Run("有组库：收敛", func(t *testing.T) {
+	t.Run("有组库：按组计数（物化头）", func(t *testing.T) {
 		f := newSuggestGroupFixture(t)
 		rec := run(t, f.db, "mul")
 		if got := rec.countMatching(probeMarker); got != 1 {
 			t.Fatalf("group probe ran %d times, want exactly 1", got)
 		}
-		if got := rec.countMatching(groupMarker); got != 1 {
-			t.Fatalf("collapsed suggest queries = %d, want 1 (按组计数)", got)
+		// 按组计数的证据：主计数查询带 `m.is_group_head = 1`（每组一个代表）。
+		if got := rec.countMatching(`m.is_group_head = 1`); got == 0 {
+			t.Fatal("联想的主计数查询没有走 is_group_head（按组计数）")
+		}
+		// 反向证据：不再扫整份可见集做聚合——那正是这次优化要消掉的一遍。
+		if got := rec.countMatching(groupMarker); got != 0 {
+			t.Fatalf("collapsed suggest queries = %d, want 0（已改为物化头 + 补正）", got)
 		}
 	})
 }

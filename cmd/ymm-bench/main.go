@@ -20,11 +20,18 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/pprof"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"database/sql"
+
+	_ "github.com/go-sql-driver/mysql"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -60,6 +67,8 @@ func main() {
 		err = runSnapBytes(ctx, args)
 	case "cachewatch":
 		err = runCacheWatch(ctx, args)
+	case "sql":
+		err = runSQL(ctx, args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -80,6 +89,7 @@ func usage() {
   all      gen + 预热 + 单并发 + 10 并发（一键出报告数字）
   explain  用 MariaDB slow_log 抓真实 SQL 并给出 EXPLAIN
   cachewatch 验证「代次失效」：命中后改标签，再请求必须 miss 且数字更新
+  sql      在基准库上跑一条只读 SQL 并给出耗时/扫描行数（量"另一种写法"的成本）
 
 公共参数：
   -dsn       YMM_DB_DSN（默认取环境变量）
@@ -151,7 +161,17 @@ func runMeasure(ctx context.Context, args []string) error {
 	viaApp := fs.Bool("via-app", false, "经 app.App.Search/Suggest 执行（会经过检索缓存；默认走仓储，不含缓存）")
 	dumpSamples := fs.Bool("dump-samples", false, "在 -json 里附每个样本的延迟（毫秒），用于看首次未命中与跨 TTL 尖峰")
 	interval := fs.Duration("interval", 0, "样本间隔（只对并发 1 有意义；TTL/SWR 实验用来跨过到期点）")
+	cpuProfile := fs.String("cpuprofile", "", "把这段时间的 CPU profile 写到该文件（go tool pprof 读）")
+	memProfile := fs.String("memprofile", "", "结束时把堆 profile 写到该文件")
 	fs.Parse(args)
+
+	// profile 必须在**测量之前**开始：晚启动会漏掉第一轮的真实成本
+	// （首次未命中正是最值得看的那一轮）。
+	stopProfile, err := startProfiles(*cpuProfile, *memProfile)
+	if err != nil {
+		return err
+	}
+	defer stopProfile()
 
 	db, dsn, err := openExisting(ctx, o)
 	if err != nil {
@@ -199,6 +219,7 @@ func runMeasure(ctx context.Context, args []string) error {
 	summaries := make([]perf.Summary, 0, len(cases))
 	samples := map[string][]float64{}
 	cacheDeltas := map[string]map[string]int64{}
+	fallbacks := map[string]int64{}
 	snapDeltas := map[string]map[string]int64{}
 	started := time.Now()
 	for _, c := range cases {
@@ -215,11 +236,22 @@ func runMeasure(ctx context.Context, args []string) error {
 			h0, m0, e0, b0 = appRunner.CacheStats()
 			sh0, sm0, se0, sb0 = appRunner.SnapshotStats()
 		}
+		// 回退计数：物化组头路径"静默退回现算"是 ADR 0008 的悬崖，
+		// 每个用例都要能看到它，否则"快路径没生效"会被读成"这条 SQL 就这么慢"。
+		f0 := runner.HeadFallbackCount()
+		if appRunner != nil {
+			f0 = appRunner.HeadFallbackCount()
+		}
 		if appRunner != nil {
 			s, per, err = appRunner.Run(ctx, c, *conc, *iterations)
 		} else {
 			s, err = runner.Run(ctx, c, *conc, *iterations)
 		}
+		f1 := runner.HeadFallbackCount()
+		if appRunner != nil {
+			f1 = appRunner.HeadFallbackCount()
+		}
+		fallbacks[c.Name] = f1 - f0
 		if err != nil {
 			return fmt.Errorf("用例 %s: %w", c.Name, err)
 		}
@@ -236,11 +268,11 @@ func runMeasure(ctx context.Context, args []string) error {
 			snapDeltas[c.Name] = map[string]int64{
 				"hits": sh1 - sh0, "misses": sm1 - sm0, "evictions": se1 - se0, "bytes": sb1 - sb0,
 			}
-			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f  facet(hits=%d misses=%d) snap(hits=%d misses=%d)\n",
-				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS, h1-h0, m1-m0, sh1-sh0, sm1-sm0)
+			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f  facet(hits=%d misses=%d) snap(hits=%d misses=%d) 退现算=%d\n",
+				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS, h1-h0, m1-m0, sh1-sh0, sm1-sm0, fallbacks[c.Name])
 		} else {
-			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f\n",
-				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS)
+			fmt.Fprintf(os.Stderr, "  %-18s n=%-4d p50=%7.1fms p95=%7.1fms p99=%7.1fms qps=%6.1f  退现算=%d\n",
+				s.Case, s.N, s.P50ms, s.P95ms, s.P99ms, s.QPS, fallbacks[c.Name])
 		}
 	}
 	worst, failed := perf.Aggregate(summaries)
@@ -881,6 +913,175 @@ func runSnapBytes(ctx context.Context, args []string) error {
 		return writeJSON(o.out, map[string]any{"steps": steps, "sum8": sum, "got8": got8, "got9": got9, "diffPct": diff, "dropPct": drop})
 	}
 	return nil
+}
+
+// runSQL 在基准库上执行一条只读 SQL，报告耗时、行数与（可选）ANALYZE。
+//
+// 存在理由：优化 SQL 的唯一诚实做法是**把候选写法量出来**。用应用代码量只能看到
+// "整条请求"的总时间，无法分辨"是收敛子查询贵还是分面聚合贵"；而 repo 里没有客户端，
+// 这也替代了 mysql CLI（本机的 mariadb 客户端缺 libncurses，跑不起来）。
+//
+// 安全边界：只允许 SELECT/SHOW/DESCRIBE/EXPLAIN，且库名必须以 ymm_bench 开头
+// （ValidateDBName），不会误伤生产库。
+func runSQL(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sql", flag.ExitOnError)
+	o := commonFlags(fs)
+	query := fs.String("q", "", "要执行的只读 SQL（单条，可含换行）")
+	repeats := fs.Int("repeats", 3, "重复次数（取中位数；第 1 次可能含缓存预热）")
+	analyze := fs.Bool("analyze", false, "再跑一次 ANALYZE FORMAT=JSON 并打印逐表耗时")
+	fs.Parse(args)
+
+	if strings.TrimSpace(*query) == "" {
+		return fmt.Errorf("缺少 -q：要执行的只读 SQL")
+	}
+	if err := guardReadOnlySQL(*query); err != nil {
+		return err
+	}
+	_, dsn, err := openExisting(ctx, o)
+	if err != nil {
+		return err
+	}
+	// 用裸连接而不是适配器：这里要执行的是"候选查询"，不该被适配器的语句改写影响。
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return fmt.Errorf("打开 %s: %w", o.dbName, err)
+	}
+	defer db.Close()
+
+	var samples []time.Duration
+	var rowsOut int
+	var preview []string
+	for i := 0; i < maxInt(*repeats, 1); i++ {
+		started := time.Now()
+		rows, err := db.QueryContext(ctx, *query)
+		if err != nil {
+			return fmt.Errorf("执行失败: %w", err)
+		}
+		cols, _ := rows.Columns()
+		n := 0
+		// 打印前几行的值：只看"返回几行"无法分辨"数对不对"（一次误把 COUNT 写成列
+		// 名字都能让形状查询看起来通过）。
+		for rows.Next() {
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for j := range vals {
+				ptrs[j] = &vals[j]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				rows.Close()
+				return fmt.Errorf("扫描失败: %w", err)
+			}
+			if n < 5 {
+				parts := make([]string, len(cols))
+				for j, v := range vals {
+					if b, ok := v.([]byte); ok {
+						parts[j] = string(b)
+					} else {
+						parts[j] = fmt.Sprint(v)
+					}
+				}
+				preview = append(preview, strings.Join(parts, " | "))
+			}
+			n++
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("读取失败: %w", err)
+		}
+		rows.Close()
+		rowsOut = n
+		samples = append(samples, time.Since(started))
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	fmt.Printf("中位 %7.1fms  最快 %7.1fms  最慢 %7.1fms  返回 %d 行\n",
+		float64(samples[len(samples)/2].Microseconds())/1000,
+		float64(samples[0].Microseconds())/1000,
+		float64(samples[len(samples)-1].Microseconds())/1000, rowsOut)
+	for _, line := range preview {
+		fmt.Println("  " + line)
+	}
+
+	if *analyze {
+		var doc string
+		if err := db.QueryRowContext(ctx, "ANALYZE FORMAT=JSON "+stripExplainPrefix(*query)).Scan(&doc); err != nil {
+			return fmt.Errorf("ANALYZE: %w", err)
+		}
+		fmt.Println(doc)
+	}
+	return nil
+}
+
+// guardReadOnlySQL 只放行只读语句（防手滑在基准库上写东西）。
+func guardReadOnlySQL(query string) error {
+	head := strings.ToUpper(strings.TrimSpace(query))
+	// SET SESSION 也放行：调优化器开关（join_cache_level 等）是量"另一种计划"的主要手段，
+	// 而它只在当前连接上生效，不会改数据。
+	for _, prefix := range []string{"SELECT", "WITH", "SHOW", "DESCRIBE", "DESC ", "EXPLAIN", "SET "} {
+		if strings.HasPrefix(head, prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("只允许只读语句（SELECT/WITH/SHOW/DESCRIBE/EXPLAIN）")
+}
+
+// stripExplainPrefix 允许用户直接把 "EXPLAIN SELECT ..." 传进来。
+func stripExplainPrefix(query string) string {
+	trimmed := strings.TrimSpace(query)
+	if strings.HasPrefix(strings.ToUpper(trimmed), "EXPLAIN") {
+		return strings.TrimSpace(trimmed[len("EXPLAIN"):])
+	}
+	return trimmed
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// startProfiles 开启可选的 CPU/堆 profile，返回"停止并落盘"的函数。
+//
+// 为什么放进 CLI 而不是临时改代码：性能结论必须能被别人用同一条命令复现，
+// 而且 profile 要覆盖**预热 + 测量**两段（首次未命中的开销全在预热里）。
+func startProfiles(cpuPath, memPath string) (func(), error) {
+	if cpuPath == "" && memPath == "" {
+		return func() {}, nil
+	}
+	if cpuPath != "" {
+		f, err := os.Create(cpuPath)
+		if err != nil {
+			return nil, fmt.Errorf("创建 CPU profile: %w", err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("启动 CPU profile: %w", err)
+		}
+		return func() {
+			pprof.StopCPUProfile()
+			f.Close()
+			if memPath != "" {
+				if err := writeHeapProfile(memPath); err != nil {
+					fmt.Fprintf(os.Stderr, "ymm-bench: %v\n", err)
+				}
+			}
+		}, nil
+	}
+	return func() {
+		if err := writeHeapProfile(memPath); err != nil {
+			fmt.Fprintf(os.Stderr, "ymm-bench: %v\n", err)
+		}
+	}, nil
+}
+
+func writeHeapProfile(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("创建堆 profile: %w", err)
+	}
+	defer f.Close()
+	runtime.GC()
+	return pprof.WriteHeapProfile(f)
 }
 
 // ---- 辅助 -----------------------------------------------------------------

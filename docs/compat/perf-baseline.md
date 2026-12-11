@@ -1159,3 +1159,68 @@ ADR 0008。§11.14 记下的规模悬崖（绝对行预算 vs 线性增长 ⇒ 5
 **未验证**：50 万模型上的绝对数字（生成速度随表增长掉到 12 模型/秒，50 万需 11 小时，中止）。生成 50 万数据集在邻居占 3.7 核的机器上只有
 ~2.7 模型/秒（50 万需要 50 小时），本轮中止；规模不变性由上述机制与公式保证，
 **不是实测出来的**。
+
+## 12. 2026-12-11：不再重复推导"可见代表集合"（ADR 0013）
+
+### 12.1 方法
+
+```bash
+.toolchain/tmp/ymm-bench gen -db ymm_bench -models 50000 -seed 42   # 数据形状：50k 模型 / 25k 组 / 256,561 条 model_tags
+.toolchain/tmp/ymm-bench run -db ymm_bench -iterations 30 -warmup 5  # 仓库直连（冷路径，无缓存）
+.toolchain/tmp/ymm-bench run -db ymm_bench -via-app -iterations 30 -warmup 5 -only facet_only,suggest
+.toolchain/tmp/ymm-bench sql  -db ymm_bench -repeats 5 -q "<候选 SQL>"   # 量"另一种写法"
+go test ./internal/persistence/mariadb/ -run '^$' -bench 'BenchmarkSearchVisible50k|BenchmarkFacets50k'
+```
+
+宿主：4 vCPU（Xeon E3-1225 v2），load ~0.5，MariaDB 本地 unix socket。
+`ymm-bench run` 现在每个用例都会打印 `退现算=N`（物化路径是否静默退回现算，ADR 0008 的悬崖）。
+
+### 12.2 结果（同一份数据、同一台机器、改动前后）
+
+仓库直连（冷路径，`run`）：
+
+| 用例 | 改动前 p50 | 改动后 p50 | 倍数 |
+|---|---:|---:|---:|
+| `facet_only` | 645.7 | 251.3 | 2.6× |
+| `page_1` | 646.4 | 252.4 | 2.6× |
+| `page_10` | 646.5 | 255.6 | 2.5× |
+| `page_100` | 646.0 | 251.0 | 2.6× |
+| `suggest` | 606.4 | 40.0 | **15.2×** |
+| `suggest_cjk` | 611.2 | 43.7 | **14.0×** |
+| `kw_ascii_prefix` | 99.3 | 99.5 | 1.0×（未改） |
+| `kw_ascii_word` | 61.9 | 62.4 | 1.0× |
+| `kw_cjk_bigram` | 63.7 | 64.2 | 1.0× |
+| `kw_cjk_single` | 53.7 | 53.8 | 1.0× |
+| `kw_no_hit` | 16.2 | 16.1 | 1.0× |
+| `facet_3types` | 76.5 | 77.0 | 1.0× |
+| `resolve_only` | 0.4 | 0.5 | — |
+
+带应用层缓存（`-via-app`）：
+
+| 用例 | 改动前 | 改动后 | 说明 |
+|---|---:|---:|---|
+| `facet_only` 首次未命中（`-iterations 1 -warmup 0`） | 306.3 | 201.0 | 冷路径 |
+| `facet_only` 命中（`-iterations 30 -warmup 5`） | 4.2 | 4.3 | 热路径不变 |
+| `suggest`（联想**无缓存**，每次都走库） | 606.4 | 39.6 | **15.3×** |
+
+组件级（Go 基准，同一基准库）：
+
+| 基准 | 耗时 |
+|---|---:|
+| `BenchmarkFacets50k/facets_默认路径`（`visibleSetSQL` 收敛） | 542.1 ms |
+| `BenchmarkFacets50k/facets_代表集合单遍` | 108.2 ms |
+| `BenchmarkSearchVisible50k/无筛选首页` | 119.9 ms |
+| `BenchmarkGroupHeadRebuild50k/快照_物化`（对照，未改代码） | 30.0 ms |
+
+### 12.3 地板（为什么不是 100×）
+
+- **精确分面的地板 ≈ 47 ms**：`SELECT tag_id, COUNT(*) FROM model_tags GROUP BY tag_id`
+  （无任何过滤）实测 47.1 ms —— 扫 256,561 行是硬成本。加上代表 id 解析（30 ms）与
+  分批取数（78 ms），一条精确分面查询不可能到 5 ms 量级。
+- **联想前缀计数的地板 ≈ 16 ms**：`tags → model_tags → models → sources` 四跳、1.5k 命中行，
+  `NOT IN` 与 `NOT EXISTS` 两种受限谓词写法实测**同为 15.8 ms**（不是谓词形态的问题）。
+- 要让冷路径进 10 ms，只剩"按代次预计算每标签计数"这条路，而计数依赖主体可见性 ⇒
+  全局预计算必然不精确（降级产品质量），按主体预计算则是另一套物化 + 漂移检测，
+  收益只落在"每代次首个请求"。ADR 0013 记下了这个判断。
+- 联想的收益是**复杂度**层面的：扫描量从 O(可见集) 变成 O(前缀命中行)，与库规模脱钩
+  （50k：596 → 40 ms；500k 上旧实现约 6 s，新实现同量级 + 命中行增长）。
