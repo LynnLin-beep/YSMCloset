@@ -1067,7 +1067,10 @@ func (r *modelRepo) suggestCountsChunk(ctx context.Context, vis domain.Visibilit
 		query += ` AND ` + where + ` AND m.is_group_head = 1`
 		args = append(args, whereArgs...)
 	case suggestByIDs:
-		query += ` AND mt.model_id IN (` + placeholders(len(ids)) + `)`
+		// 只数非头代表（m.is_group_head = 0）：groupHeadCorrections 返回的是"组内有任意
+		// 不可见成员"的组（包含"头本身可见、但非头版本不可见"的组），这类组的代表仍是全局头，
+		// 已经在 suggestHeadsOnly 里计过一次；这里排除 m.is_group_head = 1 保证两批计数严格互斥。
+		query += ` AND m.is_group_head = 0 AND mt.model_id IN (` + placeholders(len(ids)) + `)`
 		for _, id := range ids {
 			args = append(args, string(id))
 		}
