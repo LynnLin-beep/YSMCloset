@@ -16,6 +16,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -422,5 +423,16 @@ func TestRenameGroupRejectsBlankTitle(t *testing.T) {
 	}
 	if len(ta.groups.renames) != 0 {
 		t.Fatalf("非法标题不得写库: %v", ta.groups.renames)
+	}
+}
+
+func TestSplitGroupTitleCapsLength(t *testing.T) {
+	longTitle := strings.Repeat("模", maxGroupTitleRunes)
+	got := splitGroupTitle(longTitle)
+	if !strings.HasSuffix(got, splitTitleSuffix) {
+		t.Fatalf("splitGroupTitle 未保留后缀: %q", got)
+	}
+	if n := utf8.RuneCountInString(got); n > maxGroupTitleRunes {
+		t.Fatalf("splitGroupTitle 长度 = %d runes，超出上限 %d", n, maxGroupTitleRunes)
 	}
 }

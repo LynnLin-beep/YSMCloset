@@ -157,7 +157,7 @@ func (a *App) SplitGroup(ctx context.Context, p domain.Principal, groupID domain
 		}
 
 		now := domain.Time(a.clock.Now())
-		newGroup, err := tx.Groups().Ensure(ctx, a.splitGroupKey(group.GroupKey), group.Title+splitTitleSuffix, now)
+		newGroup, err := tx.Groups().Ensure(ctx, a.splitGroupKey(group.GroupKey), splitGroupTitle(group.Title), now)
 		if err != nil {
 			return err
 		}
@@ -362,6 +362,18 @@ func versionLabelOf(ctx context.Context, tx Tx, vis domain.VisibilityFilter, mod
 		}
 	}
 	return "", nil
+}
+
+// splitGroupTitle 生成拆出新组的标题，确保附加后缀后仍满足 maxGroupTitleRunes（且不超 VARCHAR(255)）。
+func splitGroupTitle(base string) string {
+	maxBase := maxGroupTitleRunes - utf8.RuneCountInString(splitTitleSuffix)
+	if maxBase < 0 {
+		maxBase = 0
+	}
+	if utf8.RuneCountInString(base) > maxBase {
+		base = string([]rune(base)[:maxBase])
+	}
+	return base + splitTitleSuffix
 }
 
 // splitGroupKey 生成拆出新组的组键。

@@ -52,6 +52,7 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
     setWarnings([]);
     setSelectedClip('');
     setSpeed(1);
+    setPosition(0);
 
     // Three.js 按需加载（独立 chunk），首屏检索/详情不必等待 3D 运行时。
     const boot = async (): Promise<void> => {

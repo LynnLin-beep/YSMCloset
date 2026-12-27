@@ -86,7 +86,7 @@ func (s *server) jobEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			flush(w)
 		case <-ticker.C:
-			if !s.sseStillAuthorized(ctx, fresh) {
+			if !s.sseStillAuthorized(ctx, token, fresh) {
 				return
 			}
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
@@ -97,16 +97,19 @@ func (s *server) jobEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// sseStillAuthorized 重新校验会话有效性、账户启用状态与策略代次。
-func (s *server) sseStillAuthorized(ctx context.Context, p *domain.Principal) bool {
-	acct, err := s.svc.Account(ctx, *p)
-	if err != nil || acct == nil {
+// sseStillAuthorized 重新校验会话有效性、账户启用状态、管理员角色与策略代次。
+//
+// 必须走 Principal(ctx, token) 而不是 Account(ctx, *p)：Account 只查用户表与全局配置，
+// 不校验会话是否已被登出/过期，也不校验角色是否被降级。
+func (s *server) sseStillAuthorized(ctx context.Context, token string, p *domain.Principal) bool {
+	cur, err := s.svc.Principal(ctx, token)
+	if err != nil || cur == nil {
 		return false
 	}
-	if !acct.User.Active {
+	if !cur.Active || !cur.IsAdmin() {
 		return false
 	}
-	return acct.PolicyEpoch == p.PolicyEpoch
+	return cur.PolicyEpoch == p.PolicyEpoch
 }
 
 // writeSSEEvent 写一条 SSE 事件。

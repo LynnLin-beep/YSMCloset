@@ -504,10 +504,16 @@ func (a authorizer) Resolve(ctx context.Context, tx app.Tx, p domain.Principal) 
 }
 
 func (a authorizer) Visible(ctx context.Context, tx app.Tx, p domain.Principal, m *domain.Model) (bool, error) {
+	groups, err := tx.Identities().GroupsOfUser(ctx, p.UserID)
+	if err != nil {
+		return false, err
+	}
 	tags, err := tx.Models().TagsForModel(ctx, m.ID)
 	if err != nil {
 		return false, err
 	}
+	// 同事务重读组成员，避免使用认证中间件阶段缓存的过期 p.Groups。
+	p.Groups = groups
 	// policies 传 nil：Check 会在同一事务快照内自行读取。
 	d := a.eval.Check(ctx, tx, p, m, tags, nil)
 	return d.Allowed, nil
@@ -559,10 +565,15 @@ type catalogVisibility struct {
 }
 
 func (c catalogVisibility) Visible(ctx context.Context, tx app.Tx, p domain.Principal, m *domain.Model) (bool, error) {
+	groups, err := tx.Identities().GroupsOfUser(ctx, p.UserID)
+	if err != nil {
+		return false, err
+	}
 	tags, err := tx.Models().TagsForModel(ctx, m.ID)
 	if err != nil {
 		return false, err
 	}
+	p.Groups = groups
 	return c.eval.Check(ctx, tx, p, m, tags, nil).Allowed, nil
 }
 

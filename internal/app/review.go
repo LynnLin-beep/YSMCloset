@@ -37,6 +37,9 @@ func (a *App) Reviews(ctx context.Context, p domain.Principal, after string, lim
 			if err != nil {
 				return err
 			}
+			if err := a.planner.Validate(decoded, reviewFilterHash, p, vis.PolicyEpoch, vis.CatalogEpoch); err != nil {
+				return err
+			}
 			pos = &decoded
 		}
 		items, err := tx.Models().ListPending(ctx, vis, pos, limit)
@@ -148,7 +151,7 @@ func (a *App) DecideReview(ctx context.Context, p domain.Principal, rev domain.R
 		if err := a.audit(ctx, tx, p, action, "revision", string(rev), decision.Reason); err != nil {
 			return err
 		}
-		item, err := a.reviewItemFor(ctx, tx, rev)
+		item, err := a.reviewItemFor(ctx, tx, p, rev)
 		if err != nil {
 			return err
 		}
@@ -161,8 +164,8 @@ func (a *App) DecideReview(ctx context.Context, p domain.Principal, rev domain.R
 	return out, nil
 }
 
-// reviewItemFor 组装单条待审信息（用于审核后的响应）。
-func (a *App) reviewItemFor(ctx context.Context, tx Tx, rev domain.RevisionID) (*domain.ReviewItem, error) {
+// reviewItemFor 组装单条待审信息（用于审核后的响应），并遵循与列表一致的脱敏口径。
+func (a *App) reviewItemFor(ctx context.Context, tx Tx, p domain.Principal, rev domain.RevisionID) (*domain.ReviewItem, error) {
 	r, err := tx.Revisions().Get(ctx, rev)
 	if err != nil {
 		return nil, domain.ErrNotFound
@@ -171,7 +174,11 @@ func (a *App) reviewItemFor(ctx context.Context, tx Tx, rev domain.RevisionID) (
 	if err != nil {
 		return nil, domain.ErrNotFound
 	}
-	return &domain.ReviewItem{
+	ok, err := a.authorizer.VisibleForReview(ctx, tx, p, m)
+	if err != nil {
+		return nil, err
+	}
+	item := &domain.ReviewItem{
 		RevisionID:   r.ID,
 		ModelID:      r.ModelID,
 		DisplayName:  m.DisplayName,
@@ -181,5 +188,13 @@ func (a *App) reviewItemFor(ctx context.Context, tx Tx, rev domain.RevisionID) (
 		Diagnostics:  r.Diagnostics,
 		SubmittedAt:  r.CreatedAt,
 		Version:      m.RowVersion,
-	}, nil
+	}
+	if !ok {
+		item.Redacted = true
+		item.DisplayName = ""
+		item.FormatFamily = ""
+		item.Diagnostics = nil
+		item.Capability = domain.CapabilitySet{}
+	}
+	return item, nil
 }

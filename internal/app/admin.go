@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 
@@ -275,6 +276,7 @@ func (a *App) UpdateUser(ctx context.Context, p domain.Principal, id domain.User
 		if req.ExpectedRowVersion != 0 && u.RowVersion != req.ExpectedRowVersion {
 			return domain.ErrPreconditionFailed
 		}
+		policyChanged := false
 		if req.Role != nil {
 			if !req.Role.Valid() {
 				return domain.NewValidation(domain.FieldError{Field: "role", Reason: "unknown role"})
@@ -285,6 +287,7 @@ func (a *App) UpdateUser(ctx context.Context, p domain.Principal, id domain.User
 			}
 			u.Role = *req.Role
 			u.RowVersion = rv
+			policyChanged = true
 		}
 		if req.Active != nil {
 			rv, err := tx.Identities().UpdateUserActive(ctx, id, *req.Active, u.RowVersion, now)
@@ -335,7 +338,10 @@ func (a *App) UpdateUser(ctx context.Context, p domain.Principal, id domain.User
 					}
 				}
 			}
-			// 组成员变化即权限变化：提升策略代次让旧游标与旧订阅失效。
+			policyChanged = true
+		}
+		if policyChanged {
+			// 角色或组成员变化即权限变化：提升策略代次让旧游标与旧订阅失效。
 			if err := tx.Settings().BumpPolicy(ctx, now); err != nil {
 				return err
 			}
@@ -448,6 +454,12 @@ func (a *App) SetGroupMembers(ctx context.Context, p domain.Principal, id domain
 			have[u] = true
 		}
 		for u := range want {
+			if _, err := tx.Identities().UserByID(ctx, u); err != nil {
+				if errors.Is(err, domain.ErrNotFound) {
+					return domain.NewValidation(domain.FieldError{Field: "userIds", Reason: "unknown user"})
+				}
+				return err
+			}
 			if !have[u] {
 				if err := tx.Identities().AddMember(ctx, id, u); err != nil {
 					return err

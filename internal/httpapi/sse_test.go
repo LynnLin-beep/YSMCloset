@@ -149,15 +149,14 @@ func TestSSEReauthorizesBeforeSubscribe(t *testing.T) {
 // TestSSEClosesOnPolicyEpochChange 断言策略代次变化后订阅被关闭（撤权立即生效）。
 func TestSSEClosesOnPolicyEpochChange(t *testing.T) {
 	svc := &fakeService{}
-	svc.principalFn = allowPrincipal(testAdmin())
-	var accountCalls int
-	svc.accountFn = func(context.Context, domain.Principal) (*app.Account, error) {
-		accountCalls++
-		a := accountFor(testAdmin())
-		if accountCalls > 1 {
-			a.PolicyEpoch = 99
+	var principalCalls int
+	svc.principalFn = func(context.Context, string) (*domain.Principal, error) {
+		principalCalls++
+		p := testAdmin()
+		if principalCalls > 2 {
+			p.PolicyEpoch = 99
 		}
-		return a, nil
+		return &p, nil
 	}
 	svc.jobEventsFn = func(context.Context, domain.Principal, domain.JobID) (<-chan app.JobEvent, error) {
 		return make(chan app.JobEvent), nil
@@ -176,17 +175,43 @@ func TestSSEClosesOnPolicyEpochChange(t *testing.T) {
 	srv.waitDone(t, 3*time.Second)
 }
 
-// TestSSEClosesOnSessionInvalidation 断言会话失效后订阅被关闭。
+// TestSSEClosesOnSessionInvalidation 断言会话失效（如登出或过期）后订阅被关闭。
 func TestSSEClosesOnSessionInvalidation(t *testing.T) {
 	svc := &fakeService{}
-	svc.principalFn = allowPrincipal(testAdmin())
-	var accountCalls int
-	svc.accountFn = func(context.Context, domain.Principal) (*app.Account, error) {
-		accountCalls++
-		if accountCalls > 1 {
+	var principalCalls int
+	svc.principalFn = func(context.Context, string) (*domain.Principal, error) {
+		principalCalls++
+		if principalCalls > 2 {
 			return nil, domain.ErrUnauthorized
 		}
-		return accountFor(testAdmin()), nil
+		p := testAdmin()
+		return &p, nil
+	}
+	svc.jobEventsFn = func(context.Context, domain.Principal, domain.JobID) (<-chan app.JobEvent, error) {
+		return make(chan app.JobEvent), nil
+	}
+	h := httpapi.New(svc, httpapi.Config{SSEHeartbeat: 10 * time.Millisecond})
+	srv := newSSEServer(h)
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resp := sseRequest(t, ctx, srv.URL+"/api/v1/admin/jobs/j1/events")
+	defer resp.Body.Close()
+	srv.waitDone(t, 3*time.Second)
+}
+
+// TestSSEClosesOnRoleDemotion 断言管理员被降级为非管理员后订阅被关闭。
+func TestSSEClosesOnRoleDemotion(t *testing.T) {
+	svc := &fakeService{}
+	var principalCalls int
+	svc.principalFn = func(context.Context, string) (*domain.Principal, error) {
+		principalCalls++
+		p := testAdmin()
+		if principalCalls > 2 {
+			p.Role = domain.RoleViewer
+		}
+		return &p, nil
 	}
 	svc.jobEventsFn = func(context.Context, domain.Principal, domain.JobID) (<-chan app.JobEvent, error) {
 		return make(chan app.JobEvent), nil
