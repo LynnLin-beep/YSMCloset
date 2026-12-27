@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
@@ -163,6 +164,20 @@ func (s *Service) ClassifyModel(ctx context.Context, p domain.Principal, modelID
 			}
 			continue
 		}
+		// 词表超长（>MaxCandidateTags）时，回查一次 Suggest 避免把已有规范标签误判为新标签。
+		if existing, ok := s.lookupExactTag(ctx, p, item.Type, name); ok {
+			byKey[key] = existing
+			byID[existing.ID] = existing
+			if !existingSet[existing.ID] && !seenMatched[existing.ID] {
+				seenMatched[existing.ID] = true
+				res.MatchedTags = append(res.MatchedTags, TagRef{
+					ID:   existing.ID,
+					Type: existing.Type,
+					Name: existing.Name,
+				})
+			}
+			continue
+		}
 		if !seenNew[key] {
 			seenNew[key] = true
 			res.SuggestedNewTags = append(res.SuggestedNewTags, TagRef{
@@ -197,6 +212,15 @@ func (s *Service) ClassifyModel(ctx context.Context, p domain.Principal, modelID
 		for _, sug := range res.SuggestedNewTags {
 			created, err := s.App.CreateTag(ctx, p, sug.Type, sug.Name)
 			if err != nil {
+				// 并发创建冲突时反查已存在的同名规范标签并复用，避免静默丢失。
+				if errors.Is(err, domain.ErrConflict) {
+					if existing, ok := s.lookupExactTag(ctx, p, sug.Type, sug.Name); ok {
+						created = &existing
+						err = nil
+					}
+				}
+			}
+			if err != nil || created == nil {
 				continue
 			}
 			if !existingSet[created.ID] && !seenMatched[created.ID] {
@@ -280,11 +304,33 @@ func tagLookupKey(t domain.TagType, name string) string {
 	return string(t) + "|" + textnorm.Normalize(name)
 }
 
+func (s *Service) lookupExactTag(ctx context.Context, p domain.Principal, typ domain.TagType, name string) (domain.Tag, bool) {
+	want := textnorm.Normalize(name)
+	if want == "" {
+		return domain.Tag{}, false
+	}
+	sugs, err := s.App.Suggest(ctx, p, name, []domain.TagType{typ}, 10)
+	if err != nil {
+		return domain.Tag{}, false
+	}
+	for _, sg := range sugs {
+		if sg.Type == typ && textnorm.Normalize(sg.Name) == want {
+			return domain.Tag{
+				ID:        sg.TagID,
+				Type:      sg.Type,
+				Name:      sg.Name,
+				Canonical: want,
+			}, true
+		}
+	}
+	return domain.Tag{}, false
+}
+
 func clampConfidence(v float64) float64 {
-	if v < 0 {
+	if math.IsNaN(v) || v < 0 {
 		return 0
 	}
-	if v > 1 {
+	if math.IsInf(v, 1) || v > 1 {
 		return 1
 	}
 	return v

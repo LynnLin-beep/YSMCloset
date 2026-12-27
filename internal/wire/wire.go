@@ -568,6 +568,10 @@ func (r *Runtime) handleClassifyJob(ctx context.Context, job *domain.Job) error 
 		MinConfidence:   payload.MinConfidence,
 	})
 	if err != nil {
+		// 上游 408/429/5xx、网络抖动或并发 CAS 冲突标记为暂态，交由 jobs.Queue 按退避策略重排。
+		if errors.Is(err, classifier.ErrTransient) || errors.Is(err, domain.ErrPreconditionFailed) {
+			return jobs.WithClass(err, domain.ErrorTransient)
+		}
 		return err
 	}
 	r.log.InfoContext(ctx, "ai classify job completed",

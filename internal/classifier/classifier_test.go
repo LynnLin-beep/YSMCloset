@@ -3,9 +3,13 @@ package classifier
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -13,10 +17,12 @@ import (
 
 type fakeAppService struct {
 	app.Service
-	detail      *domain.ModelDetail
-	tags        []domain.Tag
-	patched     *app.PatchRequest
-	createdTags []domain.Tag
+	detail         *domain.ModelDetail
+	tags           []domain.Tag
+	suggestTags    []domain.TagSuggestion
+	createConflict bool
+	patched        *app.PatchRequest
+	createdTags    []domain.Tag
 }
 
 func (f *fakeAppService) ModelDetail(_ context.Context, _ domain.Principal, id domain.ModelID) (*domain.ModelDetail, error) {
@@ -30,7 +36,14 @@ func (f *fakeAppService) Tags(_ context.Context, _ domain.Principal, _ *domain.T
 	return f.tags, nil
 }
 
+func (f *fakeAppService) Suggest(_ context.Context, _ domain.Principal, _ string, _ []domain.TagType, _ int) ([]domain.TagSuggestion, error) {
+	return f.suggestTags, nil
+}
+
 func (f *fakeAppService) CreateTag(_ context.Context, _ domain.Principal, typ domain.TagType, name string) (*domain.Tag, error) {
+	if f.createConflict {
+		return nil, domain.ErrConflict
+	}
 	t := domain.Tag{ID: domain.TagID("tag_new_" + name), Type: typ, Name: name}
 	f.createdTags = append(f.createdTags, t)
 	return &t, nil
@@ -154,5 +167,84 @@ func TestConfigFromEnvFailClosed(t *testing.T) {
 	cfg := ConfigFromEnv()
 	if cfg.Enabled() {
 		t.Fatal("未配置环境变量时 AI 分类器应默认关闭（fail-closed）")
+	}
+}
+
+func TestExtractJSONReasoningAndProse(t *testing.T) {
+	raw := "<think>先分析文件名，应该是初音未来</think>\nSure, here is the JSON:\n```json\n{\"tags\":[{\"type\":\"character\",\"name\":\"Miku\"}],\"confidence\":0.9,\"reason\":\"ok\"}\n```\nHope this helps!"
+	got := extractJSON(raw)
+	var out RawClassification
+	if err := json.Unmarshal([]byte(got), &out); err != nil {
+		t.Fatalf("extractJSON failed to parse %q: %v", got, err)
+	}
+	if len(out.Tags) != 1 || out.Tags[0].Name != "Miku" {
+		t.Fatalf("parsed tags = %+v, want [Miku]", out.Tags)
+	}
+}
+
+func TestOpenAIClientTransientErrorsAndUTF8Truncate(t *testing.T) {
+	longCN := strings.Repeat("限流错误", 120)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer rate-limit":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(longCN))
+		case "Bearer bad-request":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("invalid model"))
+		}
+	}))
+	defer srv.Close()
+
+	c429 := NewOpenAIClient(Config{BaseURL: srv.URL, APIKey: "rate-limit", Model: "m"})
+	_, err := c429.Classify(t.Context(), ClassifyPrompt{ModelID: "m_1"})
+	if !errors.Is(err, ErrTransient) {
+		t.Fatalf("429 should wrap ErrTransient, got: %v", err)
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("truncated UTF-8 error message is invalid: %q", err.Error())
+	}
+
+	c400 := NewOpenAIClient(Config{BaseURL: srv.URL, APIKey: "bad-request", Model: "m"})
+	_, err = c400.Classify(t.Context(), ClassifyPrompt{ModelID: "m_1"})
+	if errors.Is(err, ErrTransient) {
+		t.Fatalf("400 must not wrap ErrTransient, got: %v", err)
+	}
+}
+
+func TestClassifyLookupFallbackAndNaNClamp(t *testing.T) {
+	if got := clampConfidence(math.NaN()); got != 0 {
+		t.Fatalf("clampConfidence(NaN) = %v, want 0", got)
+	}
+	if got := clampConfidence(math.Inf(1)); got != 1 {
+		t.Fatalf("clampConfidence(+Inf) = %v, want 1", got)
+	}
+
+	// 场景：库中已有标签 "Touhou" 不在首轮 candidateTags 里，但 Suggest 能查到；应直接复用为 MatchedTags。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{
+					"content": `{"tags":[{"type":"work","name":"Touhou"}],"confidence":0.95,"reason":"ok"}`,
+				}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	fakeApp := &fakeAppService{
+		detail:      &domain.ModelDetail{ModelSummary: domain.ModelSummary{ID: "m_3", DisplayName: "Reimu.ysm", RowVersion: 2}},
+		tags:        nil,
+		suggestTags: []domain.TagSuggestion{{TagID: "t_touhou", Type: domain.TagWork, Name: "Touhou"}},
+	}
+	admin := domain.Principal{UserID: "u_admin", Role: domain.RoleAdmin, Active: true}
+	svc := NewService(fakeApp, Config{BaseURL: srv.URL, Model: "local", MinConfidence: 0.75}, nil)
+
+	res, err := svc.ClassifyModel(t.Context(), admin, "m_3", Options{Apply: true, AllowCreateTags: false})
+	if err != nil {
+		t.Fatalf("classify: %v", err)
+	}
+	if !res.Applied || len(res.MatchedTags) != 1 || res.MatchedTags[0].ID != "t_touhou" {
+		t.Fatalf("expected Suggest fallback match t_touhou, got: %+v", res)
 	}
 }

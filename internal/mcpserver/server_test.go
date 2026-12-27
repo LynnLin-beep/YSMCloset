@@ -36,6 +36,13 @@ func (f *fakeService) ModelDetail(_ context.Context, _ domain.Principal, id doma
 	return nil, domain.ErrNotFound
 }
 
+func (f *fakeService) Tags(_ context.Context, _ domain.Principal, _ *domain.TagType, _ string, _ int) ([]domain.Tag, error) {
+	return []domain.Tag{
+		{ID: "t_1", Type: domain.TagWork, Name: "Vocaloid"},
+		{ID: "t_r", Type: domain.TagRating, Name: "r18"},
+	}, nil
+}
+
 func (f *fakeService) PatchModel(_ context.Context, _ domain.Principal, _ domain.ModelID, _ int64, patch app.PatchRequest) (*domain.ModelDetail, error) {
 	cp := patch
 	f.patched = &cp
@@ -102,5 +109,38 @@ func TestMCPStdioLifecycleAndTools(t *testing.T) {
 	// id=5: apply_model_tags 正常落库
 	if svc.patched == nil || len(svc.patched.AddTags) != 1 || svc.patched.AddTags[0] != "t_1" {
 		t.Fatalf("apply_model_tags did not patch model: %+v", svc.patched)
+	}
+}
+
+func TestMCPListTagsFiltersRatingAndParseErrorHasNullID(t *testing.T) {
+	svc := &fakeService{}
+	srv := &Server{
+		App:       svc,
+		Principal: domain.Principal{UserID: "u_admin", Role: domain.RoleAdmin, Active: true},
+		Version:   "test",
+	}
+
+	input := strings.Join([]string{
+		`{not-valid-json`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_tags","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"list_tags","arguments":{"type":"rating"}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.ServeStdio(t.Context(), strings.NewReader(input), &out); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("responses = %d, want 3:\n%s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[0], `"id":null`) || !strings.Contains(lines[0], `-32700`) {
+		t.Fatalf("parse error must include id:null and -32700: %s", lines[0])
+	}
+	if strings.Contains(lines[1], "r18") || !strings.Contains(lines[1], "Vocaloid") {
+		t.Fatalf("list_tags must filter out rating tags: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `"isError":true`) || !strings.Contains(lines[2], "forbidden") {
+		t.Fatalf("list_tags(type=rating) must be rejected: %s", lines[2])
 	}
 }

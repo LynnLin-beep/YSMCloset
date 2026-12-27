@@ -103,6 +103,18 @@ func runClassify(args []string) error {
 		return err
 	}
 
+	aiCfg := wire.AIConfig()
+	effectiveApply := *apply || aiCfg.AutoApply
+	effectiveAllowCreate := *allowCreate || aiCfg.AllowCreateTags
+	effectiveMinConf := *minConf
+	if effectiveMinConf <= 0 {
+		effectiveMinConf = aiCfg.MinConfidence
+	}
+
+	if *enqueue && !effectiveApply {
+		return errors.New("--enqueue 模式需要显式开启 --apply 或设置 YMM_AI_AUTO_APPLY=true（避免后台作业消耗 token 后空跑丢弃结果）")
+	}
+
 	var targets []domain.ModelID
 	if id := strings.TrimSpace(*modelID); id != "" {
 		targets = []domain.ModelID{domain.ModelID(id)}
@@ -111,15 +123,9 @@ func runClassify(args []string) error {
 		if n <= 0 || n > 100 {
 			n = 20
 		}
-		page, err := rt.App.Search(ctx, p, app.SearchRequest{Query: *query, Limit: n})
+		targets, err = collectClassifyTargets(ctx, rt.App, p, *query, *untagged, n)
 		if err != nil {
 			return err
-		}
-		for _, m := range page.Items {
-			if *untagged && modelHasNonRatingTag(m.Tags) {
-				continue
-			}
-			targets = append(targets, m.ID)
 		}
 	}
 
@@ -129,9 +135,9 @@ func runClassify(args []string) error {
 			payloadBytes, err := json.Marshal(wire.ClassifyJobPayload{
 				ModelID:         id,
 				ActorUserID:     p.UserID,
-				Apply:           *apply,
-				AllowCreateTags: *allowCreate,
-				MinConfidence:   *minConf,
+				Apply:           effectiveApply,
+				AllowCreateTags: effectiveAllowCreate,
+				MinConfidence:   effectiveMinConf,
 			})
 			if err != nil {
 				return err
@@ -168,9 +174,9 @@ func runClassify(args []string) error {
 	results := make([]*classifier.Result, 0, len(targets))
 	for _, id := range targets {
 		res, err := rt.Classifier.ClassifyModel(ctx, p, id, classifier.Options{
-			Apply:           *apply,
-			AllowCreateTags: *allowCreate,
-			MinConfidence:   *minConf,
+			Apply:           effectiveApply,
+			AllowCreateTags: effectiveAllowCreate,
+			MinConfidence:   effectiveMinConf,
 		})
 		if err != nil {
 			return fmt.Errorf("classify %s: %w", id, err)
@@ -193,6 +199,44 @@ func runClassify(args []string) error {
 			res.ModelID, res.DisplayName, res.Confidence, len(res.MatchedTags), len(res.SuggestedNewTags), status)
 	}
 	return nil
+}
+
+// collectClassifyTargets 沿游标分页收集待分类模型 ID，避免 --untagged 在首页全已打标时提前返回空结果。
+func collectClassifyTargets(ctx context.Context, svc app.Service, p domain.Principal, query string, untagged bool, limit int) ([]domain.ModelID, error) {
+	const maxPages = 50
+	targets := make([]domain.ModelID, 0, limit)
+	cursor := ""
+	pageSize := limit
+	if untagged && pageSize < 50 {
+		pageSize = 50
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	for pageNum := 0; pageNum < maxPages && len(targets) < limit; pageNum++ {
+		page, err := svc.Search(ctx, p, app.SearchRequest{
+			Query:  query,
+			Cursor: cursor,
+			Limit:  pageSize,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range page.Items {
+			if untagged && modelHasNonRatingTag(m.Tags) {
+				continue
+			}
+			targets = append(targets, m.ID)
+			if len(targets) >= limit {
+				break
+			}
+		}
+		if page.NextCursor == "" || page.NextCursor == cursor {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	return targets, nil
 }
 
 func modelHasNonRatingTag(tags []domain.Tag) bool {

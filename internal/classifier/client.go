@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 )
 
 const maxAIResponseBytes = 1 << 20 // 1 MiB
+
+// ErrTransient 标记可重试的上游暂态错误（网络抖动、超时、408/429/5xx）。
+var ErrTransient = errors.New("classifier: transient upstream error")
 
 // ClassifyPrompt 是喂给大模型的结构化上下文。
 type ClassifyPrompt struct {
@@ -118,18 +122,21 @@ func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*Ra
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("classifier: call %s: %w", endpoint, err)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("classifier: call %s: %w", endpoint, err)
+		}
+		return nil, fmt.Errorf("%w: call %s: %w", ErrTransient, endpoint, err)
 	}
 	defer resp.Body.Close()
 
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxAIResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("classifier: read response: %w", err)
+		return nil, fmt.Errorf("%w: read response: %w", ErrTransient, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(rawResp))
-		if len(msg) > 300 {
-			msg = msg[:300] + "..."
+		msg := truncateUTF8(strings.TrimSpace(string(rawResp)), 300)
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return nil, fmt.Errorf("%w: upstream HTTP %d: %s", ErrTransient, resp.StatusCode, msg)
 		}
 		return nil, fmt.Errorf("classifier: upstream HTTP %d: %s", resp.StatusCode, msg)
 	}
@@ -148,7 +155,7 @@ func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*Ra
 		return nil, fmt.Errorf("classifier: empty choices from upstream")
 	}
 
-	content := stripCodeFence(chatResp.Choices[0].Message.Content)
+	content := extractJSON(chatResp.Choices[0].Message.Content)
 	var out RawClassification
 	if err := json.Unmarshal([]byte(content), &out); err != nil {
 		return nil, fmt.Errorf("classifier: decode classification JSON: %w", err)
@@ -156,17 +163,44 @@ func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*Ra
 	return &out, nil
 }
 
-// stripCodeFence 兼容部分本地模型在 json_object 模式下仍带 ```json 围栏的输出。
-func stripCodeFence(s string) string {
+// extractJSON 兼容本地/推理模型输出：清理 <think>...</think>、```json 围栏及外围说明文本。
+func extractJSON(s string) string {
 	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "```") {
+	// 剥离推理模型（如 DeepSeek-R1 / Qwen3）可能附带的思考块。
+	for {
+		start := strings.Index(s, "<think>")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start:], "</think>")
+		if end < 0 {
+			break
+		}
+		s = strings.TrimSpace(s[:start] + s[start+end+len("</think>"):])
+	}
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			s = s[idx+1:]
+		}
+		if end := strings.LastIndex(s, "```"); end >= 0 {
+			s = s[:end]
+		}
+		s = strings.TrimSpace(s)
+	}
+	if !strings.HasPrefix(s, "{") {
+		first := strings.IndexByte(s, '{')
+		last := strings.LastIndexByte(s, '}')
+		if first >= 0 && last > first {
+			s = strings.TrimSpace(s[first : last+1])
+		}
+	}
+	return s
+}
+
+func truncateUTF8(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
 		return s
 	}
-	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-		s = s[idx+1:]
-	}
-	if end := strings.LastIndex(s, "```"); end >= 0 {
-		s = s[:end]
-	}
-	return strings.TrimSpace(s)
+	return string(runes[:maxRunes]) + "..."
 }

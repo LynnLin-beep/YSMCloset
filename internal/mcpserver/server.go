@@ -86,6 +86,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			_ = enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 			})
 			continue
@@ -164,6 +165,9 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
 }
 
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
+	if s.App == nil {
+		return errorToolResult(errors.New("mcp server not initialized"))
+	}
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage(`{}`)
 	}
@@ -274,6 +278,9 @@ func (s *Server) toolListTags(ctx context.Context, raw json.RawMessage) (any, er
 	var typPtr *domain.TagType
 	if strings.TrimSpace(args.Type) != "" {
 		t := domain.TagType(strings.TrimSpace(args.Type))
+		if t == domain.TagRating {
+			return nil, errors.New("listing rating tags via MCP is forbidden")
+		}
 		if !t.Valid() {
 			return nil, fmt.Errorf("invalid tag type %q", args.Type)
 		}
@@ -288,7 +295,17 @@ func (s *Server) toolListTags(ctx context.Context, raw json.RawMessage) (any, er
 		}
 		return s.App.Suggest(ctx, s.Principal, args.Prefix, types, args.Limit)
 	}
-	return s.App.Tags(ctx, s.Principal, typPtr, "", args.Limit)
+	tags, err := s.App.Tags(ctx, s.Principal, typPtr, "", args.Limit)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]domain.Tag, 0, len(tags))
+	for _, t := range tags {
+		if t.Type != domain.TagRating {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered, nil
 }
 
 func (s *Server) toolCreateTag(ctx context.Context, raw json.RawMessage) (any, error) {
