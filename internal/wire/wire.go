@@ -91,6 +91,7 @@ func (o Options) Backend() Backend {
 // 收敛成接口而不是具体类型的原因：后端可配置，而 cmd 只关心 Close 与 Bindings。
 type Store interface {
 	app.Store
+	Ping(ctx context.Context) error
 	Close() error
 	Bindings() app.BindingRepo
 }

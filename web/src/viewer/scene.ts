@@ -583,11 +583,28 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     api.zoom(event.deltaY > 0 ? 1.1 : 0.9);
   }
 
+  function onContextLost(event: Event): void {
+    event.preventDefault();
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    warnings.push('WebGL 上下文丢失，正在等待恢复');
+  }
+
+  function onContextRestored(): void {
+    if (!disposed) {
+      schedule();
+    }
+  }
+
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('pointercancel', onPointerUp);
   canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('webglcontextlost', onContextLost);
+  canvas.addEventListener('webglcontextrestored', onContextRestored);
 
   const api: Viewer = {
     load,
@@ -606,6 +623,8 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerUp);
       canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
       releaseModel();
       ir = null;
       renderer.dispose();

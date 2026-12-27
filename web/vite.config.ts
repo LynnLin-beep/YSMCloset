@@ -14,10 +14,20 @@ export default defineConfig({
     // 资源来源全部同源；不生成 base64 内联脚本，便于服务端下发严格 CSP。
     assetsInlineLimit: 0,
     sourcemap: false,
+    // Three.js 单体核心约 520 kB（已拆为独立按需缓存的 vendor chunk），放宽告警阈值消除误报。
+    chunkSizeWarningLimit: 600,
     rollupOptions: {
       input: {
         main: 'index.html',
         verify: 'verify.html',
+      },
+      output: {
+        manualChunks(id: string) {
+          if (id.includes('node_modules/three/')) {
+            return 'three';
+          }
+          return undefined;
+        },
       },
     },
   },

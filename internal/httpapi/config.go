@@ -42,9 +42,9 @@ const (
 	defaultRetryHint = 3000
 )
 
-// defaultCSP 是收紧的内容安全策略：不放行任意外部来源，模型声明的远程 URL 无法加载。
-// 只对 HTML 响应下发（本服务 API 默认不产出 HTML，预留给同源前端页面）。
-const defaultCSP = "default-src 'none'; " +
+// DefaultCSP 是收紧的内容安全策略：不放行任意外部来源，模型声明的远程 URL 无法加载。
+// 供 API HTML 响应与 SPA 静态前端共用，保持唯一真源。
+const DefaultCSP = "default-src 'none'; " +
 	"script-src 'self'; " +
 	"style-src 'self' 'unsafe-inline'; " +
 	"img-src 'self' data: blob:; " +
@@ -128,7 +128,7 @@ func (c Config) withDefaults() Config {
 		c.SSEHeartbeat = defaultSSEHeartbeat
 	}
 	if c.CSP == "" {
-		c.CSP = defaultCSP
+		c.CSP = DefaultCSP
 	}
 	if c.Now == nil {
 		c.Now = time.Now

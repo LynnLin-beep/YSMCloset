@@ -62,7 +62,7 @@ func TestCSPOnHTMLResponses(t *testing.T) {
 
 // TestCSPDoesNotAllowRemoteSources 断言 CSP 不放行任意外部来源（模型声明的远程 URL 必须加载不了）。
 func TestCSPDoesNotAllowRemoteSources(t *testing.T) {
-	csp := defaultCSP
+	csp := DefaultCSP
 	if strings.Contains(csp, "http:") || strings.Contains(csp, "https:") || strings.Contains(csp, "*") {
 		t.Fatalf("CSP 放行了通配/远程来源: %s", csp)
 	}

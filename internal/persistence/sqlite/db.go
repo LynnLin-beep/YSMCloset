@@ -105,6 +105,17 @@ func (db *DB) Close() error {
 	return db.sql.Close()
 }
 
+// Ping 检查数据库可达（启动自检与 readiness 探针使用）。
+func (db *DB) Ping(ctx context.Context) error {
+	if db == nil || db.sql == nil {
+		return fmt.Errorf("sqlite: not open")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return db.sql.PingContext(ctx)
+}
+
 type txCtxKey struct{}
 
 // WithTx 在单个事务中执行 fn；fn 返回错误则回滚。

@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -172,15 +173,22 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var bgWG sync.WaitGroup
 	if *enableLoop {
+		bgWG.Add(1)
 		go func() {
+			defer bgWG.Done()
 			logger.Info("job loop started")
 			if err := rt.RunJobLoop(ctx, "ymm-serve"); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Error("job loop stopped", "err", err)
 			}
 		}()
 	}
-	go sessionJanitor(ctx, rt.DB, logger)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		sessionJanitor(ctx, rt.DB, logger)
+	}()
 
 	// 登录限速两层（见 httpapi.Config 的注释）：第一层按「用户名 + 远端」，
 	// 第二层只按远端。0 = 未配置，交给 httpapi 的默认值。
@@ -191,10 +199,14 @@ func runServe(args []string) error {
 		LoginBurst:           envCount("YMM_LOGIN_BURST"),
 		LoginIPRatePerSecond: envFloat("YMM_LOGIN_IP_RATE"),
 		LoginIPBurst:         envCount("YMM_LOGIN_IP_BURST"),
+		Logf: func(format string, args ...any) {
+			logger.Error(fmt.Sprintf(format, args...))
+		},
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/api/v1/", api)
 	mux.HandleFunc("/healthz", healthz)
+	mux.HandleFunc("/readyz", readyzHandler(rt.DB))
 	// 注意：`GET /` 与 `/api/v1/` 在 Go 1.22 的 mux 里会 panic
 	// （前者方法更具体、路径更泛）。降级分支因此用不带方法的 `/` 注册，
 	// 并在处理器里自行判定路径与方法——「前端未构建」必须能降级，而不是启动即崩。
@@ -229,6 +241,7 @@ func runServe(args []string) error {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -240,8 +253,15 @@ func runServe(args []string) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		logger.Info("shutting down")
-		return srv.Shutdown(shutdownCtx)
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		// 等待后台作业循环与会话清理协程退出后再关闭数据库连接池，避免在途事务被中途掐断。
+		waitBackground(shutdownCtx, &bgWG, logger)
+		return shutdownErr
 	case err := <-errCh:
+		stop()
+		waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		waitBackground(waitCtx, &bgWG, logger)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -249,27 +269,94 @@ func runServe(args []string) error {
 	}
 }
 
-// healthz 只返回最小状态，不暴露库存量或版本细节之外的内部信息。
+func waitBackground(ctx context.Context, wg *sync.WaitGroup, logger *slog.Logger) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		logger.Warn("background goroutines did not exit before shutdown timeout")
+	}
+}
+
+// healthz 只返回最小存活状态，不暴露库存量或版本细节之外的内部信息。
 func healthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": version})
 }
 
+// readyzHandler 检查数据库连通性（就绪探针）；连不上时返回 503。
+func readyzHandler(pinger interface{ Ping(context.Context) error }) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if pinger == nil || pinger.Ping(ctx) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "unavailable", "version": version})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "version": version})
+	}
+}
+
 // spaHandler 提供前端静态文件，未知路径回落到 index.html（客户端路由）。
+//
+// 所有静态响应统一补齐安全响应头，HTML 入口强制下发严格 CSP 并禁止缓存，
+// 带内容哈希的 /assets/* 产物启用长期不可变缓存。
 func spaHandler(dir string) http.Handler {
+	absDir, _ := filepath.Abs(dir)
 	fs := http.FileServer(http.Dir(dir))
+	applySecurityHeaders := func(w http.ResponseWriter, isHTML bool, isHashedAsset bool) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		if isHTML {
+			h.Set("Content-Security-Policy", httpapi.DefaultCSP)
+			h.Set("Cache-Control", "no-cache, no-store, must-revalidate")
+			h.Set("Pragma", "no-cache")
+		} else if isHashedAsset {
+			h.Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			h.Set("Cache-Control", "no-cache")
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := filepath.Clean(r.URL.Path)
 		if clean == "/" || clean == "." {
+			applySecurityHeaders(w, true, false)
 			fs.ServeHTTP(w, r)
 			return
 		}
-		target := filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
+		rel := filepath.FromSlash(strings.TrimPrefix(clean, "/"))
+		target := filepath.Join(dir, rel)
+		if absDir != "" {
+			if absTarget, err := filepath.Abs(target); err == nil {
+				if rpath, err := filepath.Rel(absDir, absTarget); err != nil || strings.HasPrefix(rpath, "..") {
+					http.NotFound(w, r)
+					return
+				}
+			}
+		}
 		if st, err := os.Stat(target); err == nil && !st.IsDir() {
+			ext := strings.ToLower(filepath.Ext(target))
+			isHTML := ext == ".html" || ext == ".htm"
+			isHashed := strings.HasPrefix(clean, "/assets/") && !isHTML
+			applySecurityHeaders(w, isHTML, isHashed)
 			fs.ServeHTTP(w, r)
 			return
 		}
+		applySecurityHeaders(w, true, false)
 		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
 	})
 }
@@ -430,7 +517,7 @@ func runUserInit(args []string) error {
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
 	username := fs.String("username", "admin", "管理员用户名")
-	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/edititor/viewer）")
+	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/editor/viewer）")
 	password := fs.String("password", "", "指定口令（留空则生成一次性口令）")
 	if err := fs.Parse(args); err != nil {
 		return err

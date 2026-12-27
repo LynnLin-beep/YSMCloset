@@ -54,6 +54,10 @@ const (
 	// maxOpenConns 允许并发事务；租约与去重靠行锁/CAS 而不是单连接串行化。
 	maxOpenConns = 16
 	maxIdleConns = 16
+	// connMaxLifetime / connMaxIdleTime 主动轮换空闲连接，避免长时间闲置后撞上
+	// MariaDB wait_timeout 或中间代理断连产生 invalid connection / EOF。
+	connMaxLifetime = 30 * time.Minute
+	connMaxIdleTime = 5 * time.Minute
 )
 
 // DB 实现 app.Store。*DB 可直接传给 internal/app 组合根。
@@ -168,6 +172,8 @@ func Open(dsn string) (*DB, error) {
 	}
 	pool.SetMaxOpenConns(maxOpenConns)
 	pool.SetMaxIdleConns(maxIdleConns)
+	pool.SetConnMaxLifetime(connMaxLifetime)
+	pool.SetConnMaxIdleTime(connMaxIdleTime)
 
 	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
 	defer cancel()
@@ -190,6 +196,8 @@ func Open(dsn string) (*DB, error) {
 	n := defaultFacetParallelism
 	facetPool.SetMaxOpenConns(n)
 	facetPool.SetMaxIdleConns(n)
+	facetPool.SetConnMaxLifetime(connMaxLifetime)
+	facetPool.SetConnMaxIdleTime(connMaxIdleTime)
 	// 分面池用**自己的**超时上下文：上面那个 ctx 已经带着主池的 deadline，
 	// 而迁移可能把这段时间花光（实测 11 s 的用例里它会过期），复用它会让 Open
 	// 在"主池好好的"情况下报 "ping facet pool: context deadline exceeded"。
