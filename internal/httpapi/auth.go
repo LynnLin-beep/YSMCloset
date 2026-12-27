@@ -62,9 +62,10 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 先取账户视图，再落 Cookie：避免认证成功但账户读取失败时留下半截会话。
+	// 先取账户视图，再落 Cookie：若读取失败则立即吊销刚签发的会话，避免留下孤儿会话。
 	acct, err := s.svc.Account(r.Context(), res.Principal)
 	if err != nil {
+		_ = s.svc.Logout(r.Context(), res.Token)
 		s.fail(w, r, err)
 		return
 	}

@@ -382,3 +382,40 @@ func TestNewAuthenticatorDefaultsAreApplied(t *testing.T) {
 		t.Errorf("LastSeenRefresh = %v, want %v", auth.LastSeenRefresh, DefaultLastSeenRefresh)
 	}
 }
+
+type txCheckStore struct {
+	*fakeStore
+	lastTxErr error
+}
+
+func (s *txCheckStore) WithTx(ctx context.Context, fn func(context.Context, app.Tx) error) error {
+	s.lastTxErr = s.fakeStore.WithTx(ctx, fn)
+	return s.lastTxErr
+}
+
+// TestPrincipalExpiredSessionCommitsDeleteBeforeError 断言过期会话删除在 WithTx 正常提交后再返回 401，
+// 防止真实 SQL 事务因回调返回 ErrUnauthorized 而把 DELETE 回滚。
+func TestPrincipalExpiredSessionCommitsDeleteBeforeError(t *testing.T) {
+	base := newFakeStore()
+	store := &txCheckStore{fakeStore: base}
+	clock := newFixedClock(time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC))
+	base.identities.put(mustUserPassword(t, "alice", "pw-alice", domain.RoleViewer, true))
+
+	auth := NewAuthenticator(store, NewHasher(), NewSessionIssuer(), clock)
+	login, err := auth.Authenticate(context.Background(), "alice", "pw-alice")
+	if err != nil {
+		t.Fatalf("Authenticate() error = %v", err)
+	}
+
+	clock.advance(DefaultSessionTTL + time.Second)
+	_, err = auth.Principal(context.Background(), login.Token)
+	if !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("Principal() error = %v, want ErrUnauthorized", err)
+	}
+	if store.lastTxErr != nil {
+		t.Fatalf("WithTx returned %v; returning non-nil rolls back expired session deletion in SQL", store.lastTxErr)
+	}
+	if base.sessions.has(NewSessionIssuer().Digest(login.Token)) {
+		t.Fatal("expired session was not deleted")
+	}
+}

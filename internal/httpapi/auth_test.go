@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -189,5 +190,30 @@ func TestSessionCookieRejectedWhenInactive(t *testing.T) {
 	}
 	if len(rec.Result().Cookies()) != 0 {
 		t.Error("未认证响应不应下发 Cookie")
+	}
+}
+
+// TestLoginRevokesSessionWhenAccountFetchFails 断言 Login 成功后若 Account 失败会立即吊销孤儿会话。
+func TestLoginRevokesSessionWhenAccountFetchFails(t *testing.T) {
+	var revokedToken string
+	svc := &fakeService{
+		loginFn: func(context.Context, string, string) (*app.LoginResult, error) {
+			return &app.LoginResult{Token: "orphan-tok", Principal: testAdmin()}, nil
+		},
+		accountFn: func(context.Context, domain.Principal) (*app.Account, error) {
+			return nil, errors.New("db hiccup")
+		},
+		logoutFn: func(_ context.Context, tok string) error {
+			revokedToken = tok
+			return nil
+		},
+	}
+	h := httpapi.New(svc, httpapi.Config{})
+	rec := serve(h, http.MethodPost, "/api/v1/sessions", `{"username":"admin","password":"secret"}`, origin("http://example.com"))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if revokedToken != "orphan-tok" {
+		t.Fatalf("revokedToken = %q, want orphan-tok", revokedToken)
 	}
 }

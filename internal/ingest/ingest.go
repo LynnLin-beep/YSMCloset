@@ -130,7 +130,8 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 	}
 
 	now := domain.Time(i.Clock.Now())
-	return i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+	var publishErr error
+	txErr := i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 		m, created, err := i.ensureModel(ctx, tx, src, now)
 		if err != nil {
 			return err
@@ -166,7 +167,8 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 		// 有可发布产物时立即发布（版本仍处于候选，未发布预览的对外读取由发布指针控制）。
 		if decode.result != nil && i.Publisher != nil {
 			if err := i.publish(ctx, tx, m, rev, *decode.result); err != nil {
-				// 发布失败不静默：登记失败诊断，能力降级为 indexed，作业按错误返回。
+				// 发布失败不静默：登记失败诊断，能力降级为 indexed，先提交事务再对外返回错误；
+				// 若直接在 WithTx 回调里返回错误，SQL 事务回滚会把刚写下的失败诊断一并抹掉。
 				diags := append(rev.Diagnostics, domain.Diagnostic{
 					Code:    "PREVIEW_PUBLISH_FAILED",
 					Message: err.Error(),
@@ -181,11 +183,16 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 				if stateErr := tx.Models().SetState(ctx, m.ID, domain.ModelPendingReview, nil, &rev.ID, now); stateErr != nil {
 					return stateErr
 				}
-				return fmt.Errorf("ingest: publish preview for %s: %w", rev.ID, err)
+				publishErr = fmt.Errorf("ingest: publish preview for %s: %w", rev.ID, err)
+				return nil
 			}
 		}
 		return tx.Models().SetState(ctx, m.ID, domain.ModelPendingReview, nil, &rev.ID, now)
 	})
+	if txErr != nil {
+		return txErr
+	}
+	return publishErr
 }
 
 // ensureModel 返回该来源对应的模型，不存在则创建；第二个返回值报告是否是本次新建。

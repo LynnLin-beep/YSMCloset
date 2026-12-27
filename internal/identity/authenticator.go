@@ -152,7 +152,10 @@ func (a *Authenticator) Principal(ctx context.Context, token string) (*domain.Pr
 	digest := a.Issuer.Digest(token)
 	now := a.now()
 
-	var principal domain.Principal
+	var (
+		principal domain.Principal
+		expired   bool
+	)
 	err := a.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 		session, err := tx.Sessions().ByTokenHash(ctx, digest)
 		if err != nil {
@@ -162,10 +165,13 @@ func (a *Authenticator) Principal(ctx context.Context, token string) (*domain.Pr
 			return err
 		}
 		if !session.ExpiresAt.After(now) {
+			// 先提交 Delete 再返回 ErrUnauthorized：若在回调内直接返回错误，
+			// SQL 事务会回滚，导致过期会话永远删不掉。
 			if err := tx.Sessions().Delete(ctx, digest); err != nil && !errors.Is(err, domain.ErrNotFound) {
 				return err
 			}
-			return domain.ErrUnauthorized
+			expired = true
+			return nil
 		}
 
 		user, err := tx.Identities().UserByID(ctx, session.UserID)
@@ -207,6 +213,9 @@ func (a *Authenticator) Principal(ctx context.Context, token string) (*domain.Pr
 	})
 	if err != nil {
 		return nil, err
+	}
+	if expired {
+		return nil, domain.ErrUnauthorized
 	}
 	return &principal, nil
 }
