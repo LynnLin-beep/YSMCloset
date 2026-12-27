@@ -91,7 +91,12 @@ function readCookie(name: string): string | null {
   for (const part of document.cookie.split(';')) {
     const cookie = part.trim();
     if (cookie.startsWith(prefix)) {
-      return decodeURIComponent(cookie.slice(prefix.length));
+      const raw = cookie.slice(prefix.length);
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return null;

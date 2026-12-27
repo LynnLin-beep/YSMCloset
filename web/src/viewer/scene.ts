@@ -146,8 +146,10 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
   const materialByIrId = new Map<string, THREE.MeshStandardMaterial>();
   const materialResource = new Map<string, string | null>();
   const textures = new Map<string, THREE.Texture>();
+  const pendingTextures = new Map<string, Promise<THREE.Texture | null>>();
   const bitmaps: ImageBitmap[] = [];
   const warnings: string[] = [];
+  let loadEpoch = 0;
 
   let yaw = 0;
   let pitch = 0;
@@ -237,6 +239,7 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
   }
 
   function releaseTextures(): void {
+    pendingTextures.clear();
     for (const texture of textures.values()) {
       texture.dispose();
     }
@@ -248,9 +251,20 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
   }
 
   function releaseModel(): void {
+    loadEpoch += 1;
+    const disposedMaterials = new Set<THREE.Material>();
     for (const built of builtMeshes) {
       built.geometry.dispose();
-      built.material.dispose();
+      if (!disposedMaterials.has(built.material)) {
+        disposedMaterials.add(built.material);
+        built.material.dispose();
+      }
+    }
+    for (const mat of materialByIrId.values()) {
+      if (!disposedMaterials.has(mat)) {
+        disposedMaterials.add(mat);
+        mat.dispose();
+      }
     }
     builtMeshes.length = 0;
     materialByIrId.clear();
@@ -342,7 +356,10 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     schedule();
   }
 
-  async function loadTexture(resourceId: string): Promise<THREE.Texture | null> {
+  async function loadTexture(resourceId: string, epoch: number): Promise<THREE.Texture | null> {
+    if (disposed || epoch !== loadEpoch) {
+      return null;
+    }
     if (!resourceFetcher) {
       warnings.push(`资源 ${resourceId} 无加载器`);
       return null;
@@ -351,36 +368,60 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     if (cached) {
       return cached;
     }
-    try {
-      const blob = await resourceFetcher(resourceId);
-      const bitmap = await createImageBitmap(blob);
-      const texture = new THREE.Texture(bitmap);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      // Minecraft 贴图 UV 原点在左上角；不额外翻转。
-      texture.flipY = false;
-      texture.wrapS = THREE.ClampToEdgeWrapping;
-      texture.wrapT = THREE.ClampToEdgeWrapping;
-      texture.minFilter = THREE.LinearMipmapLinearFilter;
-      texture.magFilter = THREE.LinearFilter;
-      texture.needsUpdate = true;
-      textures.set(resourceId, texture);
-      bitmaps.push(bitmap);
-      return texture;
-    } catch {
-      // 只报告逻辑资源 ID；不回显服务端内部信息，也不尝试远程 URL。
-      warnings.push(`资源 ${resourceId} 加载失败`);
-      return null;
+    // 同代次并发复用同一贴图加载：避免多材质共享贴图时重复拉取解码并覆盖泄漏旧 Texture。
+    const inflight = pendingTextures.get(resourceId);
+    if (inflight) {
+      return inflight;
     }
+    const task = (async (): Promise<THREE.Texture | null> => {
+      let bitmap: ImageBitmap | null = null;
+      try {
+        const blob = await resourceFetcher(resourceId);
+        if (disposed || epoch !== loadEpoch) {
+          return null;
+        }
+        bitmap = await createImageBitmap(blob);
+        if (disposed || epoch !== loadEpoch) {
+          bitmap.close();
+          return null;
+        }
+        const texture = new THREE.Texture(bitmap);
+        texture.colorSpace = THREE.SRGBColorSpace;
+        // Minecraft 贴图 UV 原点在左上角；不额外翻转。
+        texture.flipY = false;
+        texture.wrapS = THREE.ClampToEdgeWrapping;
+        texture.wrapT = THREE.ClampToEdgeWrapping;
+        texture.minFilter = THREE.LinearMipmapLinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+        texture.needsUpdate = true;
+        textures.set(resourceId, texture);
+        bitmaps.push(bitmap);
+        return texture;
+      } catch {
+        bitmap?.close();
+        // 只报告逻辑资源 ID；不回显服务端内部信息，也不尝试远程 URL。
+        if (!disposed && epoch === loadEpoch) {
+          warnings.push(`资源 ${resourceId} 加载失败`);
+        }
+        return null;
+      } finally {
+        if (epoch === loadEpoch) {
+          pendingTextures.delete(resourceId);
+        }
+      }
+    })();
+    pendingTextures.set(resourceId, task);
+    return task;
   }
 
-  async function assignTexture(materialId: string, resourceId: string): Promise<void> {
+  async function assignTexture(materialId: string, resourceId: string, epoch = loadEpoch): Promise<void> {
     const material = materialByIrId.get(materialId);
-    if (!material) {
+    if (!material || disposed || epoch !== loadEpoch) {
       return;
     }
     materialResource.set(materialId, resourceId);
-    const texture = await loadTexture(resourceId);
-    if (!texture) {
+    const texture = await loadTexture(resourceId, epoch);
+    if (!texture || disposed || epoch !== loadEpoch || materialResource.get(materialId) !== resourceId) {
       return;
     }
     material.map = texture;
@@ -527,14 +568,17 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
     frameAll();
 
     // 纹理并行加载；失败只记录警告，几何仍可渲染（不把局部错误伪装成成功）。
+    const epoch = loadEpoch;
     const tasks: Promise<void>[] = [];
     for (const material of next.scene.materials) {
       if (material.resourceId) {
-        tasks.push(assignTexture(material.id, material.resourceId));
+        tasks.push(assignTexture(material.id, material.resourceId, epoch));
       }
     }
     await Promise.all(tasks);
-    schedule();
+    if (!disposed && epoch === loadEpoch) {
+      schedule();
+    }
   }
 
   interface PointerState {
