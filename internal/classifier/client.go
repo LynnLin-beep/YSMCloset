@@ -1,0 +1,172 @@
+package classifier
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/ysm-model-manager/ymm/internal/domain"
+)
+
+const maxAIResponseBytes = 1 << 20 // 1 MiB
+
+// ClassifyPrompt 是喂给大模型的结构化上下文。
+type ClassifyPrompt struct {
+	ModelID       domain.ModelID `json:"modelId"`
+	DisplayName   string         `json:"displayName"`
+	GroupTitle    string         `json:"groupTitle,omitempty"`
+	VersionLabel  string         `json:"versionLabel,omitempty"`
+	FormatFamily  string         `json:"formatFamily,omitempty"`
+	Notes         string         `json:"notes,omitempty"`
+	ExistingTags  []TagRef       `json:"existingTags"`
+	CandidateTags []TagRef       `json:"candidateTags"`
+}
+
+// TagRef 是传给提示词或返回的轻量标签视图。
+type TagRef struct {
+	ID   domain.TagID   `json:"id,omitempty"`
+	Type domain.TagType `json:"type"`
+	Name string         `json:"name"`
+}
+
+// RawClassification 是 AI 返回的原始结构化分类结果。
+type RawClassification struct {
+	Tags       []TagRef `json:"tags"`
+	Confidence float64  `json:"confidence"`
+	Reason     string   `json:"reason"`
+}
+
+// Provider 抽象底层 AI 推理调用，便于单测注入假实现或对接不同协议。
+type Provider interface {
+	Classify(ctx context.Context, prompt ClassifyPrompt) (*RawClassification, error)
+}
+
+// OpenAIClient 通过标准 OpenAI Chat Completions 兼容接口调用模型分类。
+//
+// 兼容 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、Ollama、vLLM 等所有主流服务。
+type OpenAIClient struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+	HTTP    *http.Client
+}
+
+// NewOpenAIClient 按配置构造 OpenAI 兼容客户端。
+func NewOpenAIClient(cfg Config) *OpenAIClient {
+	cfg = cfg.WithDefaults()
+	return &OpenAIClient{
+		BaseURL: cfg.BaseURL,
+		APIKey:  cfg.APIKey,
+		Model:   cfg.Model,
+		HTTP:    &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+const systemPrompt = `You are a Minecraft YSM (Yes Steve Model) library taxonomy classifier.
+Given a model's metadata and the library's existing standard tags, return a strict JSON object with:
+{
+  "tags": [{"id": "optional-existing-tag-id", "type": "author|work|character|custom", "name": "tag name"}],
+  "confidence": 0.0 to 1.0,
+  "reason": "short explanation"
+}
+Rules:
+1. Prefer matching existing candidateTags (include their exact "id", "type", and "name") to avoid duplicate tags.
+2. NEVER output type "rating" (age ratings are human-controlled).
+3. Only suggest tags clearly supported by the model metadata; if unsure, return fewer tags and a lower confidence.
+4. Return ONLY valid JSON without extra prose.`
+
+func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*RawClassification, error) {
+	if strings.TrimSpace(c.BaseURL) == "" || strings.TrimSpace(c.Model) == "" {
+		return nil, fmt.Errorf("classifier: AI base URL and model are required")
+	}
+	userPayload, err := json.Marshal(prompt)
+	if err != nil {
+		return nil, fmt.Errorf("classifier: marshal prompt: %w", err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"model":       c.Model,
+		"temperature": 0.1,
+		"response_format": map[string]string{
+			"type": "json_object",
+		},
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": string(userPayload)},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("classifier: marshal request: %w", err)
+	}
+
+	endpoint := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("classifier: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+
+	client := c.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: DefaultTimeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("classifier: call %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxAIResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("classifier: read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(rawResp))
+		if len(msg) > 300 {
+			msg = msg[:300] + "..."
+		}
+		return nil, fmt.Errorf("classifier: upstream HTTP %d: %s", resp.StatusCode, msg)
+	}
+
+	var chatResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(rawResp, &chatResp); err != nil {
+		return nil, fmt.Errorf("classifier: decode chat response: %w", err)
+	}
+	if len(chatResp.Choices) == 0 {
+		return nil, fmt.Errorf("classifier: empty choices from upstream")
+	}
+
+	content := stripCodeFence(chatResp.Choices[0].Message.Content)
+	var out RawClassification
+	if err := json.Unmarshal([]byte(content), &out); err != nil {
+		return nil, fmt.Errorf("classifier: decode classification JSON: %w", err)
+	}
+	return &out, nil
+}
+
+// stripCodeFence 兼容部分本地模型在 json_object 模式下仍带 ```json 围栏的输出。
+func stripCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if end := strings.LastIndex(s, "```"); end >= 0 {
+		s = s[:end]
+	}
+	return strings.TrimSpace(s)
+}

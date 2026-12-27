@@ -79,6 +79,10 @@ func main() {
 		err = runBackfillGroups(args)
 	case "groups":
 		err = runGroups(args)
+	case "mcp":
+		err = runMCP(args)
+	case "classify":
+		err = runClassify(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -110,6 +114,8 @@ func usage() {
   tags-sync            文件名 ↔ 自定义标签同步（默认预演，--apply 才改文件）
   backfill-groups      回填历史模型的版本组归属（幂等，可重复执行）
   groups               模型版本组：list 看版本、merge/split 人工拆并、rename 改标题
+  mcp                  启动标准 MCP (stdio) 服务，供外部 AI 客户端分类与整理模型
+  classify             调用内置 OpenAI 兼容 AI 接口自动分类模型（默认预演，--apply 才写库，--enqueue 入队异步执行）
 
 `)
 }
@@ -492,6 +498,13 @@ func runDoctor(args []string) error {
 		report["jobTimeout"] = fmt.Sprintf("%s (YMM_JOB_TIMEOUT；超时按 quota 失败、不自动重排)", timeout)
 	} else {
 		report["jobTimeout"] = "off (YMM_JOB_TIMEOUT=0：单作业无上限)"
+	}
+
+	if aiCfg := wire.AIConfig(); aiCfg.Enabled() {
+		report["aiClassifier"] = fmt.Sprintf("enabled model=%s minConfidence=%.2f allowCreateTags=%t (YMM_AI_BASE_URL/YMM_AI_MODEL)",
+			aiCfg.Model, aiCfg.MinConfidence, aiCfg.AllowCreateTags)
+	} else {
+		report["aiClassifier"] = "disabled (未配置 YMM_AI_BASE_URL / YMM_AI_MODEL)"
 	}
 
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。

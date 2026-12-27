@@ -6,6 +6,7 @@ package wire
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/catalog"
+	"github.com/ysm-model-manager/ymm/internal/classifier"
 	"github.com/ysm-model-manager/ymm/internal/domain"
 	"github.com/ysm-model-manager/ymm/internal/formats"
 	"github.com/ysm-model-manager/ymm/internal/identity"
@@ -108,9 +110,25 @@ type Runtime struct {
 	CacheRoot string
 	// Bindings 是预览绑定仓储（原包 ↔ 明文预览源）。
 	Bindings app.BindingRepo
+	// Classifier 是可选的内置 AI 模型分类服务（未配 YMM_AI_BASE_URL/YMM_AI_MODEL 时为 nil）。
+	Classifier *classifier.Service
 
 	clock app.Clock
 	log   *slog.Logger
+}
+
+// ClassifyJobPayload 是 JobClassifyModel 持久作业的 JSON 载荷。
+type ClassifyJobPayload struct {
+	ModelID         domain.ModelID `json:"modelId"`
+	ActorUserID     domain.UserID  `json:"actorUserId"`
+	Apply           bool           `json:"apply"`
+	AllowCreateTags bool           `json:"allowCreateTags"`
+	MinConfidence   float64        `json:"minConfidence,omitempty"`
+}
+
+// AIConfig 返回生效的 AI 分类器配置（供 serve、classify、mcp 与 doctor 共享唯一真源）。
+func AIConfig() classifier.Config {
+	return classifier.ConfigFromEnv()
 }
 
 // DBPath 返回数据库文件路径。
@@ -446,17 +464,23 @@ func Build(opts Options) (*Runtime, error) {
 		return nil, err
 	}
 
+	var aiSvc *classifier.Service
+	if aiCfg := AIConfig(); aiCfg.Enabled() {
+		aiSvc = classifier.NewService(application, aiCfg, nil)
+	}
+
 	return &Runtime{
-		DB:        db,
-		App:       application,
-		Queue:     queue,
-		Scanner:   sc,
-		Preview:   publisher,
-		Formats:   registry,
-		CacheRoot: cacheRoot,
-		Bindings:  db.Bindings(),
-		clock:     clock,
-		log:       log,
+		DB:         db,
+		App:        application,
+		Queue:      queue,
+		Scanner:    sc,
+		Preview:    publisher,
+		Formats:    registry,
+		CacheRoot:  cacheRoot,
+		Bindings:   db.Bindings(),
+		Classifier: aiSvc,
+		clock:      clock,
+		log:        log,
 	}, nil
 }
 
@@ -482,13 +506,78 @@ func (r *Runtime) Handler() *ingest.Ingester {
 func (r *Runtime) RunJobLoop(ctx context.Context, owner string) error {
 	h := r.Handler()
 	return r.Queue.Run(ctx, owner, func(ctx context.Context, job *domain.Job) error {
-		if err := h.Handle(ctx, job); err != nil {
+		var err error
+		if job.Kind == domain.JobClassifyModel {
+			err = r.handleClassifyJob(ctx, job)
+		} else {
+			err = h.Handle(ctx, job)
+		}
+		if err != nil {
 			// 分类为暂态才允许自动重排（jobs.Queue 已按 domain.ErrorClass 判定）。
 			r.log.WarnContext(ctx, "job failed", "job", job.ID, "kind", job.Kind, "err", err)
 			return err
 		}
 		return nil
 	})
+}
+
+func (r *Runtime) handleClassifyJob(ctx context.Context, job *domain.Job) error {
+	if r.Classifier == nil {
+		return errors.New("ai classifier is not configured (set YMM_AI_BASE_URL and YMM_AI_MODEL)")
+	}
+	var payload ClassifyJobPayload
+	if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
+		return fmt.Errorf("invalid classify_model payload: %w", err)
+	}
+	if payload.ModelID == "" || payload.ActorUserID == "" {
+		return errors.New("classify_model payload requires modelId and actorUserId")
+	}
+	var p domain.Principal
+	err := r.DB.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
+		u, err := tx.Identities().UserByID(ctx, payload.ActorUserID)
+		if err != nil {
+			return err
+		}
+		if !u.Active || (u.Role != domain.RoleEditor && u.Role != domain.RoleAdmin) {
+			return domain.ErrForbidden
+		}
+		groups, err := tx.Identities().GroupsOfUser(ctx, u.ID)
+		if err != nil {
+			return err
+		}
+		pe, _, err := tx.Settings().Epochs(ctx)
+		if err != nil {
+			return err
+		}
+		p = domain.Principal{
+			UserID:      u.ID,
+			Username:    u.Username,
+			Role:        u.Role,
+			Active:      u.Active,
+			Groups:      groups,
+			PolicyEpoch: pe,
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	res, err := r.Classifier.ClassifyModel(ctx, p, payload.ModelID, classifier.Options{
+		Apply:           payload.Apply,
+		AllowCreateTags: payload.AllowCreateTags,
+		MinConfidence:   payload.MinConfidence,
+	})
+	if err != nil {
+		return err
+	}
+	r.log.InfoContext(ctx, "ai classify job completed",
+		"job", job.ID,
+		"modelId", res.ModelID,
+		"confidence", res.Confidence,
+		"applied", res.Applied,
+		"appliedTags", len(res.AppliedTags),
+		"skippedReason", res.SkippedReason)
+	return nil
 }
 
 // ---- 适配器 ----

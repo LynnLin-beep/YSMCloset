@@ -111,8 +111,9 @@ type CapabilitySet struct {
 type JobKind string
 
 const (
-	JobScanRoot     JobKind = "scan_root"
-	JobIngestSource JobKind = "ingest_source"
+	JobScanRoot      JobKind = "scan_root"
+	JobIngestSource  JobKind = "ingest_source"
+	JobClassifyModel JobKind = "classify_model"
 )
 
 // JobState 是作业状态机取值。
