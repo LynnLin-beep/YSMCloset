@@ -23,6 +23,22 @@ type fakeAppService struct {
 	createConflict bool
 	patched        *app.PatchRequest
 	createdTags    []domain.Tag
+	previewBundle  *app.PreviewBundle
+	previewRes     map[string]*app.PreviewResource
+}
+
+func (f *fakeAppService) Preview(_ context.Context, _ domain.Principal, _ domain.ModelID, _ domain.RevisionID, _ bool) (*app.PreviewBundle, error) {
+	if f.previewBundle == nil {
+		return nil, domain.ErrNotFound
+	}
+	return f.previewBundle, nil
+}
+
+func (f *fakeAppService) PreviewResource(_ context.Context, _ domain.Principal, _ domain.ModelID, _ domain.RevisionID, artifactID string, _ bool) (*app.PreviewResource, error) {
+	if f.previewRes == nil || f.previewRes[artifactID] == nil {
+		return nil, domain.ErrNotFound
+	}
+	return f.previewRes[artifactID], nil
 }
 
 func (f *fakeAppService) ModelDetail(_ context.Context, _ domain.Principal, id domain.ModelID) (*domain.ModelDetail, error) {
@@ -246,5 +262,102 @@ func TestClassifyLookupFallbackAndNaNClamp(t *testing.T) {
 	}
 	if !res.Applied || len(res.MatchedTags) != 1 || res.MatchedTags[0].ID != "t_touhou" {
 		t.Fatalf("expected Suggest fallback match t_touhou, got: %+v", res)
+	}
+}
+
+func TestClassifyVisionMultimodalAndFallback(t *testing.T) {
+	var seenImageParts int
+	var seenTextOnly bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(req.Messages) == 2 {
+			raw := strings.TrimSpace(string(req.Messages[1].Content))
+			if strings.HasPrefix(raw, "[") {
+				var parts []map[string]any
+				if err := json.Unmarshal([]byte(raw), &parts); err == nil {
+					for _, p := range parts {
+						if p["type"] == "image_url" {
+							seenImageParts++
+						}
+					}
+				}
+			} else if strings.HasPrefix(raw, "\"") {
+				seenTextOnly = true
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{
+					"content": `{"tags":[{"type":"character","name":"Miku"}],"confidence":0.9,"reason":"visual texture match"}`,
+				}},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	tinyPNG := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	fakeApp := &fakeAppService{
+		detail: &domain.ModelDetail{
+			ModelSummary: domain.ModelSummary{ID: "m_vis", DisplayName: "miku.ysm", RowVersion: 1},
+			Published:    &domain.RevisionSummary{ID: "rev_1", ModelID: "m_vis"},
+		},
+		previewBundle: &app.PreviewBundle{
+			Resources: []domain.PreviewArtifact{
+				{ID: "art_ir", Kind: "ir", MediaType: "application/json", SizeBytes: 128},
+				{ID: "art_big", Kind: "texture", MediaType: "image/png", SizeBytes: 2 * 1024 * 1024},
+				{ID: "art_tex1", Kind: "texture", MediaType: "image/png", SizeBytes: int64(len(tinyPNG))},
+				{ID: "art_tex2", Kind: "texture", MediaType: "image/jpeg", SizeBytes: int64(len(tinyPNG))},
+				{ID: "art_tex3", Kind: "texture", MediaType: "image/png", SizeBytes: int64(len(tinyPNG))},
+			},
+		},
+		previewRes: map[string]*app.PreviewResource{
+			"art_tex1": {MediaType: "image/png", Open: func() ([]byte, error) { return tinyPNG, nil }},
+			"art_tex2": {MediaType: "image/jpeg", Open: func() ([]byte, error) { return tinyPNG, nil }},
+			"art_tex3": {MediaType: "image/png", Open: func() ([]byte, error) { return tinyPNG, nil }},
+		},
+	}
+
+	admin := domain.Principal{UserID: "u_admin", Role: domain.RoleAdmin, Active: true}
+	svc := NewService(fakeApp, Config{
+		BaseURL:       srv.URL,
+		Model:         "gpt-4o-mini",
+		Vision:        true,
+		MaxImageBytes: 512 * 1024,
+	}, nil)
+
+	// 1. 开启 Vision 且有合法贴图：最多附带 2 张（自动跳过 IR、超体积贴图和第 3 张）。
+	res, err := svc.ClassifyModel(t.Context(), admin, "m_vis", Options{Apply: false})
+	if err != nil {
+		t.Fatalf("vision classify: %v", err)
+	}
+	if !res.UsedVision {
+		t.Fatalf("expected UsedVision=true, got %+v", res)
+	}
+	if seenImageParts != MaxVisionImages {
+		t.Fatalf("seenImageParts = %d, want %d", seenImageParts, MaxVisionImages)
+	}
+
+	// 2. 预览不存在时优雅降级为纯文本字符串载荷，且 UsedVision=false。
+	fakeApp.previewBundle = nil
+	res2, err := svc.ClassifyModel(t.Context(), admin, "m_vis", Options{Apply: false})
+	if err != nil {
+		t.Fatalf("vision fallback classify: %v", err)
+	}
+	if res2.UsedVision {
+		t.Fatalf("expected UsedVision=false when preview unavailable, got %+v", res2)
+	}
+	if !seenTextOnly {
+		t.Fatalf("expected text-only string content when no preview images available")
 	}
 }

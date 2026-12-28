@@ -14,6 +14,10 @@ const (
 	DefaultMinConfidence = 0.75
 	// DefaultMaxCandidateTags 是送进提示词的规范标签词表上限，控制 token 消耗。
 	DefaultMaxCandidateTags = 200
+	// DefaultMaxImageBytes 是单张预览贴图编码进多模态请求的体积上限（512 KiB）。
+	DefaultMaxImageBytes = 512 * 1024
+	// MaxVisionImages 是单次多模态分类最多附带的预览贴图张数。
+	MaxVisionImages = 2
 )
 
 // Config 是内置 AI 分类器的运行配置。
@@ -28,6 +32,8 @@ type Config struct {
 	MinConfidence    float64
 	AllowCreateTags  bool
 	AutoApply        bool
+	Vision           bool
+	MaxImageBytes    int64
 	MaxCandidateTags int
 }
 
@@ -50,6 +56,9 @@ func (c Config) WithDefaults() Config {
 	if c.MaxCandidateTags <= 0 {
 		c.MaxCandidateTags = DefaultMaxCandidateTags
 	}
+	if c.MaxImageBytes <= 0 {
+		c.MaxImageBytes = DefaultMaxImageBytes
+	}
 	return c
 }
 
@@ -61,6 +70,7 @@ func ConfigFromEnv() Config {
 		Model:           os.Getenv("YMM_AI_MODEL"),
 		AllowCreateTags: parseBoolEnv("YMM_AI_ALLOW_CREATE_TAGS"),
 		AutoApply:       parseBoolEnv("YMM_AI_AUTO_APPLY"),
+		Vision:          parseBoolEnv("YMM_AI_VISION"),
 	}
 	if raw := strings.TrimSpace(os.Getenv("YMM_AI_TIMEOUT")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {

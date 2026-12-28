@@ -60,6 +60,19 @@ services:
       # 口令含 @ : / ? 等字符时必须 percent-encode（DSN 是 URL 形态）。
       YMM_DB_DSN: "ymm:${YMM_DB_PASSWORD}@tcp(mariadb:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true"
       YMM_DATA_DIR: /var/lib/ymm
+      YMM_ALLOWED_ORIGINS: "${YMM_ALLOWED_ORIGINS:-}"
+      # 可选：内置 AI 模型分类器（OpenAI 兼容接口，支持 OpenAI / Gemini / DeepSeek / Ollama / vLLM）
+      YMM_AI_BASE_URL: "${YMM_AI_BASE_URL:-}"
+      YMM_AI_API_KEY: "${YMM_AI_API_KEY:-}"
+      YMM_AI_MODEL: "${YMM_AI_MODEL:-}"
+      YMM_AI_TIMEOUT: "${YMM_AI_TIMEOUT:-45s}"
+      YMM_AI_MIN_CONFIDENCE: "${YMM_AI_MIN_CONFIDENCE:-0.75}"
+      YMM_AI_VISION: "${YMM_AI_VISION:-false}"
+      YMM_AI_AUTO_APPLY: "${YMM_AI_AUTO_APPLY:-false}"
+      YMM_AI_ALLOW_CREATE_TAGS: "${YMM_AI_ALLOW_CREATE_TAGS:-false}"
+    extra_hosts:
+      # 方便容器内直接访问宿主机运行的 Ollama / vLLM（例如 http://host.docker.internal:11434/v1）
+      - "host.docker.internal:host-gateway"
     ports:
       # 只绑 loopback：对外由同机反代（HTTPS）或 SSH 隧道承接。
       - "127.0.0.1:8080:8080"

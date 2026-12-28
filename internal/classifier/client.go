@@ -18,6 +18,12 @@ const maxAIResponseBytes = 1 << 20 // 1 MiB
 // ErrTransient 标记可重试的上游暂态错误（网络抖动、超时、408/429/5xx）。
 var ErrTransient = errors.New("classifier: transient upstream error")
 
+// ImageInput 是多模态分类附带的单张模型贴图（data URI base64）。
+type ImageInput struct {
+	MediaType string
+	Base64    string
+}
+
 // ClassifyPrompt 是喂给大模型的结构化上下文。
 type ClassifyPrompt struct {
 	ModelID       domain.ModelID `json:"modelId"`
@@ -28,6 +34,8 @@ type ClassifyPrompt struct {
 	Notes         string         `json:"notes,omitempty"`
 	ExistingTags  []TagRef       `json:"existingTags"`
 	CandidateTags []TagRef       `json:"candidateTags"`
+	// Images 仅在开启多模态视觉时填充，不序列化进文本 JSON 载荷。
+	Images []ImageInput `json:"-"`
 }
 
 // TagRef 是传给提示词或返回的轻量标签视图。
@@ -71,7 +79,7 @@ func NewOpenAIClient(cfg Config) *OpenAIClient {
 }
 
 const systemPrompt = `You are a Minecraft YSM (Yes Steve Model) library taxonomy classifier.
-Given a model's metadata and the library's existing standard tags, return a strict JSON object with:
+Given a model's metadata (and optional model texture images) plus the library's existing standard tags, return a strict JSON object with:
 {
   "tags": [{"id": "optional-existing-tag-id", "type": "author|work|character|custom", "name": "tag name"}],
   "confidence": 0.0 to 1.0,
@@ -80,7 +88,7 @@ Given a model's metadata and the library's existing standard tags, return a stri
 Rules:
 1. Prefer matching existing candidateTags (include their exact "id", "type", and "name") to avoid duplicate tags.
 2. NEVER output type "rating" (age ratings are human-controlled).
-3. Only suggest tags clearly supported by the model metadata; if unsure, return fewer tags and a lower confidence.
+3. Only suggest tags clearly supported by the model metadata or attached texture images; if unsure, return fewer tags and a lower confidence.
 4. Return ONLY valid JSON without extra prose.`
 
 func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*RawClassification, error) {
@@ -91,15 +99,36 @@ func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*Ra
 	if err != nil {
 		return nil, fmt.Errorf("classifier: marshal prompt: %w", err)
 	}
+	var userContent any = string(userPayload)
+	if len(prompt.Images) > 0 {
+		parts := make([]map[string]any, 0, 1+len(prompt.Images))
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": string(userPayload),
+		})
+		for _, img := range prompt.Images {
+			if img.Base64 == "" || img.MediaType == "" {
+				continue
+			}
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]string{
+					"url":    "data:" + img.MediaType + ";base64," + img.Base64,
+					"detail": "low",
+				},
+			})
+		}
+		userContent = parts
+	}
 	body, err := json.Marshal(map[string]any{
 		"model":       c.Model,
 		"temperature": 0.1,
 		"response_format": map[string]string{
 			"type": "json_object",
 		},
-		"messages": []map[string]string{
+		"messages": []map[string]any{
 			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": string(userPayload)},
+			{"role": "user", "content": userContent},
 		},
 	})
 	if err != nil {

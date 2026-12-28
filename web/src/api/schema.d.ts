@@ -427,6 +427,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/models/{id}/classify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 调用内置 AI 分类器为模型推荐或应用非受控标签（编辑者+）
+         * @description 调用已配置的 OpenAI 兼容模型推理服务分析模型元数据（及可选预览贴图）， 返回匹配到的库内规范标签、新标签建议、置信度与理由。 严禁自动生成或写入受控年龄分级（rating）标签；未配置 AI 服务时返回 503。
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": components["schemas"]["ClassifyRequest"];
+                };
+            };
+            responses: {
+                /** @description AI 分类建议或应用结果 */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ClassifyResult"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                412: components["responses"]["PreconditionFailed"];
+                422: components["responses"]["ValidationFailed"];
+                /** @description AI 分类器未配置或上游推理服务暂时不可用 */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/models/bulk-tag": {
         parameters: {
             query?: never;
@@ -1006,9 +1067,11 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 账户 */
+                /** @description 账户（按 id 升序）。返回满一页时附带 `X-Next-Cursor` 响应头，把它作为下一次 请求的 `cursor` 即可取更多；没有该头表示已到末页。 */
                 200: {
                     headers: {
+                        /** @description 续页游标（本页最后一个账户的 ID，不透明） */
+                        "X-Next-Cursor"?: string;
                         [name: string]: unknown;
                     };
                     content: {
@@ -1738,9 +1801,11 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 审计事件 */
+                /** @description 审计事件（按 at/id 倒序，最新在前）。返回满一页时附带 `X-Next-Cursor` 响应头， 把它作为下一次请求的 `cursor` 即可取更早的事件；没有该头表示已到末页。 */
                 200: {
                     headers: {
+                        /** @description 续页游标（本页最后一行的审计事件 ID，不透明） */
+                        "X-Next-Cursor"?: string;
                         [name: string]: unknown;
                     };
                     content: {
@@ -2246,6 +2311,39 @@ export interface components {
             };
             groups: components["schemas"]["Group"][];
             policyEpoch: number;
+        };
+        ClassifyRequest: {
+            /**
+             * @description 为 true 时达到置信度门槛后直接写入匹配标签
+             * @default false
+             */
+            apply: boolean;
+            /**
+             * @description 仅管理员在 apply=true 时生效，允许创建建议的新规范标签
+             * @default false
+             */
+            allowCreateTags: boolean;
+            /** @description 覆盖默认自动应用置信度门槛（0.01–1.0） */
+            minConfidence?: number;
+            /** @description 单次覆盖多模态贴图视觉开关；不传则继承服务端 YMM_AI_VISION */
+            useVision?: boolean;
+        };
+        ClassifyTagRef: {
+            id?: string;
+            type: components["schemas"]["TagType"];
+            name: string;
+        };
+        ClassifyResult: {
+            modelId: string;
+            displayName: string;
+            confidence: number;
+            reason?: string;
+            matchedTags: components["schemas"]["ClassifyTagRef"][];
+            suggestedNewTags: components["schemas"]["ClassifyTagRef"][];
+            appliedTags: components["schemas"]["ClassifyTagRef"][];
+            applied: boolean;
+            usedVision?: boolean;
+            skippedReason?: string;
         };
     };
     responses: {

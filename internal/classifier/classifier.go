@@ -2,6 +2,7 @@ package classifier
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
@@ -12,14 +13,16 @@ import (
 	"github.com/ysm-model-manager/ymm/internal/textnorm"
 )
 
-// Options 控制单次分类是否落库、置信度门槛与是否允许建新标签。
+// Options 控制单次分类是否落库、置信度门槛、多模态视觉与是否允许建新标签。
 type Options struct {
 	Apply           bool
 	AllowCreateTags bool
 	MinConfidence   float64
+	// UseVision 为 nil 时继承 Config.Vision；非 nil 时按单次请求显式开关。
+	UseVision *bool
 }
 
-// Result 是单模型 AI 分类的结构化报告（适用于 CLI、MCP 与后台作业日志）。
+// Result 是单模型 AI 分类的结构化报告（适用于 HTTP API、CLI、MCP 与后台作业日志）。
 type Result struct {
 	ModelID          domain.ModelID `json:"modelId"`
 	DisplayName      string         `json:"displayName"`
@@ -29,6 +32,7 @@ type Result struct {
 	SuggestedNewTags []TagRef       `json:"suggestedNewTags"`
 	AppliedTags      []TagRef       `json:"appliedTags"`
 	Applied          bool           `json:"applied"`
+	UsedVision       bool           `json:"usedVision,omitempty"`
 	SkippedReason    string         `json:"skippedReason,omitempty"`
 }
 
@@ -102,6 +106,15 @@ func (s *Service) ClassifyModel(ctx context.Context, p domain.Principal, modelID
 		candidateRefs = append(candidateRefs, TagRef{ID: t.ID, Type: t.Type, Name: t.Name})
 	}
 
+	useVision := s.Config.Vision
+	if opts.UseVision != nil {
+		useVision = *opts.UseVision
+	}
+	var previewImages []ImageInput
+	if useVision {
+		previewImages = s.loadPreviewImages(ctx, p, detail)
+	}
+
 	prompt := ClassifyPrompt{
 		ModelID:       detail.ID,
 		DisplayName:   detail.DisplayName,
@@ -111,6 +124,7 @@ func (s *Service) ClassifyModel(ctx context.Context, p domain.Principal, modelID
 		Notes:         detail.Notes,
 		ExistingTags:  existingRefs,
 		CandidateTags: candidateRefs,
+		Images:        previewImages,
 	}
 
 	raw, err := s.Provider.Classify(ctx, prompt)
@@ -126,6 +140,7 @@ func (s *Service) ClassifyModel(ctx context.Context, p domain.Principal, modelID
 		MatchedTags:      []TagRef{},
 		SuggestedNewTags: []TagRef{},
 		AppliedTags:      []TagRef{},
+		UsedVision:       len(previewImages) > 0,
 	}
 
 	seenMatched := map[domain.TagID]bool{}
@@ -334,4 +349,81 @@ func clampConfidence(v float64) float64 {
 		return 1
 	}
 	return v
+}
+
+// loadPreviewImages 通过 app.Service.Preview / PreviewResource（受 ACL 约束）提取至多
+// MaxVisionImages 张 PNG/JPEG 贴图；预览不存在、无贴图或超体积时静默降级为纯文本分类。
+func (s *Service) loadPreviewImages(ctx context.Context, p domain.Principal, detail *domain.ModelDetail) []ImageInput {
+	if detail == nil {
+		return nil
+	}
+	var revID domain.RevisionID
+	adminRoute := false
+	switch {
+	case detail.Published != nil && detail.Published.ID != "":
+		revID = detail.Published.ID
+	case detail.Candidate != nil && detail.Candidate.ID != "" && p.IsAdmin():
+		revID = detail.Candidate.ID
+		adminRoute = true
+	default:
+		return nil
+	}
+
+	bundle, err := s.App.Preview(ctx, p, detail.ID, revID, adminRoute)
+	if err != nil || bundle == nil || len(bundle.Resources) == 0 {
+		return nil
+	}
+
+	maxBytes := s.Config.MaxImageBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxImageBytes
+	}
+
+	images := make([]ImageInput, 0, MaxVisionImages)
+	for _, art := range bundle.Resources {
+		if len(images) >= MaxVisionImages {
+			break
+		}
+		if art.Kind != "texture" {
+			continue
+		}
+		mime := normalizeVisionMediaType(art.MediaType)
+		if mime == "" {
+			continue
+		}
+		if art.SizeBytes > 0 && art.SizeBytes > maxBytes {
+			continue
+		}
+		res, err := s.App.PreviewResource(ctx, p, detail.ID, revID, string(art.ID), adminRoute)
+		if err != nil || res == nil || res.Open == nil {
+			continue
+		}
+		data, err := res.Open()
+		if err != nil || len(data) == 0 || int64(len(data)) > maxBytes {
+			continue
+		}
+		if resMime := normalizeVisionMediaType(res.MediaType); resMime != "" {
+			mime = resMime
+		}
+		images = append(images, ImageInput{
+			MediaType: mime,
+			Base64:    base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return images
+}
+
+func normalizeVisionMediaType(raw string) string {
+	mediaType := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexByte(mediaType, ';'); idx >= 0 {
+		mediaType = strings.TrimSpace(mediaType[:idx])
+	}
+	switch mediaType {
+	case "image/png":
+		return "image/png"
+	case "image/jpeg", "image/jpg":
+		return "image/jpeg"
+	default:
+		return ""
+	}
 }

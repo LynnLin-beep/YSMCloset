@@ -14,6 +14,8 @@ import { ApiError, type ModelDetail } from '../../api/client';
 const mocks = vi.hoisted(() => ({
   patchModel: vi.fn(),
   suggest: vi.fn(),
+  classifyModel: vi.fn(),
+  getModel: vi.fn(),
 }));
 
 vi.mock('../../api/client', async (importOriginal) => {
@@ -133,5 +135,40 @@ describe('MetadataEditor', () => {
     await waitFor(() => expect(onConflict).toHaveBeenCalledTimes(1));
     expect(onSaved).not.toHaveBeenCalled();
     expect(screen.getByText(/已被其他人修改/)).toBeTruthy();
+  });
+
+  it('AI 智能分类返回建议后可一键加入待添加并保存', async () => {
+    mocks.classifyModel.mockResolvedValue({
+      modelId: 'mdl-1',
+      displayName: '初音未来',
+      confidence: 0.92,
+      reason: 'matched texture and filename',
+      matchedTags: [{ id: 'tag-vocaloid', type: 'work', name: 'Vocaloid' }],
+      suggestedNewTags: [{ type: 'character', name: 'Hatsune Miku' }],
+      appliedTags: [],
+      applied: false,
+      usedVision: true,
+    });
+
+    renderEditor({}, 'editor');
+    fireEvent.click(screen.getByRole('button', { name: 'AI 智能分类' }));
+
+    await waitFor(() => expect(mocks.classifyModel).toHaveBeenCalledWith('mdl-1', { apply: false }));
+    expect(await screen.findByText(/置信度 92%/)).toBeTruthy();
+    expect(screen.getByText(/多模态贴图/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '全部加入待添加' }));
+    await waitFor(() => expect(screen.getByText('待添加')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(mocks.patchModel).toHaveBeenCalledTimes(1));
+    expect((mocks.patchModel.mock.calls[0] as [string, unknown, string])[1]).toEqual({ addTags: ['tag-vocaloid'] });
+  });
+
+  it('未配置 AI 分类器时（503 AI_NOT_CONFIGURED）展示友好提示', async () => {
+    mocks.classifyModel.mockRejectedValue(new ApiError(503, 'AI_NOT_CONFIGURED', 'AI classifier is not configured'));
+    renderEditor({}, 'editor');
+    fireEvent.click(screen.getByRole('button', { name: 'AI 智能分类' }));
+    expect(await screen.findByText(/服务端未配置 AI 分类器/)).toBeTruthy();
   });
 });

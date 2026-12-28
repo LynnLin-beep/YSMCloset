@@ -246,6 +246,37 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+  /models/{id}/classify:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [library]
+      summary: 调用内置 AI 分类器为模型推荐或应用非受控标签（编辑者+）
+      description: >-
+        调用已配置的 OpenAI 兼容模型推理服务分析模型元数据（及可选预览贴图），
+        返回匹配到的库内规范标签、新标签建议、置信度与理由。
+        严禁自动生成或写入受控年龄分级（rating）标签；未配置 AI 服务时返回 503。
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClassifyRequest' }
+      responses:
+        '200':
+          description: AI 分类建议或应用结果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClassifyResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '503':
+          description: AI 分类器未配置或上游推理服务暂时不可用
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /models/bulk-tag:
     post:
       tags: [library]
@@ -1426,3 +1457,40 @@ components:
           type: array
           items: { $ref: '#/components/schemas/Group' }
         policyEpoch: { type: integer }
+    ClassifyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        apply: { type: boolean, default: false, description: "为 true 时达到置信度门槛后直接写入匹配标签" }
+        allowCreateTags: { type: boolean, default: false, description: "仅管理员在 apply=true 时生效，允许创建建议的新规范标签" }
+        minConfidence: { type: number, minimum: 0.01, maximum: 1, description: "覆盖默认自动应用置信度门槛（0.01–1.0）" }
+        useVision: { type: boolean, description: "单次覆盖多模态贴图视觉开关；不传则继承服务端 YMM_AI_VISION" }
+    ClassifyTagRef:
+      type: object
+      required: [type, name]
+      additionalProperties: false
+      properties:
+        id: { type: string }
+        type: { $ref: '#/components/schemas/TagType' }
+        name: { type: string }
+    ClassifyResult:
+      type: object
+      required: [modelId, displayName, confidence, matchedTags, suggestedNewTags, appliedTags, applied]
+      additionalProperties: false
+      properties:
+        modelId: { type: string }
+        displayName: { type: string }
+        confidence: { type: number }
+        reason: { type: string }
+        matchedTags:
+          type: array
+          items: { $ref: '#/components/schemas/ClassifyTagRef' }
+        suggestedNewTags:
+          type: array
+          items: { $ref: '#/components/schemas/ClassifyTagRef' }
+        appliedTags:
+          type: array
+          items: { $ref: '#/components/schemas/ClassifyTagRef' }
+        applied: { type: boolean }
+        usedVision: { type: boolean }
+        skippedReason: { type: string }

@@ -99,6 +99,6 @@ ENV YMM_DATA_DIR=/var/lib/ymm
 USER ymm:ymm
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
+  CMD ["curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/readyz"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ymm"]
 CMD ["serve", "--addr", "0.0.0.0:8080", "--data-dir", "/var/lib/ymm", "--web-dir", "/usr/local/share/ymm/web"]

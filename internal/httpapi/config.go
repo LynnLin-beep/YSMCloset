@@ -10,6 +10,8 @@ package httpapi
 
 import (
 	"time"
+
+	"github.com/ysm-model-manager/ymm/internal/classifier"
 )
 
 const (
@@ -90,6 +92,9 @@ type Config struct {
 	Now func() time.Time
 	// Logf 是内部日志出口（不回显给客户端）。默认丢弃。
 	Logf func(format string, args ...any)
+	// Classifier 是可选的内置 AI 分类器；为 nil 或未配置 Provider 时，
+	// POST /models/{id}/classify 返回 503 AI_NOT_CONFIGURED。
+	Classifier *classifier.Service
 }
 
 // withDefaults 返回填好默认值的配置副本。

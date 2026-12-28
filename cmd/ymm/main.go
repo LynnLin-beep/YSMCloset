@@ -208,6 +208,7 @@ func runServe(args []string) error {
 		Logf: func(format string, args ...any) {
 			logger.Error(fmt.Sprintf(format, args...))
 		},
+		Classifier: rt.Classifier,
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/api/v1/", api)

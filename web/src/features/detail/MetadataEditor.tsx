@@ -12,7 +12,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import { ApiError, api, modelETag } from '../../api/client';
+import { ApiError, api, modelETag, type ClassifyResult } from '../../api/client';
 import { TagChips, describeError } from '../../components/ui';
 import {
   canEditMetadata,
@@ -54,6 +54,10 @@ export function MetadataEditor({
   // 联想返回的是 TagSuggestion（tagId + count），这里映射成最小引用形状。
   const [suggestions, setSuggestions] = useState<readonly TagRef[]>([]);
 
+  const [classifying, setClassifying] = useState(false);
+  const [aiResult, setAiResult] = useState<ClassifyResult | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+
   // 详情换了（切版本/刷新）就重置草稿：把上一个版本的编辑内容挂到新版本上是错的。
   const draftFor = useRef(detail.id);
   useEffect(() => {
@@ -64,6 +68,8 @@ export function MetadataEditor({
       setNotice(null);
       setPrefix('');
       setSuggestions([]);
+      setAiResult(null);
+      setAiError(null);
     }
   }, [detail]);
 
@@ -144,6 +150,70 @@ export function MetadataEditor({
       .finally(() => setSaving(false));
   };
 
+  const runAIClassify = (applyWithCreate: boolean): void => {
+    if (classifying || saving) {
+      return;
+    }
+    const targetId = detail.id;
+    setClassifying(true);
+    setAiError(null);
+    setNotice(null);
+    api
+      .classifyModel(
+        targetId,
+        applyWithCreate
+          ? { apply: true, allowCreateTags: true, minConfidence: 0.01 }
+          : { apply: false },
+      )
+      .then(async (res) => {
+        if (draftFor.current !== targetId) {
+          return;
+        }
+        setAiResult(res);
+        if (res.applied) {
+          const fresh = await api.getModel(targetId);
+          if (draftFor.current === targetId) {
+            onSaved(mergeMetadataResult(detail, fresh));
+            setDraft(emptyDraft(fresh));
+            setNotice(`已应用 ${res.appliedTags.length} 个 AI 分类标签`);
+          }
+        }
+      })
+      .catch((cause: unknown) => {
+        if (draftFor.current !== targetId) {
+          return;
+        }
+        if (cause instanceof ApiError && cause.status === 401) {
+          onSessionExpired();
+          return;
+        }
+        if (cause instanceof ApiError && cause.status === 412) {
+          setAiError('已被其他人修改，已刷新后请重试。');
+          onConflict();
+          return;
+        }
+        if (cause instanceof ApiError && cause.code === 'AI_NOT_CONFIGURED') {
+          setAiError('服务端未配置 AI 分类器（需设置 YMM_AI_BASE_URL 与 YMM_AI_MODEL）。');
+          return;
+        }
+        setAiError(describeError(cause));
+      })
+      .finally(() => {
+        if (draftFor.current === targetId) {
+          setClassifying(false);
+        }
+      });
+  };
+
+  const addAllMatched = (): void => {
+    if (!aiResult) return;
+    for (const tag of aiResult.matchedTags) {
+      if (tag.id && !isControlledTag(tag)) {
+        addTag({ id: tag.id, type: tag.type, name: tag.name });
+      }
+    }
+  };
+
   if (!editable) {
     return (
       <section className="panel">
@@ -160,19 +230,101 @@ export function MetadataEditor({
     <section className="panel">
       <header className="page-header">
         <h2>显示名与标签</h2>
-        <button
-          type="button"
-          className="link"
-          onClick={() => {
-            setDraft(emptyDraft(detail));
-            setError(null);
-            setNotice(null);
-          }}
-          disabled={patch === null && draft.add.length === 0 && draft.remove.length === 0}
-        >
-          重置
-        </button>
+        <div className="columns">
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => runAIClassify(false)}
+            disabled={classifying || saving}
+          >
+            {classifying ? 'AI 分类中…' : 'AI 智能分类'}
+          </button>
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              setDraft(emptyDraft(detail));
+              setError(null);
+              setNotice(null);
+            }}
+            disabled={patch === null && draft.add.length === 0 && draft.remove.length === 0}
+          >
+            重置
+          </button>
+        </div>
       </header>
+
+      {aiError ? (
+        <p className="banner banner-error" role="alert">
+          {aiError}
+        </p>
+      ) : null}
+
+      {aiResult ? (
+        <div className="panel" aria-label="AI 分类建议">
+          <div className="page-header">
+            <strong>
+              AI 分类建议（置信度 {Math.round(aiResult.confidence * 100)}%
+              {aiResult.usedVision ? ' · 多模态贴图' : ''}）
+            </strong>
+            <button type="button" className="link" onClick={() => setAiResult(null)}>
+              关闭建议
+            </button>
+          </div>
+          {aiResult.reason ? <p className="muted small">{aiResult.reason}</p> : null}
+          {aiResult.matchedTags.length > 0 ? (
+            <div>
+              <p className="small">匹配到库内标签（点选加入待添加）：</p>
+              <ul className="chips">
+                {aiResult.matchedTags.map((tag) => (
+                  <li key={tag.id ?? `${tag.type}-${tag.name}`} className={`chip chip-${tag.type}`}>
+                    <span className="chip-type">{tag.type}</span>
+                    <button
+                      type="button"
+                      className="link"
+                      disabled={!tag.id}
+                      onClick={() => {
+                        if (tag.id) addTag({ id: tag.id, type: tag.type, name: tag.name });
+                      }}
+                    >
+                      + {tag.name}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <button type="button" className="secondary" onClick={addAllMatched}>
+                全部加入待添加
+              </button>
+            </div>
+          ) : (
+            <p className="muted small">未匹配到新的库内规范标签。</p>
+          )}
+          {aiResult.suggestedNewTags.length > 0 ? (
+            <div>
+              <p className="small">建议新建标签（库中尚无）：</p>
+              <ul className="chips">
+                {aiResult.suggestedNewTags.map((tag) => (
+                  <li key={`new-${tag.type}-${tag.name}`} className={`chip chip-${tag.type}`}>
+                    <span className="chip-type">{tag.type}</span>
+                    <span className="chip-name">{tag.name}</span>
+                  </li>
+                ))}
+              </ul>
+              {role === 'admin' ? (
+                <button
+                  type="button"
+                  onClick={() => runAIClassify(true)}
+                  disabled={classifying || saving}
+                >
+                  创建新标签并直接应用
+                </button>
+              ) : (
+                <p className="muted small">新建规范标签需管理员权限。</p>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <label>
         显示名

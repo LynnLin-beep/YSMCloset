@@ -50,6 +50,9 @@ export type JobView = components['schemas']['JobView'];
 export type PatchRequest = components['schemas']['PatchRequest'];
 export type BulkTagRequest = components['schemas']['BulkTagRequest'];
 export type BulkTagResult = components['schemas']['BulkTagResult'];
+export type ClassifyRequest = components['schemas']['ClassifyRequest'];
+export type ClassifyTagRef = components['schemas']['ClassifyTagRef'];
+export type ClassifyResult = components['schemas']['ClassifyResult'];
 export type CreateUserRequest = components['schemas']['CreateUserRequest'];
 export type UpdateUserRequest = components['schemas']['UpdateUserRequest'];
 
@@ -292,6 +295,10 @@ export const api = {
 
   async bulkTag(body: BulkTagRequest): Promise<BulkTagResult> {
     return request<BulkTagResult>('POST', '/models/bulk-tag', { body });
+  },
+
+  async classifyModel(id: string, body: Partial<ClassifyRequest> = {}): Promise<ClassifyResult> {
+    return request<ClassifyResult>('POST', `/models/${encodeURIComponent(id)}/classify`, { body });
   },
 
   /** 已审 IR：不缓存，交给 parsePreviewIR 做浏览器端结构校验。 */
