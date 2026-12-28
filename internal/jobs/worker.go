@@ -141,8 +141,10 @@ func (q *Queue) runOne(ctx context.Context, owner string, job *domain.Job, fn fu
 
 	runErr := safeCall(jobCtx, job, fn)
 	// 超时是"这个输入太重/解码卡住"，不是暂态故障：归到 quota 类，**不**自动重排
-	// （重排只会把队头再堵一个上限周期）。父 ctx 未取消时才算超时——否则那是退出信号。
-	if q.jobTimeout > 0 && ctx.Err() == nil && errors.Is(runErr, context.DeadlineExceeded) {
+	// （重排只会把队头再堵一个上限周期）。必须以 jobCtx 自身超时为准：
+	// 既避免 handler 内部短超时（可重试）被误判为单作业上限，也避免 handler 吞掉
+	// DeadlineExceeded 包装链后漏判单作业上限。父 ctx 未取消时才算超时——否则那是退出信号。
+	if q.jobTimeout > 0 && ctx.Err() == nil && runErr != nil && errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
 		runErr = WithClass(&jobTimeoutError{limit: q.jobTimeout}, domain.ErrorQuota)
 	}
 
@@ -229,8 +231,13 @@ func (q *Queue) heartbeat(ctx context.Context, owner string, id domain.JobID, ca
 				// 旧租约不得完成任务：立刻中止本次执行。
 				lost.Store(true)
 				cancel()
+				return
 			}
-			return
+			if ctx.Err() != nil {
+				return
+			}
+			// 存储层暂态故障（如锁等待或瞬断）不终止心跳协程，留待下一拍继续尝试续租。
+			continue
 		}
 	}
 }

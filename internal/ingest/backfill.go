@@ -133,7 +133,7 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 	// 把"上一次尝试的数"带进下一次（实测写成外面时 Scanned 正好翻倍）。
 	var stats backfillStats
 	err := i.Store.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
-		var s backfillStats
+		s := backfillStats{keys: make(map[string]struct{})}
 		for _, src := range page {
 			// Limit 是"整次运行"的上限：本页已计入 res 的条数 + 本轮累计。
 			// 重跑时 s 归零、res 不变，判定仍等于真实的累计进度。
@@ -163,7 +163,7 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 				s.scanned++
 				if key != "" {
 					s.assigned++
-					keys[key] = struct{}{}
+					s.keys[key] = struct{}{}
 				} else {
 					s.detached++
 				}
@@ -181,7 +181,7 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 			s.scanned++
 			if key != "" {
 				s.assigned++
-				keys[key] = struct{}{}
+				s.keys[key] = struct{}{}
 			} else {
 				s.detached++
 			}
@@ -202,6 +202,9 @@ func (i *Ingester) backfillPage(ctx context.Context, opt BackfillOptions, page [
 	res.Detached += stats.detached
 	res.Skipped += stats.skipped
 	res.Failed += stats.failed
+	for k := range stats.keys {
+		keys[k] = struct{}{}
+	}
 	return nil
 }
 
@@ -254,4 +257,5 @@ func nextSources(all []domain.Source, cursor domain.SourceID, n int) []domain.So
 // 交付"这条语义，用一个值整体覆盖比 5 个变量各自赋值更难写错（见 backfillPage）。
 type backfillStats struct {
 	scanned, assigned, detached, skipped, failed int
+	keys                                         map[string]struct{}
 }

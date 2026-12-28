@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -606,4 +607,85 @@ func TestRunJobTimeoutZeroDisablesLimit(t *testing.T) {
 		return ok && j.State == domain.JobSucceeded
 	})
 	stopRun(t, cancel, done)
+}
+
+func TestHeartbeatRetriesAfterTransientRenewError(t *testing.T) {
+	store := newMemStore()
+	store.renewErrs = []error{errors.New("temporary lock wait")}
+	clock := newFakeClock()
+	q := newTestQueue(store, clock, &seqIDs{}).
+		WithLease(30 * time.Millisecond).
+		WithIdleInterval(time.Millisecond)
+
+	id, _, err := q.Enqueue(context.Background(), domain.Job{Kind: domain.JobScanRoot, DedupeKey: "hb-transient"})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	cancel, done := startRun(t, q, "owner-a", func(ctx context.Context, j *domain.Job) error {
+		close(entered)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	<-entered
+	waitFor(t, 3*time.Second, "heartbeat recovers after transient error", func() bool {
+		renew, _ := store.stats()
+		return renew >= 1 && store.renewTries() >= 2
+	})
+	close(release)
+	waitFor(t, 2*time.Second, "job succeeded", func() bool {
+		j, ok := store.job(id)
+		return ok && j.State == domain.JobSucceeded
+	})
+	stopRun(t, cancel, done)
+}
+
+func TestRunInnerTransientDeadlineDoesNotTriggerJobTimeout(t *testing.T) {
+	store := newMemStore()
+	q := newTestQueue(store, newFakeClock(), &seqIDs{}).
+		WithLease(2 * time.Second).
+		WithIdleInterval(time.Millisecond).
+		WithJobTimeout(5 * time.Second)
+
+	id, _, err := q.Enqueue(context.Background(), domain.Job{Kind: domain.JobIngestSource, DedupeKey: "inner-deadline"})
+	if err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	rec := &recorder{}
+	cancel, done := startRun(t, q, "owner-a", func(ctx context.Context, j *domain.Job) error {
+		if rec.add(j) == 1 {
+			// handler 内部子调用的短超时（并非单作业上限触发），应按暂态错误正常重试。
+			return WithClass(context.DeadlineExceeded, domain.ErrorTransient)
+		}
+		return nil
+	})
+	waitFor(t, 3*time.Second, "job succeeded on retry", func() bool {
+		j, ok := store.job(id)
+		return ok && j.State == domain.JobSucceeded
+	})
+	stopRun(t, cancel, done)
+
+	job, _ := store.job(id)
+	if job.Attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", job.Attempts)
+	}
+}
+
+func TestTruncatePreservesValidUTF8(t *testing.T) {
+	longCN := strings.Repeat("中文错误日志", 100)
+	got := truncate(longCN, maxLastError)
+	if len(got) > maxLastError {
+		t.Fatalf("len(got) = %d, want <= %d", len(got), maxLastError)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncate produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "…(truncated)") {
+		t.Fatalf("missing truncated suffix: %q", got)
+	}
 }

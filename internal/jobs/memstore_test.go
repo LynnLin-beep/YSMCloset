@@ -22,6 +22,7 @@ type memStore struct {
 	renewAttempts int
 	requeueCalls  int
 	claimErr      error
+	renewErrs     []error
 }
 
 func newMemStore() *memStore {
@@ -146,6 +147,13 @@ func (r *memJobRepo) Renew(ctx context.Context, id domain.JobID, owner string, n
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.renewAttempts++
+	if len(s.renewErrs) > 0 {
+		err := s.renewErrs[0]
+		s.renewErrs = s.renewErrs[1:]
+		if err != nil {
+			return err
+		}
+	}
 	j, ok := s.jobs[id]
 	if !ok || j.State != domain.JobRunning || j.LeaseOwner != owner {
 		return domain.ErrPreconditionFailed

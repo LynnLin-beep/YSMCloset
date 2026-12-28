@@ -115,6 +115,9 @@ func (i *Ingester) ingestSource(ctx context.Context, sourceID domain.SourceID) e
 		}
 	}
 	decode := i.decodeSource(ctx, src, snap, trusted)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// 备注预填（设计稿 §7）：只在新模型上做。读不到清单就留空——不编造。
 	// 只在新建时写还有一层原因：ModelRepo 没有读 notes 的端口（domain.Model 不带该字段），
@@ -359,7 +362,11 @@ func (i *Ingester) decodeSource(ctx context.Context, src *domain.Source, snap fo
 		res, err = i.Registry.Decode(ctx, snap, formats.Limits{})
 	}
 	if err != nil {
-		// 解码失败不等于来源损坏：保留 probe 结果与诊断，按 only-index 登记。
+		if ctx.Err() != nil {
+			return out
+		}
+		// 解码失败不等于来源损坏：保留已有诊断与 probe 结果，按 only-index 登记。
+		out.diags = append(out.diags, res.Diagnostics...)
 		out.diags = append(out.diags, domain.Diagnostic{Code: "DECODE_FAILED", Message: err.Error()})
 		out.match = res.Match
 		if out.match.Family == "" {

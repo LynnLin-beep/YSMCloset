@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ysm-model-manager/ymm/internal/app"
 	"github.com/ysm-model-manager/ymm/internal/domain"
@@ -226,15 +227,18 @@ func ClassOf(err error) domain.ErrorClass {
 	return ""
 }
 
-// truncate 按字节截断错误文本（避免写入无界诊断）。
+// truncate 在 UTF-8 字符边界上按字节上限截断错误文本（避免写入无界诊断或破坏多字节字符）。
 func truncate(s string, limit int) string {
 	if len(s) <= limit {
 		return s
 	}
 	const suffix = "…(truncated)"
 	cut := limit - len(suffix)
-	if cut < 0 {
-		cut = 0
+	if cut <= 0 {
+		return suffix
+	}
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
 	}
 	return s[:cut] + suffix
 }
