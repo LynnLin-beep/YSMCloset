@@ -88,3 +88,13 @@ func TestMsgPackageTooManyEntriesIsDedicated(t *testing.T) {
 		t.Fatalf("msgPackageTooManyEntries = %q，不应提到 size limit", msgPackageTooManyEntries)
 	}
 }
+
+func TestContentDispositionSanitizesPathSeparators(t *testing.T) {
+	got := contentDisposition("../dir/model\\v1.ysm")
+	if strings.Contains(got, `filename="../`) || strings.Contains(got, `filename=".._dir/model`) {
+		t.Fatalf("contentDisposition kept path separator in filename: %q", got)
+	}
+	if !strings.Contains(got, `filename=".._dir_model_v1.ysm"`) {
+		t.Fatalf("unexpected fallback filename: %q", got)
+	}
+}

@@ -181,6 +181,7 @@ func (p *Publisher) publish(ctx context.Context, revisions RevisionStore, artifa
 	if err := os.MkdirAll(filepath.Dir(finalDir), 0o700); err != nil {
 		return fmt.Errorf("preview: create artifact root: %w", err)
 	}
+	var retiredOld string
 	if _, statErr := os.Stat(finalDir); statErr == nil {
 		// 同版本重发：先把旧目录挪进回收区，避免半覆盖。
 		trash := filepath.Join(p.root, ".trash")
@@ -191,12 +192,19 @@ func (p *Publisher) publish(ctx context.Context, revisions RevisionStore, artifa
 		if err := os.Rename(finalDir, old); err != nil {
 			return fmt.Errorf("preview: retire previous artifacts: %w", err)
 		}
-		defer os.RemoveAll(old)
+		retiredOld = old
 	}
 	if err := os.Rename(tmpDir, finalDir); err != nil {
+		if retiredOld != "" {
+			// 新目录原子替换失败：尽力恢复旧目录，不让原有有效预览被误删。
+			_ = os.Rename(retiredOld, finalDir)
+		}
 		return fmt.Errorf("preview: atomic rename staging: %w", err)
 	}
 	committed = true
+	if retiredOld != "" {
+		defer os.RemoveAll(retiredOld)
+	}
 
 	// 5) 事务内登记：重读代次 + 登记产物 + SetCapability。
 	now := p.clock.Now()
@@ -369,7 +377,7 @@ func writeArtifactFile(dir, rel string, src io.Reader, size int64, wantSHA strin
 	if err := f.Close(); err != nil {
 		return "", fmt.Errorf("preview: close artifact: %w", err)
 	}
-	if size > 0 && written != size {
+	if size >= 0 && written != size {
 		return "", domain.NewValidation(domain.FieldError{
 			Field: CodeBundleMismatch, Reason: "artifact byte length disagrees with the declared size",
 		})

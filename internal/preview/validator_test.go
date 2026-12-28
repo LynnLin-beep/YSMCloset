@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ysm-model-manager/ymm/internal/domain"
 )
@@ -260,5 +261,30 @@ func TestValidateErrorIsDomainValidation(t *testing.T) {
 	var ve *domain.ValidationError
 	if !errors.As(err, &ve) || len(ve.Fields) == 0 {
 		t.Fatalf("error = %v, want field-level details", err)
+	}
+}
+
+func TestValidateRejectsTrailingClosingToken(t *testing.T) {
+	raw, err := json.Marshal(validIR())
+	if err != nil {
+		t.Fatalf("marshal valid IR: %v", err)
+	}
+	for _, suffix := range []string{" ]", " }", " {}"} {
+		diags, err := NewValidator().Validate(append(append([]byte(nil), raw...), suffix...))
+		requireCode(t, diags, err, CodeSchemaInvalid)
+	}
+}
+
+func TestTruncatePreservesValidUTF8(t *testing.T) {
+	got := truncate("中文报错信息很长很长", 7)
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("missing ellipsis: %q", got)
+	}
+	for i := 0; i < len(got); {
+		r, sz := utf8.DecodeRuneInString(got[i:])
+		if r == utf8.RuneError && sz == 1 {
+			t.Fatalf("truncate produced invalid UTF-8: %q", got)
+		}
+		i += sz
 	}
 }

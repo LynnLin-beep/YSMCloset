@@ -167,6 +167,10 @@ func (s *server) decodeBody(w http.ResponseWriter, r *http.Request, dst any) err
 		return domain.NewValidation(domain.FieldError{Field: "body", Reason: "INVALID"})
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return errPayloadTooLarge
+		}
 		return domain.NewValidation(domain.FieldError{Field: "body", Reason: "MULTIPLE_VALUES"})
 	}
 	return nil

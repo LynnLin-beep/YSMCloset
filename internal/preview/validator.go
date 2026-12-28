@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
@@ -165,7 +167,8 @@ func parseJSONDocument(raw []byte) (any, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return nil, err
 	}
-	if dec.More() {
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("trailing data after the IR document")
 	}
 	return doc, nil
@@ -273,19 +276,22 @@ func checkSemantics(ir *IR, f *findingSet) {
 	}
 
 	// 骨骼拓扑：父必须存在，且不能成环。
+	parentOf := make(map[string]string, len(ir.Scene.Skeletons))
 	for _, s := range ir.Scene.Skeletons {
-		if s.ParentID == nil {
-			continue
+		if s.ParentID != nil && *s.ParentID != "" {
+			parentOf[s.ID] = *s.ParentID
 		}
-		parent := *s.ParentID
-		if parent == "" {
+	}
+	for _, s := range ir.Scene.Skeletons {
+		parent, hasParent := parentOf[s.ID]
+		if !hasParent {
 			continue
 		}
 		if !boneIDs[parent] {
 			f.add(CodeMissingParent, "skeleton:"+s.ID, "parent skeleton is not declared")
 			continue
 		}
-		if hasCycle(ir.Scene.Skeletons, s.ID) {
+		if hasCycle(parentOf, s.ID, len(ir.Scene.Skeletons)) {
 			f.add(CodeBoneCycle, "skeleton:"+s.ID, "skeleton parent chain forms a cycle")
 		}
 	}
@@ -369,16 +375,10 @@ func checkSemantics(ir *IR, f *findingSet) {
 }
 
 // hasCycle 从 id 出发沿 parentId 上行，若回到已见节点即成环。
-func hasCycle(skeletons []Skeleton, id string) bool {
-	parent := make(map[string]string, len(skeletons))
-	for _, s := range skeletons {
-		if s.ParentID != nil {
-			parent[s.ID] = *s.ParentID
-		}
-	}
+func hasCycle(parent map[string]string, id string, maxSteps int) bool {
 	seen := map[string]bool{id: true}
 	cur := id
-	for i := 0; i <= len(skeletons); i++ {
+	for i := 0; i <= maxSteps; i++ {
 		next, ok := parent[cur]
 		if !ok || next == "" {
 			return false
@@ -396,5 +396,12 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	if n <= 0 {
+		return "…"
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }
