@@ -84,6 +84,11 @@ func ConfigFromEnv() Config {
 			cfg.MinConfidence = v
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv("YMM_AI_MAX_IMAGE_BYTES")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 16*1024 && v <= 4*1024*1024 {
+			cfg.MaxImageBytes = v
+		}
+	}
 	return cfg.WithDefaults()
 }
 

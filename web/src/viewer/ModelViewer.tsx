@@ -84,8 +84,8 @@ export function ModelViewer({ modelId, revisionId, channel = 'library' }: ModelV
           : api.getPreview(modelId, revisionId, controller.signal);
       const fetcher = (resourceId: string) =>
         channel === 'review'
-          ? api.fetchReviewResource(revisionId, resourceId)
-          : api.fetchResource(modelId, revisionId, resourceId);
+          ? api.fetchReviewResource(revisionId, resourceId, controller.signal)
+          : api.fetchResource(modelId, revisionId, resourceId, controller.signal);
 
       const ir = await loadIR;
       await viewer.load(ir, fetcher);

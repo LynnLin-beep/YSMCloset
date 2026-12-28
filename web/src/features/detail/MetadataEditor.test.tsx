@@ -153,7 +153,9 @@ describe('MetadataEditor', () => {
     renderEditor({}, 'editor');
     fireEvent.click(screen.getByRole('button', { name: 'AI 智能分类' }));
 
-    await waitFor(() => expect(mocks.classifyModel).toHaveBeenCalledWith('mdl-1', { apply: false }));
+    await waitFor(() =>
+      expect(mocks.classifyModel).toHaveBeenCalledWith('mdl-1', { apply: false }, expect.any(AbortSignal)),
+    );
     expect(await screen.findByText(/置信度 92%/)).toBeTruthy();
     expect(screen.getByText(/多模态贴图/)).toBeTruthy();
 

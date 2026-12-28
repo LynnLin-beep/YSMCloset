@@ -57,17 +57,29 @@ export function MetadataEditor({
   const [classifying, setClassifying] = useState(false);
   const [aiResult, setAiResult] = useState<ClassifyResult | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const classifyAbortRef = useRef<AbortController | null>(null);
+
+  // 组件卸载时中止在途的 AI 分类请求，避免导航离开后继续挂着长连接。
+  useEffect(() => {
+    return () => {
+      classifyAbortRef.current?.abort();
+      classifyAbortRef.current = null;
+    };
+  }, []);
 
   // 详情换了（切版本/刷新）就重置草稿：把上一个版本的编辑内容挂到新版本上是错的。
   const draftFor = useRef(detail.id);
   useEffect(() => {
     if (draftFor.current !== detail.id) {
       draftFor.current = detail.id;
+      classifyAbortRef.current?.abort();
+      classifyAbortRef.current = null;
       setDraft(emptyDraft(detail));
       setError(null);
       setNotice(null);
       setPrefix('');
       setSuggestions([]);
+      setClassifying(false);
       setAiResult(null);
       setAiError(null);
     }
@@ -155,6 +167,10 @@ export function MetadataEditor({
       return;
     }
     const targetId = detail.id;
+    classifyAbortRef.current?.abort();
+    const controller = new AbortController();
+    classifyAbortRef.current = controller;
+
     setClassifying(true);
     setAiError(null);
     setNotice(null);
@@ -164,15 +180,16 @@ export function MetadataEditor({
         applyWithCreate
           ? { apply: true, allowCreateTags: true, minConfidence: 0.01 }
           : { apply: false },
+        controller.signal,
       )
       .then(async (res) => {
-        if (draftFor.current !== targetId) {
+        if (controller.signal.aborted || draftFor.current !== targetId) {
           return;
         }
         setAiResult(res);
         if (res.applied) {
-          const fresh = await api.getModel(targetId);
-          if (draftFor.current === targetId) {
+          const fresh = await api.getModel(targetId, controller.signal);
+          if (!controller.signal.aborted && draftFor.current === targetId) {
             onSaved(mergeMetadataResult(detail, fresh));
             setDraft(emptyDraft(fresh));
             setNotice(`已应用 ${res.appliedTags.length} 个 AI 分类标签`);
@@ -180,7 +197,7 @@ export function MetadataEditor({
         }
       })
       .catch((cause: unknown) => {
-        if (draftFor.current !== targetId) {
+        if (controller.signal.aborted || draftFor.current !== targetId) {
           return;
         }
         if (cause instanceof ApiError && cause.status === 401) {
@@ -199,7 +216,10 @@ export function MetadataEditor({
         setAiError(describeError(cause));
       })
       .finally(() => {
-        if (draftFor.current === targetId) {
+        if (classifyAbortRef.current === controller) {
+          classifyAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && draftFor.current === targetId) {
           setClassifying(false);
         }
       });

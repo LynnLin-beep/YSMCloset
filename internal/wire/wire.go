@@ -124,6 +124,7 @@ type ClassifyJobPayload struct {
 	Apply           bool           `json:"apply"`
 	AllowCreateTags bool           `json:"allowCreateTags"`
 	MinConfidence   float64        `json:"minConfidence,omitempty"`
+	UseVision       *bool          `json:"useVision,omitempty"`
 }
 
 // AIConfig 返回生效的 AI 分类器配置（供 serve、classify、mcp 与 doctor 共享唯一真源）。
@@ -566,6 +567,7 @@ func (r *Runtime) handleClassifyJob(ctx context.Context, job *domain.Job) error 
 		Apply:           payload.Apply,
 		AllowCreateTags: payload.AllowCreateTags,
 		MinConfidence:   payload.MinConfidence,
+		UseVision:       payload.UseVision,
 	})
 	if err != nil {
 		// 上游 408/429/5xx、网络抖动或并发 CAS 冲突标记为暂态，交由 jobs.Queue 按退避策略重排。
@@ -578,6 +580,7 @@ func (r *Runtime) handleClassifyJob(ctx context.Context, job *domain.Job) error 
 		"job", job.ID,
 		"modelId", res.ModelID,
 		"confidence", res.Confidence,
+		"usedVision", res.UsedVision,
 		"applied", res.Applied,
 		"appliedTags", len(res.AppliedTags),
 		"skippedReason", res.SkippedReason)

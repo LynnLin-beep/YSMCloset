@@ -361,3 +361,14 @@ func TestClassifyVisionMultimodalAndFallback(t *testing.T) {
 		t.Fatalf("expected text-only string content when no preview images available")
 	}
 }
+
+func TestDecodeMessageContentArrayAndString(t *testing.T) {
+	gotStr, err := decodeMessageContent(json.RawMessage(`"{\"tags\":[],\"confidence\":0.8}"`))
+	if err != nil || !strings.Contains(gotStr, "0.8") {
+		t.Fatalf("string content decode failed: %q, %v", gotStr, err)
+	}
+	gotArr, err := decodeMessageContent(json.RawMessage(`[{"type":"text","text":"{\"tags\":[]"},{"type":"text","text":",\"confidence\":0.9}"}]`))
+	if err != nil || !strings.Contains(gotArr, "0.9") {
+		t.Fatalf("array content decode failed: %q, %v", gotArr, err)
+	}
+}

@@ -81,11 +81,19 @@ func runClassify(args []string) error {
 	apply := fs.Bool("apply", false, "实际写入标签（默认仅预演输出建议）")
 	allowCreate := fs.Bool("allow-create-tags", false, "允许管理员自动创建 AI 建议的新标签（严禁创建 rating）")
 	minConf := fs.Float64("min-confidence", 0, "自动落库的最低置信度（0-1，默认取 YMM_AI_MIN_CONFIDENCE 或 0.75）")
+	vision := fs.Bool("vision", false, "启用多模态预览贴图视觉分类（显式指定时覆盖 YMM_AI_VISION）")
 	enqueue := fs.Bool("enqueue", false, "不直接调用 AI，改为入队持久作业交给 ymm serve 异步消费")
 	asJSON := fs.Bool("json", false, "以 JSON 输出结果")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var useVision *bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "vision" {
+			v := *vision
+			useVision = &v
+		}
+	})
 
 	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
@@ -97,7 +105,8 @@ func runClassify(args []string) error {
 	}
 	defer rt.DB.Close()
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	p, err := resolveEditorOrAdminPrincipal(ctx, rt.DB, *as)
 	if err != nil {
 		return err
@@ -138,6 +147,7 @@ func runClassify(args []string) error {
 				Apply:           effectiveApply,
 				AllowCreateTags: effectiveAllowCreate,
 				MinConfidence:   effectiveMinConf,
+				UseVision:       useVision,
 			})
 			if err != nil {
 				return err
@@ -177,6 +187,7 @@ func runClassify(args []string) error {
 			Apply:           effectiveApply,
 			AllowCreateTags: effectiveAllowCreate,
 			MinConfidence:   effectiveMinConf,
+			UseVision:       useVision,
 		})
 		if err != nil {
 			return fmt.Errorf("classify %s: %w", id, err)
@@ -194,6 +205,9 @@ func runClassify(args []string) error {
 			status = fmt.Sprintf("applied(%d)", len(res.AppliedTags))
 		} else if res.SkippedReason != "" {
 			status = "skipped:" + res.SkippedReason
+		}
+		if res.UsedVision {
+			status += ",vision"
 		}
 		fmt.Printf("%-14s %-32s conf=%.2f matched=%d new=%d [%s]\n",
 			res.ModelID, res.DisplayName, res.Confidence, len(res.MatchedTags), len(res.SuggestedNewTags), status)

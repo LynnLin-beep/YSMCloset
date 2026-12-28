@@ -297,8 +297,11 @@ export const api = {
     return request<BulkTagResult>('POST', '/models/bulk-tag', { body });
   },
 
-  async classifyModel(id: string, body: Partial<ClassifyRequest> = {}): Promise<ClassifyResult> {
-    return request<ClassifyResult>('POST', `/models/${encodeURIComponent(id)}/classify`, { body });
+  async classifyModel(id: string, body: Partial<ClassifyRequest> = {}, signal?: AbortSignal): Promise<ClassifyResult> {
+    return request<ClassifyResult>('POST', `/models/${encodeURIComponent(id)}/classify`, {
+      body,
+      ...(signal ? { signal } : {}),
+    });
   },
 
   /** 已审 IR：不缓存，交给 parsePreviewIR 做浏览器端结构校验。 */
@@ -336,8 +339,8 @@ export const api = {
   },
 
   /** 按资源 ID 取二进制（同源、类型白名单由服务端保证）。 */
-  async fetchResource(modelId: string, revisionId: string, resourceId: string): Promise<Blob> {
-    return fetchBlob(api.resourceUrl(modelId, revisionId, resourceId));
+  async fetchResource(modelId: string, revisionId: string, resourceId: string, signal?: AbortSignal): Promise<Blob> {
+    return fetchBlob(api.resourceUrl(modelId, revisionId, resourceId), signal);
   },
 
   /**
@@ -346,8 +349,8 @@ export const api = {
    * 为什么不能复用 fetchResource：审核路由的路径里**没有** modelId（避免被用来枚举模型），
    * 权限判定是"管理员 + 该模型受限标签的组要求"，服务端已实现并有验收覆盖。
    */
-  async fetchReviewResource(revisionId: string, resourceId: string): Promise<Blob> {
-    return fetchBlob(api.reviewResourceUrl(revisionId, resourceId));
+  async fetchReviewResource(revisionId: string, resourceId: string, signal?: AbortSignal): Promise<Blob> {
+    return fetchBlob(api.reviewResourceUrl(revisionId, resourceId), signal);
   },
 
   /**
@@ -540,12 +543,13 @@ export function policyETag(tagId: string, version: number): string {
 }
 
 // fetchBlob 取同源二进制（预览资源）。两条资源路由共用同一套失败语义与 Accept 头。
-async function fetchBlob(url: string): Promise<Blob> {
+async function fetchBlob(url: string, signal?: AbortSignal): Promise<Blob> {
   const response = await fetch(url, {
     credentials: 'same-origin',
     cache: 'no-store',
     redirect: 'error',
     headers: { Accept: 'image/png, image/jpeg' },
+    ...(signal ? { signal } : {}),
   });
   if (!response.ok) {
     throw new ApiError(response.status, `HTTP_${response.status}`, '资源不可用');

@@ -502,8 +502,8 @@ func runDoctor(args []string) error {
 	}
 
 	if aiCfg := wire.AIConfig(); aiCfg.Enabled() {
-		report["aiClassifier"] = fmt.Sprintf("enabled model=%s minConfidence=%.2f allowCreateTags=%t (YMM_AI_BASE_URL/YMM_AI_MODEL)",
-			aiCfg.Model, aiCfg.MinConfidence, aiCfg.AllowCreateTags)
+		report["aiClassifier"] = fmt.Sprintf("enabled model=%s minConfidence=%.2f vision=%t autoApply=%t allowCreateTags=%t (YMM_AI_BASE_URL/YMM_AI_MODEL)",
+			aiCfg.Model, aiCfg.MinConfidence, aiCfg.Vision, aiCfg.AutoApply, aiCfg.AllowCreateTags)
 	} else {
 		report["aiClassifier"] = "disabled (未配置 YMM_AI_BASE_URL / YMM_AI_MODEL)"
 	}

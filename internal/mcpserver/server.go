@@ -416,6 +416,7 @@ func (s *Server) toolClassifyModel(ctx context.Context, raw json.RawMessage) (an
 		Apply           bool           `json:"apply"`
 		AllowCreateTags bool           `json:"allowCreateTags"`
 		MinConfidence   float64        `json:"minConfidence"`
+		UseVision       *bool          `json:"useVision"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, err
@@ -427,6 +428,7 @@ func (s *Server) toolClassifyModel(ctx context.Context, raw json.RawMessage) (an
 		Apply:           args.Apply,
 		AllowCreateTags: args.AllowCreateTags,
 		MinConfidence:   args.MinConfidence,
+		UseVision:       args.UseVision,
 	})
 }
 
@@ -530,6 +532,7 @@ func toolDefinitions() []toolDefinition {
 					"apply":           map[string]any{"type": "boolean", "description": "Set true to apply tags meeting minConfidence"},
 					"allowCreateTags": map[string]any{"type": "boolean", "description": "Allow admin to create suggested new tags"},
 					"minConfidence":   map[string]any{"type": "number", "description": "Minimum confidence threshold (0.0-1.0)"},
+					"useVision":       map[string]any{"type": "boolean", "description": "Override multimodal texture vision for this call (defaults to YMM_AI_VISION)"},
 				},
 			},
 		},

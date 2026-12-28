@@ -173,7 +173,7 @@ func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*Ra
 	var chatResp struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -184,12 +184,51 @@ func (c *OpenAIClient) Classify(ctx context.Context, prompt ClassifyPrompt) (*Ra
 		return nil, fmt.Errorf("classifier: empty choices from upstream")
 	}
 
-	content := extractJSON(chatResp.Choices[0].Message.Content)
+	rawContent, err := decodeMessageContent(chatResp.Choices[0].Message.Content)
+	if err != nil {
+		return nil, fmt.Errorf("classifier: decode message content: %w", err)
+	}
+	content := extractJSON(rawContent)
 	var out RawClassification
 	if err := json.Unmarshal([]byte(content), &out); err != nil {
 		return nil, fmt.Errorf("classifier: decode classification JSON: %w", err)
 	}
 	return &out, nil
+}
+
+// decodeMessageContent 兼容 OpenAI 字符串 content 与部分代理返回的多模态分片数组 content。
+func decodeMessageContent(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", errors.New("empty content")
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", err
+		}
+		return s, nil
+	}
+	if trimmed[0] == '[' {
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return "", err
+		}
+		var sb strings.Builder
+		for _, part := range parts {
+			if part.Text != "" {
+				sb.WriteString(part.Text)
+			}
+		}
+		if sb.Len() == 0 {
+			return "", errors.New("no text parts in content array")
+		}
+		return sb.String(), nil
+	}
+	return "", fmt.Errorf("unexpected content JSON token %q", trimmed[0])
 }
 
 // extractJSON 兼容本地/推理模型输出：清理 <think>...</think>、```json 围栏及外围说明文本。
