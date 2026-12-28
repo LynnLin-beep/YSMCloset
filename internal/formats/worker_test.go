@@ -158,3 +158,23 @@ func TestDecodeResponseRejectsUnknownStatus(t *testing.T) {
 		t.Fatal("DecodeResponse(unknown status) = nil error")
 	}
 }
+
+func TestLimitedBufferAndUTF8Truncate(t *testing.T) {
+	stderrBuf := &limitedBuffer{limit: 4, failOnOverflow: false}
+	if n, err := stderrBuf.Write([]byte("12345678")); err != nil || n != 8 {
+		t.Fatalf("stderr limitedBuffer should discard overflow without error, got n=%d err=%v", n, err)
+	}
+	if !stderrBuf.Overflowed() || string(stderrBuf.Bytes()) != "1234" {
+		t.Fatalf("stderr limitedBuffer state unexpected: overflow=%v bytes=%q", stderrBuf.Overflowed(), stderrBuf.Bytes())
+	}
+
+	stdoutBuf := &limitedBuffer{limit: 4, failOnOverflow: true}
+	if _, err := stdoutBuf.Write([]byte("12345678")); err == nil {
+		t.Fatal("stdout limitedBuffer should return errStreamLimit on overflow")
+	}
+
+	got := truncate("中文模型诊断消息", 3)
+	if got != "中文模…" {
+		t.Fatalf("truncate UTF-8 = %q, want %q", got, "中文模…")
+	}
+}

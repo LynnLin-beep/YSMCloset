@@ -326,6 +326,33 @@ func TestContainerReadRejectsUnknownEntry(t *testing.T) {
 	}
 }
 
+func TestOpenZipExcludesEntriesOutsideDetectedRoot(t *testing.T) {
+	geom := readFile(t, path.Join(fixtureAlpha, "geometry.json"))
+	p := makeZip(t, []zipEntry{
+		{name: "usagi/geometry.json", body: geom},
+		{name: "usagi/texture.png", body: []byte("png")},
+		{name: "__MACOSX/._texture.png", body: []byte("appledouble")},
+		{name: "README.txt", body: []byte("top-level readme")},
+	})
+	c, err := OpenSnapshot(context.Background(), SourceSnapshot{Path: p, Kind: domain.FileZip}, DefaultLimits())
+	if err != nil {
+		t.Fatalf("OpenSnapshot: %v", err)
+	}
+	defer c.Close()
+	if c.Root() != "usagi" {
+		t.Fatalf("Root() = %q, want usagi", c.Root())
+	}
+	entries := c.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("len(Entries) = %d (%v), want 2 (entries outside root must be excluded)", len(entries), entryPaths(c))
+	}
+	for _, e := range entries {
+		if _, err := c.Read(context.Background(), e.RelPath, 1024*1024); err != nil {
+			t.Fatalf("listed entry %q failed to Read: %v", e.RelPath, err)
+		}
+	}
+}
+
 func itoa(i int) string {
 	if i == 0 {
 		return "0"

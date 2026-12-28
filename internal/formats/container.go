@@ -224,7 +224,7 @@ func (c *container) resolve(abs string) string {
 		return abs
 	}
 	rel, err := filepath.Rel(c.base, abs)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return filepath.Join(c.base, filepath.Base(abs))
 	}
 	return abs
@@ -319,6 +319,9 @@ func openDirContainer(ctx context.Context, dir string, lim Limits) (Container, e
 	}
 	c.root = root
 	for _, rel := range rels {
+		if root != "" && !strings.HasPrefix(rel, root+"/") {
+			continue
+		}
 		inner := stripRoot(root, rel)
 		c.entries = append(c.entries, Entry{RelPath: inner, SizeBytes: c.files[rel].size})
 	}
@@ -408,6 +411,9 @@ func openZipContainer(ctx context.Context, p string, lim Limits) (Container, err
 	}
 	c.root = root
 	for _, rel := range rels {
+		if root != "" && !strings.HasPrefix(rel, root+"/") {
+			continue
+		}
 		c.entries = append(c.entries, Entry{RelPath: stripRoot(root, rel), SizeBytes: c.files[rel].size})
 	}
 	c.files = reindex(c.files, root)

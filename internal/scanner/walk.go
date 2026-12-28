@@ -99,6 +99,7 @@ type walker struct {
 func (w *walker) walk() inventory {
 	w.inv = inventory{complete: true}
 	w.descendants = map[string][]dirEntry{}
+	pkgIdx := map[string]int{}
 
 	queue := []dirJob{{rel: ".", depth: 0}}
 	for len(queue) > 0 {
@@ -124,6 +125,7 @@ func (w *walker) walk() inventory {
 				cand.size = fi.Size()
 				cand.mtimeNS = fi.ModTime().UnixNano()
 			}
+			pkgIdx[job.rel] = len(w.inv.candidates)
 			w.inv.candidates = append(w.inv.candidates, cand)
 		}
 
@@ -169,11 +171,8 @@ func (w *walker) walk() inventory {
 	// 目录摘要只哈希已收集的条目描述，代价很低，因此两种模式都计算：
 	// 否则快速模式会漏检包目录内部的深层变化（子文件改动不改变父目录 mtime）。
 	for pkgRel, entries := range w.descendants {
-		for i := range w.inv.candidates {
-			if w.inv.candidates[i].relPath == pkgRel {
-				w.inv.candidates[i].digest = digestEntries(entries)
-				break
-			}
+		if idx, ok := pkgIdx[pkgRel]; ok {
+			w.inv.candidates[idx].digest = digestEntries(entries)
 		}
 	}
 

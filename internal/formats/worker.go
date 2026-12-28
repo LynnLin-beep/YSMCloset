@@ -178,8 +178,9 @@ func (p *ProcessRunner) Run(ctx context.Context, requestJSON []byte) ([]byte, []
 	if maxStderr <= 0 {
 		maxStderr = 64 << 10
 	}
-	outBuf := &limitedBuffer{limit: maxStdout}
-	errBuf := &limitedBuffer{limit: maxStderr}
+	outBuf := &limitedBuffer{limit: maxStdout, failOnOverflow: true}
+	// stderr 仅用于诊断日志：超上限后截断丢弃但返回 nil，避免冗长日志把成功的解码变成 WORKER_EXIT。
+	errBuf := &limitedBuffer{limit: maxStderr, failOnOverflow: false}
 	cmd.Stdout = outBuf
 	cmd.Stderr = errBuf
 
@@ -225,11 +226,14 @@ func (p *ProcessRunner) Run(ctx context.Context, requestJSON []byte) ([]byte, []
 }
 
 // limitedBuffer 收集最多 limit 字节，超出部分丢弃并置溢出标记。
+// failOnOverflow 为 true 时返回 errStreamLimit 中止上游写入（用于 stdout 协议载荷）；
+// 为 false 时静默丢弃并返回 nil（用于 stderr 诊断日志，避免打断正常子进程退出）。
 type limitedBuffer struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	limit    int64
-	overflow bool
+	mu             sync.Mutex
+	buf            bytes.Buffer
+	limit          int64
+	failOnOverflow bool
+	overflow       bool
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
@@ -238,12 +242,18 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	remaining := b.limit - int64(b.buf.Len())
 	if remaining <= 0 {
 		b.overflow = true
-		return len(p), errStreamLimit
+		if b.failOnOverflow {
+			return len(p), errStreamLimit
+		}
+		return len(p), nil
 	}
 	if int64(len(p)) > remaining {
 		b.buf.Write(p[:remaining])
 		b.overflow = true
-		return len(p), errStreamLimit
+		if b.failOnOverflow {
+			return len(p), errStreamLimit
+		}
+		return len(p), nil
 	}
 	b.buf.Write(p)
 	return len(p), nil
@@ -357,10 +367,11 @@ func sanitizeCapabilities(c domain.CapabilitySet) domain.CapabilitySet {
 	}
 }
 
-// truncate 把过长字符串裁到 n 字节，避免诊断污染日志。
+// truncate 把过长字符串按 UTF-8 字符数裁到 n，避免截断多字节中文或诊断污染日志。
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(runes[:n]) + "…"
 }
