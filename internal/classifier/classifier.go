@@ -8,9 +8,9 @@ import (
 	"math"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // Options 控制单次分类是否落库、置信度门槛、多模态视觉与是否允许建新标签。
@@ -36,7 +36,7 @@ type Result struct {
 	SkippedReason    string         `json:"skippedReason,omitempty"`
 }
 
-// Service 把 AI 推理与 YMM 的用例层衔接起来，严格遵守 ACL、乐观锁与非受控标签红线。
+// Service 把 AI 推理与 YSMCloset 的用例层衔接起来，严格遵守 ACL、乐观锁与非受控标签红线。
 type Service struct {
 	App      app.Service
 	Provider Provider
@@ -66,7 +66,7 @@ func (s *Service) ClassifyModel(ctx context.Context, p domain.Principal, modelID
 		return nil, errors.New("classifier: service not initialized")
 	}
 	if s.Provider == nil {
-		return nil, errors.New("classifier: AI provider not configured (set YMM_AI_BASE_URL and YMM_AI_MODEL)")
+		return nil, errors.New("classifier: AI provider not configured (set YSMCLOSET_AI_BASE_URL and YSMCLOSET_AI_MODEL)")
 	}
 	if !p.IsEditor() {
 		return nil, domain.ErrForbidden

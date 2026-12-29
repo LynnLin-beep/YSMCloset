@@ -1,4 +1,4 @@
-# YMM 性能基线报告（设计稿 §10）
+# YSMCloset 性能基线报告（设计稿 §10）
 
 状态：**实测报告**（不是目标复述）｜首版 2026-11-20，最后一次测量 **2026-12-02**
 
@@ -90,7 +90,7 @@
 
 ## 2. 数据规模（落库后的精确计数）
 
-生成方式是 `cmd/ymm-bench gen`：**经 `mariadb.Open` + `app.Tx` 仓储写入**，不走 HTTP，
+生成方式是 `cmd/ysmcloset-bench gen`：**经 `mariadb.Open` + `app.Tx` 仓储写入**，不走 HTTP，
 不绕过业务逻辑——词元索引、`catalog_epoch`、来源对账、发布指针全部由生产代码建立。
 
 | 表 | 行数 | 说明 |
@@ -467,23 +467,23 @@ scripts/perf-baseline.sh --skip-gen
 
 ```bash
 . scripts/env.sh && . scripts/ci-local-mariadb.sh
-go build -o .toolchain/tmp/ymm-bench ./cmd/ymm-bench
+go build -o .toolchain/tmp/ysmcloset-bench ./cmd/ysmcloset-bench
 
 # 1) 生成数据集（删库重建；固定 seed=42）
-.toolchain/tmp/ymm-bench gen -db ymm_bench -models 50000 -seed 42 -workers 1 -chunk 200
+.toolchain/tmp/ysmcloset-bench gen -db ysmcloset_bench -models 50000 -seed 42 -workers 1 -chunk 200
 
 # 2) 单并发
-.toolchain/tmp/ymm-bench run -db ymm_bench -concurrency 1 -iterations 100 -warmup 50
+.toolchain/tmp/ysmcloset-bench run -db ysmcloset_bench -concurrency 1 -iterations 100 -warmup 50
 
 # 3) 10 并发
-.toolchain/tmp/ymm-bench run -db ymm_bench -concurrency 10 -iterations 300 -warmup 0
+.toolchain/tmp/ysmcloset-bench run -db ysmcloset_bench -concurrency 10 -iterations 300 -warmup 0
 
 # 4) 慢查询的真实 SQL + EXPLAIN / ANALYZE（从 MariaDB slow_log 抓，不手写 SQL）
-.toolchain/tmp/ymm-bench explain -db ymm_bench
+.toolchain/tmp/ysmcloset-bench explain -db ysmcloset_bench
 
-# 5) 性能回归测试（Go test 形式，默认 2,000 模型；YMM_PERF_FULL=1 用 50,000）
+# 5) 性能回归测试（Go test 形式，默认 2,000 模型；YSMCLOSET_PERF_FULL=1 用 50,000）
 go test ./tests/perf/ -v
-YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 60m
+YSMCLOSET_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 60m
 ```
 
 产物（`scripts/perf-baseline.sh` 写到 `.data/perf/`）：
@@ -528,9 +528,9 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
   时延，不是单条列表 SQL 的时延；表里另给"分面项数"一列，用来确认两臂返回的分面规模一致
   （都是 295 项，说明快路径没有改变结果，只改变代价）。
 - **工具**：
-  - 默认（收敛）臂 = 仓库自带 `ymm-bench run -concurrency 1 -iterations N -warmup 10`（**权威数字**）。
-  - `grouped=false` 臂：`ymm-bench` 没有暴露这个开关，用同 seam、同 `perf.Summarize` 百分位的
-    临时程序测（已删除，调用链见 §11.7），并与默认臂的 `ymm-bench` 数字交叉对齐（§11.5 的偏差 ≤ 3%）。
+  - 默认（收敛）臂 = 仓库自带 `ysmcloset-bench run -concurrency 1 -iterations N -warmup 10`（**权威数字**）。
+  - `grouped=false` 臂：`ysmcloset-bench` 没有暴露这个开关，用同 seam、同 `perf.Summarize` 百分位的
+    临时程序测（已删除，调用链见 §11.7），并与默认臂的 `ysmcloset-bench` 数字交叉对齐（§11.5 的偏差 ≤ 3%）。
 - 2 vCPU 机器上 p95 尾部抖动明显（单次 50 样本可抖 2×），因此关键结论另用 **N=100** 复核；
   表中"重复"列是 3 次独立运行各自 p50 的原始值，取中位数使用。
 
@@ -543,15 +543,15 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 2. **有组库仍走收敛**，代价随可见集放大：2k 24.2 vs 13.2 ms（1.8×）、20k 215.4 vs 112.5 ms（1.9×）；
    p50 绝对差值 2k ≈ +11 ms、20k ≈ +103 ms。
 3. **p95 现状**：无组 2k 17.3 ms / 20k 122.2 ms；有组 2k 29.0 ms / **20k 228.8 ms**
-   （`ymm-bench` N=100）。20k 有组是全部档位里最接近 300 ms 预算的（最差 `page_1` 246.9 ms，
+   （`ysmcloset-bench` N=100）。20k 有组是全部档位里最接近 300 ms 预算的（最差 `page_1` 246.9 ms，
    余量约 18%），但**当前没有超标项**。
 
 ### 11.3 2,000 模型
 
-数据集：`ymm-bench gen -models 2000 -seed 42`。有组档把模型两两成组（2,000 模型 → 1,000 组，
+数据集：`ysmcloset-bench gen -models 2000 -seed 42`。有组档把模型两两成组（2,000 模型 → 1,000 组，
 每组 1.0/2.0 两个版本，SQL 见 §11.7）。
 
-**(a) 无组（`ymm_bench`）—— `ymm-bench`（权威，N=50，单次运行）**
+**(a) 无组（`ysmcloset_bench`）—— `ysmcloset-bench`（权威，N=50，单次运行）**
 
 | 用例 | p50 (ms) | p95 (ms) | p99 (ms) | ≤300ms |
 |---|---:|---:|---:|:--:|
@@ -570,7 +570,7 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 | `page_100` | 13.5 | 18.3 | 14.1 | 18.1 | 1.0× |
 | `kw_ascii_word` | 2.9 | 3.8 | 2.9 | 4.7 | 1.0× |
 
-**(b) 有组（`ymm_bench_g`，1,000 组 × 2 版本）—— `ymm-bench`（权威，N=50）**
+**(b) 有组（`ysmcloset_bench_g`，1,000 组 × 2 版本）—— `ysmcloset-bench`（权威，N=50）**
 
 | 用例 | p50 (ms) | p95 (ms) | p99 (ms) | ≤300ms |
 |---|---:|---:|---:|:--:|
@@ -591,7 +591,7 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 
 ### 11.4 20,000 模型
 
-**(a) 无组（`ymm_bench_20k`，刚升级未回填的形状）—— `ymm-bench`（权威）**
+**(a) 无组（`ysmcloset_bench_20k`，刚升级未回填的形状）—— `ysmcloset-bench`（权威）**
 
 | 用例 | p50 (ms) N=50 | p95 N=50 | p50 N=100 | p95 N=100 | ≤300ms |
 |---|---:|---:|---:|---:|:--:|
@@ -614,7 +614,7 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 | `page_100` | 113.4 | 122.9 | 112.7 | 124.0 | 1.0× |
 | `kw_ascii_word` | 8.6 | 10.7 | 8.6 | 11.5 | 1.0× |
 
-**(b) 有组（`ymm_bench_20k`，10,000 组 × 2 版本）—— `ymm-bench`（权威）**
+**(b) 有组（`ysmcloset_bench_20k`，10,000 组 × 2 版本）—— `ysmcloset-bench`（权威）**
 
 | 用例 | p50 (ms) N=50 | p95 N=50 | p50 N=100 | p95 N=100 | ≤300ms |
 |---|---:|---:|---:|---:|:--:|
@@ -635,9 +635,9 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 
 ### 11.5 交叉验证与两个"不可比"声明
 
-**(a) 两套工具在同一库上的一致性**（默认臂，同库同主机，`ymm-bench` N=50 vs 临时程序 N=50×3 中位）：
+**(a) 两套工具在同一库上的一致性**（默认臂，同库同主机，`ysmcloset-bench` N=50 vs 临时程序 N=50×3 中位）：
 
-| 库 | 用例 | `ymm-bench` p50 / p95 | 临时程序 p50 / p95 |
+| 库 | 用例 | `ysmcloset-bench` p50 / p95 | 临时程序 p50 / p95 |
 |---|---|---:|---:|
 | 2k 无组 | `facet_only` | 14.8 / 17.3 | 14.4 / 16.4 |
 | 2k 无组 | `page_1` | 14.6 / 17.1 | 13.6 / 18.6 |
@@ -696,16 +696,16 @@ YMM_PERF_FULL=1 go test ./tests/perf/ -run TestSearchLatencyBudget -v -timeout 6
 
 ```bash
 . scripts/env.sh && . scripts/ci-local-mariadb.sh
-go build -o .toolchain/tmp/ymm-bench ./cmd/ymm-bench
+go build -o .toolchain/tmp/ysmcloset-bench ./cmd/ysmcloset-bench
 
 # 1) 无组库（gen 原样，models.group_id 全 NULL）
-.toolchain/tmp/ymm-bench gen -db ymm_bench -models 2000 -seed 42 -workers 1 -chunk 200
-.toolchain/tmp/ymm-bench run -db ymm_bench -concurrency 1 -iterations 50 -warmup 10 \
+.toolchain/tmp/ysmcloset-bench gen -db ysmcloset_bench -models 2000 -seed 42 -workers 1 -chunk 200
+.toolchain/tmp/ysmcloset-bench run -db ysmcloset_bench -concurrency 1 -iterations 50 -warmup 10 \
   -only facet_only,page_1
 
 # 2) 有组库：同一个库上把模型两两成组（20k 把 seq_1_to_1000 改成 seq_1_to_10000）
-.toolchain/tmp/ymm-bench gen -db ymm_bench_g -models 2000 -seed 42 -workers 1 -chunk 200
-scripts/mariadb.sh sql ymm_bench_g -e "
+.toolchain/tmp/ysmcloset-bench gen -db ysmcloset_bench_g -models 2000 -seed 42 -workers 1 -chunk 200
+scripts/mariadb.sh sql ysmcloset_bench_g -e "
 INSERT INTO model_groups (id, group_key, title, manual, created_at)
   SELECT CONCAT('mg-', LPAD(seq, 6, '0')), CONCAT('gk-', LPAD(seq, 6, '0')),
          CONCAT('组 ', seq), 0, 1700000000
@@ -716,7 +716,7 @@ UPDATE models m
    SET m.group_id      = CONCAT('mg-', LPAD(FLOOR(x.rn/2) + 1, 6, '0')),
        m.version_label = ELT(1 + (x.rn % 2), '1.0', '2.0'),
        m.version_sort  = 1 + (x.rn % 2);"
-.toolchain/tmp/ymm-bench run -db ymm_bench_g -concurrency 1 -iterations 50 -warmup 10 \
+.toolchain/tmp/ysmcloset-bench run -db ysmcloset_bench_g -concurrency 1 -iterations 50 -warmup 10 \
   -only facet_only,page_1
 ```
 
@@ -724,7 +724,7 @@ UPDATE models m
 完成（`dist/tmp-benchcmp`，`dist/` 已 gitignore，跑完删除）。它的调用链与 `perf.Runner.once` 同形状：
 
 ```go
-dsn := perf.ReplaceDatabase(os.Getenv("YMM_DB_DSN"), dbName)
+dsn := perf.ReplaceDatabase(os.Getenv("YSMCLOSET_DB_DSN"), dbName)
 db, _ := mariadb.Open(dsn); meta, _ := perf.LoadMeta(ctx, dsn)
 spec, _ := search.NewParser().Parse(req.Query, req.Filters, req.Limit,
     domain.WithUngrouped(ungrouped))                 // 两臂唯一差别
@@ -738,7 +738,7 @@ db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 })
 ```
 
-要让这条臂变成可复现命令，建议给 `cmd/ymm-bench` 加 `-ungrouped` 并把模式纳入 `perf.Case`——
+要让这条臂变成可复现命令，建议给 `cmd/ysmcloset-bench` 加 `-ungrouped` 并把模式纳入 `perf.Case`——
 那是后续任务，本次不改 `tests/perf`（T10 的写作用域）。
 
 ### 11.9 本次未测量（诚实清单）
@@ -756,13 +756,13 @@ db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 
 前几节只到 20k。这里补 50k——**结论是"浏览类"在 50k 超预算，关键词类达标**，并且记录一次被实测否决的优化方案。
 
-**数据集**（`ymm-bench gen -group-size N`，`cmd/ymm-bench` 已支持；分组走生产 `modelversion.Parse` + `AssignGroup`）：
+**数据集**（`ysmcloset-bench gen -group-size N`，`cmd/ysmcloset-bench` 已支持；分组走生产 `modelversion.Parse` + `AssignGroup`）：
 
 | 库 | 模型 | 组 | 标签关联 | 词元 |
 |---|---:|---:|---:|---:|
-| `ymm_bench_50k_ng` | 50,000 | 0 | 256,532 | 1,021,601 |
-| `ymm_bench_50k_g3` | 50,000 | 16,667 × 3 | 256,532 | 1,021,601 |
-| `ymm_bench_50k_g2` | 50,000 | 25,000 × 2 | 256,532 | 1,021,601 |
+| `ysmcloset_bench_50k_ng` | 50,000 | 0 | 256,532 | 1,021,601 |
+| `ysmcloset_bench_50k_g3` | 50,000 | 16,667 × 3 | 256,532 | 1,021,601 |
+| `ysmcloset_bench_50k_g2` | 50,000 | 25,000 × 2 | 256,532 | 1,021,601 |
 
 **测量**（2 vCPU / 3.8 GiB / `buffer_pool=128 MiB`，单并发，N=50，预热 20；p50/p95 ms）：
 
@@ -812,7 +812,7 @@ db.WithTx(ctx, func(ctx context.Context, tx app.Tx) error {
 
 **剩余超标（25,000×2，340 ms）不在缓存能解决的范围内**：命中路径只剩"列表那一遍"，而列表要在 25k 个组上做 `GROUP BY gk` + 回表，成本随组数线性（16.7k 组 222 ms → 25k 组 309 ms）。下一步应压列表（候选：用 `(group_id, version_sort)` 上的反连接替代 `GROUP BY gk`；或写入路径物化"组头"并处理 ACL 回退），不是继续调缓存。
 
-**TTL 分析（50k×3，N=300 ≈ 67 s，`YMM_CACHE_TTL` 控制）**：
+**TTL 分析（50k×3，N=300 ≈ 67 s，`YSMCLOSET_CACHE_TTL` 控制）**：
 
 | TTL | hits / misses | p50 | p95 | >300ms 样本 |
 |---|---|---:|---:|---:|
@@ -873,7 +873,7 @@ slow_log 里无 `GROUP BY`、无 `COUNT(`、无 `OVER (`。
 | 臂 | p50 | p95 | max | >300 ms 样本 | staleServed | backgroundRefreshes |
 |---|---:|---:|---:|---:|---:|---:|
 | SWR 开 | 3.6 | **7.7** | **15.1** | **0** | 65 | 15※ |
-| `YMM_CACHE_SWR=0` | 3.3 | 423.8 | **511.3** | **7** | 0 | 0 |
+| `YSMCLOSET_CACHE_SWR=0` | 3.3 | 423.8 | **511.3** | **7** | 0 | 0 |
 | SWR 开，TTL=30 s，75 s 窗口 | 3.4 | **6.7** | 16.3 | **0** | 24 | 12 |
 
 ※ 该数字来自 bench 的**子串匹配**（`-only facet_only,page_1` 实际跑了 5 个用例，窗口 ≈31 s ÷ 2 s ≈ 15 次到期），
@@ -940,7 +940,7 @@ SWR 开 0 个；`max` 从 511 ms 降到 15–16 ms。**写操作后的第一个�
 ### 11.12 分面并行 + 切批下沉：写后重建 395 → 197 ms（2026-11-30）
 
 ADR 0005。把「分面分批」从 app 层下沉到适配器，并让无依赖的批并行（默认 4，
-`YMM_FACET_PARALLEL`），独立分面连接池（容量 = 并发上限，与事务池不相交）。
+`YSMCLOSET_FACET_PARALLEL`），独立分面连接池（容量 = 并发上限，与事务池不相交）。
 
 **先说测量口径的变化**：本节所有数字都在**同一天、同一台机器、同一份 50k×2 数据集**上
 测得，跨日数字不可直接比——本机今天的串行档实测 472 ms，而 §11.11 记录的 207.8 ms
@@ -967,7 +967,7 @@ n=10，丢弃前 2 轮）：
 
 | 配置 | p50 | min | max |
 |---|---:|---:|---:|
-| `YMM_FACET_PARALLEL=1`（串行档） | 472.4 ms | 401.8 | 513.1 |
+| `YSMCLOSET_FACET_PARALLEL=1`（串行档） | 472.4 ms | 401.8 | 513.1 |
 | 默认（并行 4）第 1 次 | 196.6 ms | 184.2 | 201.4 |
 | 默认（并行 4）第 2 次 | 198.9 ms | 185.0 | 251.0 |
 | 默认（并行 4）第 3 次 | 201.1 ms | 184.2 | 222.0 |
@@ -1006,7 +1006,7 @@ SQL 未改，优化器自动改走新索引。
 
 | 阶段 | p50 |
 |---|---:|
-| 分面并行前（串行档 `YMM_FACET_PARALLEL=1`） | 472.4 ms |
+| 分面并行前（串行档 `YSMCLOSET_FACET_PARALLEL=1`） | 472.4 ms |
 | 分面并行（§11.12） | 196.6 / 198.9 / 201.1 / 208.1 ms |
 | **+ 降序索引（本节）** | **171.6 / 174.7 / 173.3 ms**（min 161.9） |
 
@@ -1065,8 +1065,8 @@ bench 旋钮），用 `writelab`（改标签 → 立刻检索）测写后重建�
 是**已知成本**，要降只能换查询形状（窗口函数 → 索引序取 max(version_sort)），
 而那要重新面对 §14 的 ACL 不变量。
 
-**新增 bench 能力**：`ymm-bench gen -restricted-pct N`（0 = 历史默认 3%），用于造大规模 H。
-四档数据集分别是 `ymm_bench`（3%）/ `ymm_bench_h6` / `ymm_bench_h15` / `ymm_bench_h30`。
+**新增 bench 能力**：`ysmcloset-bench gen -restricted-pct N`（0 = 历史默认 3%），用于造大规模 H。
+四档数据集分别是 `ysmcloset_bench`（3%）/ `ysmcloset_bench_h6` / `ysmcloset_bench_h15` / `ysmcloset_bench_h30`。
 
 **已知边界（本轮未修）**：上限是**绝对值**（每分支 8,192 行），而"不匹配行数"随库线性增长
 （≈ 受限比例 × 模型数）。因此**50 万模型 + 3% 不可读标签（15,000 行）会全量退回现算**，
@@ -1084,7 +1084,7 @@ ADR 0008。§11.14 记下的规模悬崖（绝对行预算 vs 线性增长 ⇒ 5
 1. 第一轮：结构分支（状态/来源/受限标签）按"小 H"预算 8,192 行跑，**不查总组数**——
    正常库上 H 是 0~几百行，热路径一次额外查询都不发；
 2. 只有结构分支读满 8,192 行才付一次 `headCount`（覆盖索引计数），把预算放大到
-   `组数 + 1`（≈ 每组 1 行），并按**比例阈值**收口（默认 50%，`YMM_GROUP_HEAD_RATIO`）；
+   `组数 + 1`（≈ 每组 1 行），并按**比例阈值**收口（默认 50%，`YSMCLOSET_GROUP_HEAD_RATIO`）；
 3. 可剪枝分支（关键词/分面筛选）预算固定 8,192、**不随规模放大**：这类分支大起来时
    现算能用同一索引剪枝（选择性关键词 50k 实测 52–66 ms），尽早退才是对的；
 4. 第二轮（最后一轮）结构分支再被截断 ⇒ 这份 H 不可信 ⇒ 退回现算。
@@ -1103,7 +1103,7 @@ ADR 0008。§11.14 记下的规模悬崖（绝对行预算 vs 线性增长 ⇒ 5
 （n=12，丢弃前 2 轮；p95 分别 198.2 / 212.8 / 368.1 / 524.8 / 64.4 ms。）
 
 **与负载无关的证据（同窗口 A/B，邻居占核期间取的）**：邻居占核期间墙钟不可用，但**同一次测量窗口内**
-比较"快路径 vs 强制现算（`YMM_GROUP_HEAD=0`）"的**比值**是有效的——两边被同等拖慢：
+比较"快路径 vs 强制现算（`YSMCLOSET_GROUP_HEAD=0`）"的**比值**是有效的——两边被同等拖慢：
 
 | 库 | 快路径 | 强制现算 | 比值 | 安静窗口的比值（ADR 0007） |
 |---|---:|---:|---:|---:|
@@ -1130,7 +1130,7 @@ ADR 0008。§11.14 记下的规模悬崖（绝对行预算 vs 线性增长 ⇒ 5
 比例 5.8% < 50% ⇒ 走快路径（修复前是永久退回现算）。
 
 **可观测性**：新增 `HeadFallbackCount`（DB 上的原子计数，跨事务累加），
-`ymm-bench cachewatch` 每次探测打印 `groupHeadFallback+N`。判据的规模不变性另有
+`ysmcloset-bench cachewatch` 每次探测打印 `groupHeadFallback+N`。判据的规模不变性另有
 `TestCorrectionPolicyIsScaleInvariant`（纯算术、不碰数据库、与主机负载无关）钉住：
 同样 3% 受限比例，5 万模型走第一轮就够、50 万模型第一轮截断后第二轮预算 250,001 行、
 占比 6% ≤ 50% ⇒ 仍是快路径。
@@ -1140,7 +1140,7 @@ ADR 0008。§11.14 记下的规模悬崖（绝对行预算 vs 线性增长 ⇒ 5
 占比 35% < 50% ⇒ **回到快路径**（语句里不出现 `SUBSTR(g.k,39)` 现算）。这正是"修掉 50 万
 规模悬崖"的那条分支，在 50k 真实数据上跑通了。
 
-**收益随 H 占比衰减（同窗口 A/B：快路径 vs `YMM_GROUP_HEAD=0` 强制现算）**：
+**收益随 H 占比衰减（同窗口 A/B：快路径 vs `YSMCLOSET_GROUP_HEAD=0` 强制现算）**：
 
 | H 占组数 | 库 | 比值 | 说明 |
 |---:|---|---:|---|
@@ -1165,15 +1165,15 @@ ADR 0008。§11.14 记下的规模悬崖（绝对行预算 vs 线性增长 ⇒ 5
 ### 12.1 方法
 
 ```bash
-.toolchain/tmp/ymm-bench gen -db ymm_bench -models 50000 -seed 42   # 数据形状：50k 模型 / 25k 组 / 256,561 条 model_tags
-.toolchain/tmp/ymm-bench run -db ymm_bench -iterations 30 -warmup 5  # 仓库直连（冷路径，无缓存）
-.toolchain/tmp/ymm-bench run -db ymm_bench -via-app -iterations 30 -warmup 5 -only facet_only,suggest
-.toolchain/tmp/ymm-bench sql  -db ymm_bench -repeats 5 -q "<候选 SQL>"   # 量"另一种写法"
+.toolchain/tmp/ysmcloset-bench gen -db ysmcloset_bench -models 50000 -seed 42   # 数据形状：50k 模型 / 25k 组 / 256,561 条 model_tags
+.toolchain/tmp/ysmcloset-bench run -db ysmcloset_bench -iterations 30 -warmup 5  # 仓库直连（冷路径，无缓存）
+.toolchain/tmp/ysmcloset-bench run -db ysmcloset_bench -via-app -iterations 30 -warmup 5 -only facet_only,suggest
+.toolchain/tmp/ysmcloset-bench sql  -db ysmcloset_bench -repeats 5 -q "<候选 SQL>"   # 量"另一种写法"
 go test ./internal/persistence/mariadb/ -run '^$' -bench 'BenchmarkSearchVisible50k|BenchmarkFacets50k'
 ```
 
 宿主：4 vCPU（Xeon E3-1225 v2），load ~0.5，MariaDB 本地 unix socket。
-`ymm-bench run` 现在每个用例都会打印 `退现算=N`（物化路径是否静默退回现算，ADR 0008 的悬崖）。
+`ysmcloset-bench run` 现在每个用例都会打印 `退现算=N`（物化路径是否静默退回现算，ADR 0008 的悬崖）。
 
 ### 12.2 结果（同一份数据、同一台机器、改动前后）
 

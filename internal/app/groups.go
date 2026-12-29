@@ -20,7 +20,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 const (
@@ -52,7 +52,7 @@ const (
 // （详情已按可见性收敛）。
 //
 // 空组口径：GroupRepo.List 只返回**至少有一个成员**的组，所以拆分把成员全部移走后，
-// 原组**不会**出现在这里（`ymm groups list` 也看不到它），但它的行仍在库里（没有删除组
+// 原组**不会**出现在这里（`ysmcloset groups list` 也看不到它），但它的行仍在库里（没有删除组
 // 的命令），仍可按 id 用 GroupRepo.Get 取到（memberCount=0）。隐藏它是因为管理端列表
 // 不该被空壳灌满；保留行是因为"没有引用就删数据"不是读取路径该做的决定。
 func (a *App) ListGroups(ctx context.Context, p domain.Principal) ([]domain.ModelGroup, error) {

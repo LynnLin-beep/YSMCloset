@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 // sseServer 用真实 HTTP 服务跑 SSE：并发下读响应体不会和 handler 写共享内存。
@@ -46,7 +46,7 @@ func sseRequest(t *testing.T, ctx context.Context, url string) *http.Response {
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	req.AddCookie(&http.Cookie{Name: "ymm_session", Value: "s"})
+	req.AddCookie(&http.Cookie{Name: "ysmcloset_session", Value: "s"})
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("do request: %v", err)

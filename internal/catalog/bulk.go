@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // BulkTag 对一批模型原子地增删标签。

@@ -16,7 +16,7 @@ DELETE FROM model_terms WHERE model_id = ?;          -- 一次区间删除
 INSERT INTO model_terms (model_id, term) VALUES ...;  -- 该模型的全部词元
 ```
 
-2026-11-30 用 `ymm-bench gen -models 50000 -group-size 2`（4 写手、每事务 200 个模型）
+2026-11-30 用 `ysmcloset-bench gen -models 50000 -group-size 2`（4 写手、每事务 200 个模型）
 灌基准库时**稳定复现 1213 死锁**，`WithTx` 的三次尝试全部撞死，灌库在约 2,600 个模型处
 中断。InnoDB 的 `LATEST DETECTED DEADLOCK` 记录显示：两个事务同时在同一页等
 `PRIMARY` 的 supremum `insert intention` 锁，而双方都持有该页上同一模型（`model-0002600`）
@@ -100,4 +100,4 @@ PK 区间上加 next-key 锁（含两侧间隙），随后的 `INSERT` 又在索
   model_terms` 各 **0 条**；追加一个词 → 只写差集，不删旧词元；整体换名 + 重算检索键
   → 旧词元全清、集合精确等于重算值。
 - `tests/parity/`：同批数据分别灌 SQLite 与 MariaDB，检索/联想/分面快照逐字节一致。
-- `ymm-bench gen`：修复前 3/3 死锁中断，修复后 2/2 跑完（见上）。
+- `ysmcloset-bench gen`：修复前 3/3 死锁中断，修复后 2/2 跑完（见上）。

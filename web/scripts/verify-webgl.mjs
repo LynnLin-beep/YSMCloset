@@ -6,7 +6,7 @@
 // puppeteer-core 能等待 window.__verify 就绪，并且不下载浏览器（复用 scripts/install-chrome.sh 装好的）。
 //
 // 用法：node web/scripts/verify-webgl.mjs <url> <screenshot-path>
-// 环境变量：YMM_CHROME_BIN（必需）
+// 环境变量：YSMCLOSET_CHROME_BIN（必需）
 import { writeFile } from 'node:fs/promises';
 import puppeteer from 'puppeteer-core';
 
@@ -15,9 +15,9 @@ if (!url) {
   console.error('用法: verify-webgl.mjs <url> [screenshot-path]');
   process.exit(2);
 }
-const executablePath = process.env.YMM_CHROME_BIN;
+const executablePath = process.env.YSMCLOSET_CHROME_BIN;
 if (!executablePath) {
-  console.error('缺少 YMM_CHROME_BIN（先 . scripts/chrome-env.sh）');
+  console.error('缺少 YSMCLOSET_CHROME_BIN（先 . scripts/chrome-env.sh）');
   process.exit(2);
 }
 

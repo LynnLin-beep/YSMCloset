@@ -10,7 +10,7 @@ package app
 import (
 	"context"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Versions 返回同组内当前主体可见的版本（按版本号降序）。

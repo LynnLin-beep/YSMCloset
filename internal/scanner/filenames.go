@@ -18,11 +18,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/filenametags"
-	"github.com/ysm-model-manager/ymm/internal/modelversion"
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/filenametags"
+	"github.com/ysmcloset/ysmcloset/internal/modelversion"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // FileNameSyncPolicy 返回本包使用的同步策略。

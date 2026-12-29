@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestReviewQueuePagination 覆盖审核队列的续页游标。

@@ -18,7 +18,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // seedTwoGroups 造两个组：

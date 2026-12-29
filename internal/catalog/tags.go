@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // checkEditableTag 校验标签可经普通编辑接口修改。

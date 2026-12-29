@@ -32,8 +32,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // ysmModelName 返回单文件版本的显示名。
@@ -631,9 +631,9 @@ func TestVersioning(t *testing.T) {
 	// 6) 受控下载：默认关闭且不泄露路径；开启后字节一致、zip 可解开、审计落库。
 	t.Run("受控下载的开关、字节一致与审计", func(t *testing.T) {
 		// 清空宿主环境变量："默认关闭"这条断言只能取决于本用例，不能被外面导出的
-		// YMM_ALLOW_PACKAGE_DOWNLOAD=1 假绿。
-		t.Setenv("YMM_ALLOW_PACKAGE_DOWNLOAD", "")
-		t.Setenv("YMM_PACKAGE_MAX_BYTES", "")
+		// YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD=1 假绿。
+		t.Setenv("YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD", "")
+		t.Setenv("YSMCLOSET_PACKAGE_MAX_BYTES", "")
 		off := newEnv(t)
 		off.seedAdmin(t)
 		offAdmin := off.login("admin", "admin-password-123")
@@ -655,7 +655,7 @@ func TestVersioning(t *testing.T) {
 		}
 
 		// 开启：走组合根（wire.Options → app.Config.AllowPackageDownload）。
-		// 与"读环境变量 YMM_ALLOW_PACKAGE_DOWNLOAD=1"是同一条接线（wire.go 里两者取或），
+		// 与"读环境变量 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD=1"是同一条接线（wire.go 里两者取或），
 		// 这里用显式参数，避免用例之间靠进程环境互相影响。
 		on := newDownloadEnv(t, true, 0)
 		on.seedAdmin(t)

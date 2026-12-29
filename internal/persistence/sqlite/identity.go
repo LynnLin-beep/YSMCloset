@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // identityRepo 是用户、组与成员关系。

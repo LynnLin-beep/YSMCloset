@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/search"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/search"
 )
 
 // wordOnly 是进入 FTS 前缀分支的词单元不变量：只有字母/数字/组合符号。

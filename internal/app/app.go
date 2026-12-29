@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // CatalogEditor 是目录用例端口（由 internal/catalog 实现）。
@@ -84,12 +84,12 @@ type Config struct {
 	BulkTagLimit int
 	// RateLimits 等由 httpapi 负责；此处只保留用例相关参数。
 
-	// AllowPackageDownload 是原包下载的全局总开关（YMM_ALLOW_PACKAGE_DOWNLOAD）。
+	// AllowPackageDownload 是原包下载的全局总开关（YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD）。
 	//
 	// 零值 false = 关闭，与设计稿 §6 的 fail-closed 口径一致：不配置就不提供下载。
 	// 根级开关（roots.download_enabled）是全局之外的二次收紧，只能更严不能更松。
 	AllowPackageDownload bool
-	// PackageMaxBytes 是允许下载的源包上限（YMM_PACKAGE_MAX_BYTES，默认 512 MiB）。
+	// PackageMaxBytes 是允许下载的源包上限（YSMCLOSET_PACKAGE_MAX_BYTES，默认 512 MiB）。
 	//
 	// 目录先估算再打包，估算或文件大小超过此值返回 domain.ErrPayloadTooLarge（413），
 	// 且在打开响应流之前失败——避免半截响应。
@@ -101,7 +101,7 @@ type Config struct {
 	// 空串回落系统临时目录，只为让未走 wire 的嵌入方/测试仍能工作。
 	PackageTempDir string
 
-	// CacheDisabled 关闭检索的「分面 + 总数」缓存（设计稿 §10，`YMM_CACHE_DISABLED`）。
+	// CacheDisabled 关闭检索的「分面 + 总数」缓存（设计稿 §10，`YSMCLOSET_CACHE_DISABLED`）。
 	//
 	// 为什么存**反向**布尔而不是 CacheEnabled bool：缓存的默认值是**开启**，而布尔
 	// 零值是 false。若字段正向，`Config{}`（忘了配、新加的构造点、嵌入方的最小配置）
@@ -129,7 +129,7 @@ type Config struct {
 	// 装不下的库不缓存快照，而不是缓存半份（半份会让 TotalEstimate 变成截断值）。
 	IdSnapshotMaxBytes int64
 
-	// CacheSWRDisabled 关闭 stale-while-revalidate（设计稿 §12，`YMM_CACHE_SWR=0`）。
+	// CacheSWRDisabled 关闭 stale-while-revalidate（设计稿 §12，`YSMCLOSET_CACHE_SWR=0`）。
 	//
 	// 同样是**反向**布尔：SWR 的默认值是开启（TTL 到期先返回旧快照、重建挪到后台），
 	// 而布尔零值是 false。若正向存 CacheSWR bool，`Config{}`（忘了配的构造点、嵌入方
@@ -147,7 +147,7 @@ type Config struct {
 	// <=0 回落默认值：0 会让上限等于 0（等于把 SWR 静默关掉），负值同理。
 	StaleMaxFactor int
 
-	// GroupHeadDisabled 关闭「物化组头」读路径（设计稿 §14.2，`YMM_GROUP_HEAD=0`）。
+	// GroupHeadDisabled 关闭「物化组头」读路径（设计稿 §14.2，`YSMCLOSET_GROUP_HEAD=0`）。
 	//
 	// 反向布尔（与 CacheDisabled / CacheSWRDisabled 同一裁决）：物化是默认，零值 = 用物化；
 	// 任何忘记赋值的构造点（测试、嵌入方、新加的装配）都退回生产默认，而不是静默换口径。
@@ -158,7 +158,7 @@ type Config struct {
 	// 适配器决定）；本字段是"生效配置"在 app 层的单一投影，供 doctor 与启动日志展示。
 	GroupHeadDisabled bool
 
-	// GroupHeadRatio 是"需要补正的组占总组数"的比例阈值（`YMM_GROUP_HEAD_RATIO`，默认 50）。
+	// GroupHeadRatio 是"需要补正的组占总组数"的比例阈值（`YSMCLOSET_GROUP_HEAD_RATIO`，默认 50）。
 	//
 	// 语义：H 超过它就把整条请求退回现算（collapsedGroupsSQL，结果相同、代价同改动前）。
 	// 它是**性能开关**而不是正确性开关：值只影响"这条请求走哪条路"，不影响结果。
@@ -185,7 +185,7 @@ func (c Config) GroupHeadEnabled() bool { return !c.GroupHeadDisabled }
 // （App 侧用 a.flight == nil 表达那件事）。
 func (c Config) SWREnabled() bool { return !c.CacheSWRDisabled }
 
-// DefaultGroupHeadRatio 是"需要补正的组占总组数"的比例阈值默认值（`YMM_GROUP_HEAD_RATIO`）。
+// DefaultGroupHeadRatio 是"需要补正的组占总组数"的比例阈值默认值（`YSMCLOSET_GROUP_HEAD_RATIO`）。
 //
 // 取 4096 的实测理由见 persistence 侧 defaultGroupHeadCorrectionLimit 的注释：512 在
 // 50k×2 + 3% 受限数据上（736 个被挡头）会把**每条**请求都推回现算。
@@ -198,7 +198,7 @@ const DefaultGroupHeadRatio = 50
 // 上界——超过它浏览页必须回到真实数据，而不是无限期停留在旧快照。
 const defaultStaleMaxFactor = 5
 
-// defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6，`YMM_PACKAGE_MAX_BYTES`）。
+// defaultPackageMaxBytes 是源包下载上限的默认值：512 MiB（设计稿 §6，`YSMCLOSET_PACKAGE_MAX_BYTES`）。
 //
 // 取这么大是为了容下常见整合包（含贴图/音频），又不至于让单个请求长期占住连接。
 const defaultPackageMaxBytes int64 = 512 << 20
@@ -401,7 +401,7 @@ func New(d Deps) (*App, error) {
 //
 // 为什么需要它（设计稿 §10.6 的可观测项）：缓存的收益完全体现在"命中率"上，
 // 而命中率在功能上**不可见**——命中与未命中返回同一份 JSON。没有这两个数字，
-// "缓存到底有没有生效"只能靠猜；`ymm doctor` 与 serve 启动日志各打一行。
+// "缓存到底有没有生效"只能靠猜；`ysmcloset doctor` 与 serve 启动日志各打一行。
 //
 // 缓存被关闭时返回全零（不是错误）：调用方（doctor）不该为一个可选加速手段报错。
 func (a *App) CacheStats() (hits, misses, evictions, bytes int64) {
@@ -464,7 +464,7 @@ func (a *App) SWRStats() SWRStats {
 // CacheSWRStats 返回 stale-while-revalidate（设计稿 §12.3）的 3 元组视图。
 //
 // 为什么保留这个形状：`tests/perf/apprunner.go`（bench 的 `-via-app` 上报）与
-// `cmd/ymm-bench` 解构的是三个返回值，而它们在写作用域之外；改成结构体会让那边编译失败。
+// `cmd/ysmcloset-bench` 解构的是三个返回值，而它们在写作用域之外；改成结构体会让那边编译失败。
 // 新代码请用 SWRStats()（多一个"按触发方拆分"的维度）。
 //
 // 缓存关闭时返回全零（不是错误）：与 CacheStats 同一条裁决——可选的加速手段不该让

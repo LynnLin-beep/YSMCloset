@@ -17,7 +17,7 @@ web/dist/
 .DS_Store
 
 # 编译产物（不要提交二进制）
-/ymm
-/ymm.exe
-/ymm-worker
-/ymm-worker.exe
+/ysmcloset
+/ysmcloset.exe
+/ysmcloset-worker
+/ysmcloset-worker.exe

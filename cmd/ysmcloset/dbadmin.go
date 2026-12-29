@@ -20,16 +20,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
-	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
 )
 
 const (
 	// defaultDSNFromEnv 的键名；与 scripts/mariadb.sh dsn 输出一致。
-	envDBDSN      = "YMM_DB_DSN"
-	envDumpBin    = "YMM_MARIADB_DUMP"
-	envClient     = "YMM_MARIADB_CLIENT"
-	envSQLitePath = "YMM_SQLITE_PATH"
+	envDBDSN      = "YSMCLOSET_DB_DSN"
+	envDumpBin    = "YSMCLOSET_MARIADB_DUMP"
+	envClient     = "YSMCLOSET_MARIADB_CLIENT"
+	envSQLitePath = "YSMCLOSET_SQLITE_PATH"
 	// repoMariaDBNPrefix 是本仓库自带的 MariaDB（scripts/bootstrap-mariadb.sh 安装）。
 	repoMariaDBRoot = ".toolchain/mariadb/root"
 )
@@ -50,7 +50,7 @@ func findTool(envKey, name string) (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
 		return v, nil
 	}
-	if root := os.Getenv("YMM_MARIADB_ROOT"); root != "" {
+	if root := os.Getenv("YSMCLOSET_MARIADB_ROOT"); root != "" {
 		cand := filepath.Join(root, "usr/bin", name)
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
 			return cand, nil
@@ -58,7 +58,7 @@ func findTool(envKey, name string) (string, error) {
 	}
 	// 仓库自带（开发机）优先于 PATH，避免版本错配。
 	if exe, err := os.Executable(); err == nil {
-		// bin/ymm → 仓库根
+		// bin/ysmcloset → 仓库根
 		cand := filepath.Join(filepath.Dir(filepath.Dir(exe)), repoMariaDBRoot, "usr/bin", name)
 		if st, statErr := os.Stat(cand); statErr == nil && !st.IsDir() {
 			return cand, nil
@@ -232,7 +232,7 @@ func storageArgs(dsnFlag, sqliteFlag string) (dsn, sqlitePath string, err error)
 	dsn = strings.TrimSpace(dsnFlag)
 	sqlitePath = strings.TrimSpace(sqliteFlag)
 
-	// 显式参数优先于环境变量：用户打了 --sqlite 就不该被 YMM_DB_DSN 抢走。
+	// 显式参数优先于环境变量：用户打了 --sqlite 就不该被 YSMCLOSET_DB_DSN 抢走。
 	// 两个显式参数互斥——同时给两个后端属于配置错误，不做"悄悄选一个"。
 	if dsn != "" && sqlitePath != "" {
 		return "", "", errors.New("不能同时指定 --db-dsn 与 --sqlite（二选一）")

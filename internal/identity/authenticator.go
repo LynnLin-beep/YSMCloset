@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 会话策略默认值。可在构造后按部署需要调整字段。
@@ -258,7 +258,7 @@ func (a *Authenticator) userByUsername(ctx context.Context, username string) (*d
 // dummyPasswordHash 惰性生成与生产参数一致的假哈希（仅首次需要）。
 func (a *Authenticator) dummyPasswordHash() string {
 	a.dummyOnce.Do(func() {
-		hash, err := a.Hasher.Hash("ymm-dummy-password-for-timing-equalization")
+		hash, err := a.Hasher.Hash("ysmcloset-dummy-password-for-timing-equalization")
 		if err != nil {
 			a.dummy = dummyPHC
 			return

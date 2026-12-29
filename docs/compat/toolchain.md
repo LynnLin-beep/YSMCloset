@@ -72,7 +72,7 @@ GOOS=linux   GOARCH=arm64 go build ./internal/platform/   # 通过
 $ /proc/sys/user/max_user_namespaces        → 15000（内核声称支持）
 $ fork CLONE_NEWUSER|CLONE_NEWNET           → operation not permitted（容器安全策略拒绝）
 
-$ .toolchain/go/bin/ymm doctor
+$ .toolchain/go/bin/ysmcloset doctor
 sandbox: goos=linux userns=false identityDrop=false netIsolation=false rlimits=true treeKill=true jobObject=false canSandbox=false
 decodeAllowed: false
 decodeReason: UNTRUSTED_DECODE_DISABLED: sandboxed launcher not implemented in this milestone (index-only)

@@ -1,11 +1,11 @@
 /**
- * YMM REST 客户端（/api/v1）。
+ * YSMCloset REST 客户端（/api/v1）。
  *
  * 约束：
  * - 类型来自 `src/api/schema.d.ts`（由 `pnpm gen:api` 从 api/openapi.yaml 生成），不手写重复 DTO。
  * - 前端不复制权限规则：是否可见、能否编辑、审计内容裁剪全部由服务端判定，客户端只渲染 200/403/404 等结果。
  * - 只访问同源 `/api/v1`；不加载模型声明的任何远程 URL，预览资源一律用服务端给出的逻辑资源 ID。
- * - 写请求携带 `X-CSRF-Token`（来自同源非 HttpOnly Cookie `ymm_csrf`，双提交模式），并依赖服务端 Origin 校验。
+ * - 写请求携带 `X-CSRF-Token`（来自同源非 HttpOnly Cookie `ysmcloset_csrf`，双提交模式），并依赖服务端 Origin 校验。
  */
 
 import type { components } from './schema';
@@ -57,8 +57,8 @@ export type CreateUserRequest = components['schemas']['CreateUserRequest'];
 export type UpdateUserRequest = components['schemas']['UpdateUserRequest'];
 
 export const API_BASE = '/api/v1';
-/** 双提交 CSRF Cookie 名（服务端下发；HttpOnly 会话 Cookie 为 `ymm_session`）。 */
-export const CSRF_COOKIE = 'ymm_csrf';
+/** 双提交 CSRF Cookie 名（服务端下发；HttpOnly 会话 Cookie 为 `ysmcloset_session`）。 */
+export const CSRF_COOKIE = 'ysmcloset_csrf';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -310,7 +310,7 @@ export const api = {
       'GET',
       `/models/${encodeURIComponent(modelId)}/revisions/${encodeURIComponent(revisionId)}/preview`,
       {
-        accept: 'application/vnd.ymm.preview-ir+json',
+        accept: 'application/vnd.ysmcloset.preview-ir+json',
         ...(signal ? { signal } : {}),
       },
     );
@@ -319,7 +319,7 @@ export const api = {
 
   async getReviewPreview(revisionId: string, signal?: AbortSignal): Promise<PreviewIR> {
     const raw = await request<unknown>('GET', `/admin/reviews/${encodeURIComponent(revisionId)}/preview`, {
-      accept: 'application/vnd.ymm.preview-ir+json',
+      accept: 'application/vnd.ysmcloset.preview-ir+json',
       ...(signal ? { signal } : {}),
     });
     return parsePreviewIR(raw);

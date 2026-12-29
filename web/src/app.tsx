@@ -23,7 +23,7 @@ type Route =
 const NAV: ReadonlyArray<{ readonly name: Route['name']; readonly label: string; readonly admin: boolean }> = [
   { name: 'search', label: '检索', admin: false },
   { name: 'review', label: '审核队列', admin: true },
-  // 来源目录是入库的唯一入口（`ymm scan` 也要求根已登记），排在其他管理页前面。
+  // 来源目录是入库的唯一入口（`ysmcloset scan` 也要求根已登记），排在其他管理页前面。
   { name: 'roots', label: '来源目录', admin: true },
   { name: 'accounts', label: '账户与组', admin: true },
   { name: 'tags', label: '标签策略', admin: true },
@@ -109,7 +109,7 @@ export function App(): ReactNode {
   if (booting) {
     return (
       <main className="boot">
-        <Loading label="正在连接 YMM 服务…" />
+        <Loading label="正在连接 YSMCloset 服务…" />
       </main>
     );
   }
@@ -134,7 +134,7 @@ export function App(): ReactNode {
     <div className="app">
       <header className="app-header">
         <div className="brand">
-          <span className="brand-mark">YMM</span>
+          <span className="brand-mark">YSMCloset</span>
           <span className="brand-name">模型管理器</span>
         </div>
         <nav aria-label="主导航">

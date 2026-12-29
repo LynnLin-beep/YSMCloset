@@ -8,9 +8,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // materializeHint 强制 MariaDB 物化派生表里的**可见集**，而不是把它合并回外层。
@@ -163,7 +163,7 @@ func (r *modelRepo) hasGroupedModels(ctx context.Context) (bool, error) {
 //
 //   - **物化组头**（§14.2，默认）：resolveGroupHeads 用 is_group_head 索引取代表版本，
 //     回退集 H 兜住"头不可见"的组；
-//   - **现算收敛**（collapsedGroupsSQL，YMM_GROUP_HEAD=0 或 H 过大时）：
+//   - **现算收敛**（collapsedGroupsSQL，YSMCLOSET_GROUP_HEAD=0 或 H 过大时）：
 //     改动前的唯一实现，保留为参考实现与退化路径。
 //
 // 两条路径**结果逐字段相等**是硬要求（§14.2 的正确性不变量），适配器层有同一数据集上的
@@ -238,7 +238,7 @@ func (r *modelRepo) searchVisibleMaterialized(ctx context.Context, vis domain.Vi
 
 // searchVisibleCollapsed 是现算收敛（collapsedGroupsSQL）形态的 SearchVisible。
 //
-// 这是 §14 之前唯一的实现，现在保留为：YMM_GROUP_HEAD=0 的退化路径、回退集过大时的
+// 这是 §14 之前唯一的实现，现在保留为：YSMCLOSET_GROUP_HEAD=0 的退化路径、回退集过大时的
 // 退路，以及对照用例里的参考实现（"正确性不变量：结果必须与逐版本可见集 + 收敛逐字段相等"）。
 func (r *modelRepo) searchVisibleCollapsed(ctx context.Context, vis domain.VisibilityFilter, spec domain.SearchSpec) (*domain.SearchResult, error) {
 	if !spec.Ungrouped {

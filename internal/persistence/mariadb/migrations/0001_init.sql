@@ -1,4 +1,4 @@
--- 0001_init.sql — YMM MariaDB 初始 schema（与 sqlite 0001..0004 合并后的等价物）
+-- 0001_init.sql — YSMCloset MariaDB 初始 schema（与 sqlite 0001..0004 合并后的等价物）
 --
 -- 方言约定（见 internal/persistence/mariadb/db.go 的包注释）：
 --   * utf8mb4 / utf8mb4_bin：大小写敏感 + 二进制比较；归一由 internal/textnorm 统一做，

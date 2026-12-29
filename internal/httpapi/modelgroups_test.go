@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 // 模型组管理端点挂在 /admin/model-groups 下（不是 /admin/groups）。

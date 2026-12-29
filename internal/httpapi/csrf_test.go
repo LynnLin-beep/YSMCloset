@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 // okDetail 是 PATCH /models/{id} 的成功返回。
@@ -113,12 +113,12 @@ func TestCSRFAllowedOrigin(t *testing.T) {
 	svc.createGroupFn = func(context.Context, domain.Principal, string) (*domain.Group, error) {
 		return &domain.Group{ID: "g1", Name: "family"}, nil
 	}
-	h := httpapi.New(svc, httpapi.Config{AllowedOrigins: []string{"https://ymm.example"}})
+	h := httpapi.New(svc, httpapi.Config{AllowedOrigins: []string{"https://ysmcloset.example"}})
 	opts := []requestOpt{
 		sessionCookie("s"),
 		csrfCookie("c"),
 		header("X-CSRF-Token", "c"),
-		origin("https://ymm.example"),
+		origin("https://ysmcloset.example"),
 	}
 	rec := serve(h, http.MethodPost, "/api/v1/admin/groups", `{"name":"family"}`, opts...)
 	if rec.Code != http.StatusCreated {

@@ -24,7 +24,7 @@ package mariadb
 // 跑法（库不在就 Skip）：
 //
 //	. scripts/env.sh && . scripts/ci-local-mariadb.sh
-//	YMM_BENCH_DSN=$(echo "$YMM_DB_DSN" | sed 's#/ymm?#/ymm_bench_h15?#') \
+//	YSMCLOSET_BENCH_DSN=$(echo "$YSMCLOSET_DB_DSN" | sed 's#/ysmcloset?#/ysmcloset_bench_h15?#') \
 //	  go test ./internal/persistence/mariadb/ -run '^$' \
 //	  -bench 'CorrectionShape' -count=1 -benchtime=5x
 
@@ -36,23 +36,23 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 func openBenchFromEnv(b *testing.B) *DB {
 	b.Helper()
-	dsn := os.Getenv("YMM_BENCH_DSN")
+	dsn := os.Getenv("YSMCLOSET_BENCH_DSN")
 	if dsn == "" {
-		base := os.Getenv("YMM_DB_DSN")
+		base := os.Getenv("YSMCLOSET_DB_DSN")
 		if base == "" {
-			b.Skip("需要 MariaDB：. scripts/env.sh && . scripts/ci-local-mariadb.sh，或设 YMM_BENCH_DSN")
+			b.Skip("需要 MariaDB：. scripts/env.sh && . scripts/ci-local-mariadb.sh，或设 YSMCLOSET_BENCH_DSN")
 		}
 		cfg, err := mysql.ParseDSN(base)
 		if err != nil {
-			b.Fatalf("parse YMM_DB_DSN: %v", err)
+			b.Fatalf("parse YSMCLOSET_DB_DSN: %v", err)
 		}
-		cfg.DBName = "ymm_bench_h15"
+		cfg.DBName = "ysmcloset_bench_h15"
 		dsn = cfg.FormatDSN()
 	}
 	db, err := Open(dsn)

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 解码是**不可信输入的入口**：`.ysm` / `.zip` / 目录里的一切都由第三方提供。

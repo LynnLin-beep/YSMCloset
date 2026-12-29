@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // countingHasher 包装生产哈希器，用于观测「是否执行了完整校验」与

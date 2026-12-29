@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // jobRepo 是持久队列。租约为 compare-and-set 语义：旧 owner 不得完成任务。

@@ -13,20 +13,20 @@ import (
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // SchemaVersion 是 ModelIR 版本；与 api/preview-ir.schema.json 的 const 一致。
-const SchemaVersion = "ymm.preview/1"
+const SchemaVersion = "ysmcloset.preview/1"
 
 // schemaID 是冻结 schema 的 $id。
-const schemaID = "https://ymm.local/schema/preview-ir/1.json"
+const schemaID = "https://ysmcloset.local/schema/preview-ir/1.json"
 
 // 诊断码（稳定，供 httpapi 与前端展示）。
 const (
 	// CodeSchemaInvalid：不满足冻结 JSON Schema（含非法 JSON）。
 	CodeSchemaInvalid = "IR_SCHEMA_INVALID"
-	// CodeUnknownSchema：schema 版本不是 ymm.preview/1。
+	// CodeUnknownSchema：schema 版本不是 ysmcloset.preview/1。
 	CodeUnknownSchema = "IR_UNKNOWN_SCHEMA"
 	// CodeDuplicateID：同一命名空间内 ID 重复。
 	CodeDuplicateID = "IR_DUPLICATE_ID"

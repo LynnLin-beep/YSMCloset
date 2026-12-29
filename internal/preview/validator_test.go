@@ -8,13 +8,13 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // validIR 是校验器的最小合法样本（结构完整、引用自洽）。
 func validIR() map[string]any {
 	return map[string]any{
-		"schema":     "ymm.preview/1",
+		"schema":     "ysmcloset.preview/1",
 		"modelId":    "model-1",
 		"revisionId": "rev-1",
 		"scene": map[string]any{
@@ -109,7 +109,7 @@ func TestValidateAcceptsValidIR(t *testing.T) {
 
 func TestValidateRejectsUnknownSchema(t *testing.T) {
 	ir := validIR()
-	ir["schema"] = "ymm.preview/2"
+	ir["schema"] = "ysmcloset.preview/2"
 	diags, err := validate(t, ir)
 	requireCode(t, diags, err, CodeUnknownSchema)
 }

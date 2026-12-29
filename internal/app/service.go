@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Service 是 httpapi 依赖的唯一应用用例入口。

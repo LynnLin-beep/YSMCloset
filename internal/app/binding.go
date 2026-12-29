@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 注意：绑定仓储（BindingRepo）不挂在 Store 的事务上。

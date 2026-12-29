@@ -3,7 +3,7 @@
 - 状态：已采纳（用户要求）
 - 日期：2026-11-21
 - 影响范围：`internal/filenametags`（新增）、`internal/scanner`、`internal/app`、`internal/catalog`（触发点）、
-  两个持久层适配器（`roots` 新列、`sources` 改名）、`cmd/ymm`、`internal/httpapi`、部署与备份口径
+  两个持久层适配器（`roots` 新列、`sources` 改名）、`cmd/ysmcloset`、`internal/httpapi`、部署与备份口径
 - 覆盖：设计稿 §4「管理器默认只读原始资产」、§5.1「不写回源目录」
 
 ## 背景
@@ -106,7 +106,7 @@
 
 | 触发 | 只做什么 | 不做 |
 |---|---|---|
-| `ymm tags-sync` / `POST /admin/roots/{id}/filename-sync` | 先"文件名 → 标签"（补标签），再"标签 → 文件名"（规范化/改名） | — |
+| `ysmcloset tags-sync` / `POST /admin/roots/{id}/filename-sync` | 先"文件名 → 标签"（补标签），再"标签 → 文件名"（规范化/改名） | — |
 | 标签变更（`PATCH /models/{id}`、`POST /models/bulk-tag`） | **只**做"标签 → 文件名" | 不从文件名补标签 |
 
 这样两侧不会互相打架：移除标签 → 文件被改名 → 下次扫描看到的文件名不再含该词元。
@@ -146,7 +146,7 @@
 - 多版本模型：若组内各版本被改成**不同**的名字，会被拆成多个组。
 
 这不是本次能消掉的问题——它来自"组键 = 显示名"这条 ADR 0003 的设定。可用的缓解手段是
-人工分组（`group_locked`，人工归属不被自动分组覆盖）与 `ymm backfill-groups`。
+人工分组（`group_locked`，人工归属不被自动分组覆盖）与 `ysmcloset backfill-groups`。
 要彻底解决需要把组键改成与显示名无关的稳定标识（例如来源目录的稳定属性），属于 ADR 0003
 的语义改动，未做。
 
@@ -159,5 +159,5 @@
   否则自己的 PATCH 会撞 412（实现时踩过，已修）。
 - 审计：逐次改名为 `source.rename`（含 old → new），整根同步与应用开关为
   `root.filename_sync` / `root.filename_tags`。
-- 默认关闭 + 默认预演：`ymm tags-sync` 必须 `--apply` 才动文件；
+- 默认关闭 + 默认预演：`ysmcloset tags-sync` 必须 `--apply` 才动文件；
   `POST /admin/roots/{id}/filename-sync` 默认 `apply=false`。

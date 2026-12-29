@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // sourceRepo 是来源登记与对账状态。

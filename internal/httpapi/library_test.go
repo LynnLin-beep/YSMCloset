@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 func TestSearchParsesFiltersAndLimit(t *testing.T) {
@@ -288,7 +288,7 @@ func TestPreviewAndResource(t *testing.T) {
 		if id != "m1" || rev != "r1" || adminRoute {
 			t.Errorf("unexpected preview args id=%q rev=%q admin=%v", id, rev, adminRoute)
 		}
-		return &app.PreviewBundle{IR: []byte(`{"schema":"ymm.preview/1"}`)}, nil
+		return &app.PreviewBundle{IR: []byte(`{"schema":"ysmcloset.preview/1"}`)}, nil
 	}
 	svc.resourceFn = func(_ context.Context, _ domain.Principal, id domain.ModelID, rev domain.RevisionID, artifactID string, adminRoute bool) (*app.PreviewResource, error) {
 		switch artifactID {
@@ -309,10 +309,10 @@ func TestPreviewAndResource(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("preview status = %d (body=%s)", rec.Code, rec.Body.String())
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/vnd.ymm.preview-ir+json" {
+	if ct := rec.Header().Get("Content-Type"); ct != "application/vnd.ysmcloset.preview-ir+json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
-	if !strings.Contains(rec.Body.String(), "ymm.preview/1") {
+	if !strings.Contains(rec.Body.String(), "ysmcloset.preview/1") {
 		t.Errorf("body = %s", rec.Body.String())
 	}
 	if v := rec.Header().Get("X-Content-Type-Options"); v != "nosniff" {

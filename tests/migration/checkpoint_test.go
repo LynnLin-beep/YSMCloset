@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/migrate"
-	"github.com/ysm-model-manager/ymm/tests/testdb"
+	"github.com/ysmcloset/ysmcloset/internal/migrate"
+	"github.com/ysmcloset/ysmcloset/tests/testdb"
 )
 
 // TestCheckpointResumeAfterInterrupt 覆盖"中断后继续"：用上下文取消模拟 Ctrl-C，
@@ -142,7 +142,7 @@ func TestCheckpointRecordsCommittedRows(t *testing.T) {
 	if cp.Source == "" || cp.Target == "" {
 		t.Fatalf("检查点应记录源/目标标识: %+v", cp)
 	}
-	if strings.Contains(cp.Target, "ymm:ymm@") {
+	if strings.Contains(cp.Target, "ysmcloset:ysmcloset@") {
 		t.Fatalf("检查点不该把 DSN 口令写进文件: %q", cp.Target)
 	}
 }

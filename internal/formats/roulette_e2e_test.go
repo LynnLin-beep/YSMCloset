@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
-	"github.com/ysm-model-manager/ymm/internal/preview"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/preview"
 )
 
 // fixtureModernRoulette 是 M3 现代轮盘合成样本包。

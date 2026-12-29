@@ -119,7 +119,7 @@ PATCH /admin/roots/{id}      {"trusted": true}
 ## 7. 运维要点
 
 见 `docs/operations/runbook.md`：loopback 默认监听、数据目录禁止 SMB/NFS、
-初始管理员用 `ymm user-init` 生成一次性口令、反代需精确配置可信 Origin、
+初始管理员用 `ysmcloset user-init` 生成一次性口令、反代需精确配置可信 Origin、
 **可信根=操作员担保**（不是沙箱），变更可在 `GET /admin/audit` 的 `root.trust` 事件里追溯。
 
 ---
@@ -182,7 +182,7 @@ PATCH /admin/roots/{id}      {"trusted": true}
 | 方面 | 旧（SQLite） | 新（MariaDB） |
 |---|---|---|
 | 驱动 | `modernc.org/sqlite` | `github.com/go-sql-driver/mysql` v1.10.2 |
-| 部署 | 单文件、零运维 | 需数据库实例与账号（`--db-dsn` / `YMM_DB_DSN`，**必填**） |
+| 部署 | 单文件、零运维 | 需数据库实例与账号（`--db-dsn` / `YSMCLOSET_DB_DSN`，**必填**） |
 | 并发 | 连接池 1（单写） | 连接池 16（InnoDB REPEATABLE READ） |
 | 检索 | FTS5 前缀 + CJK `LIKE` | `model_terms` 词元表：ASCII 整词前缀 + CJK 二元组 |
 | 作业去重 | 部分唯一索引 | 生成列 `dedupe_active` + 唯一索引 |
@@ -195,7 +195,7 @@ PATCH /admin/roots/{id}      {"trusted": true}
   与 SQLite 版实现**同一组**端口（`app.Store` / `app.Tx` / `app.BindingRepo`），
   `internal/app`、`internal/domain`、HTTP 契约未改动。
 - `internal/wire`：`Options.DSN` 必填；`Runtime.DB` 类型改为 `*mariadb.DB`。
-- `cmd/ymm`：`serve/scan/user-init/doctor` 增加 `--db-dsn`；`backup/restore` 改为
+- `cmd/ysmcloset`：`serve/scan/user-init/doctor` 增加 `--db-dsn`；`backup/restore` 改为
   `mariadb-dump` / 客户端导入，恢复前默认先 dump 一份现场。
 - `scripts/bootstrap-mariadb.sh`：从 Debian 镜像取 16 个 `.deb` 解压到 `.toolchain/mariadb`
   （15MB，无需 root、不写系统目录）；`scripts/mariadb.sh` 提供 start/stop/status/initdb/sql/dsn/testdb。
@@ -212,20 +212,20 @@ PATCH /admin/roots/{id}      {"trusted": true}
 3. **验收套件**：17 个端到端用例全部迁到 MariaDB（每个测试一个独立库 + 独立 GRANT + 用完 DROP）。
 4. **备份恢复演练** `scripts/backup-restore-drill.sh`：备份 → 写入额外数据 → 恢复 →
    计数回到备份时点，并保留恢复前现场。
-5. **真实服务链路**：`ymm serve --db-dsn …` → 登录 → 建根 → 扫描 → ingest → 待审 →
+5. **真实服务链路**：`ysmcloset serve --db-dsn …` → 登录 → 建根 → 扫描 → ingest → 待审 →
    批准 → IR 预览，全部走 MariaDB（含 `model_terms` 落库）。
 
 ## 14. 已知限制与风险
 
 1. **SQLite 适配器暂时保留**（`internal/persistence/sqlite`，含 38 个测试）但已不被 `wire` 使用，
    标注为弃用。删除属破坏性变更，需另行确认；保留期内两套 SQL 可能漂移，靠 `tests/parity` 兜住语义。
-2. **没有数据迁移工具**：从旧 SQLite 库导入 MariaDB 的 `ymm migrate-from-sqlite` 尚未实现。
+2. **没有数据迁移工具**：从旧 SQLite 库导入 MariaDB 的 `ysmcloset migrate-from-sqlite` 尚未实现。
    当前若已有 SQLite 生产数据，需要人工导出/导入（列与表名有差异，见 ADR §后果）。
 3. **词元检索的已知偏差**：模型含「一二」「二三」两个词时查询「一二三」会误命中
    （二元组跨词拼接），已在代码注释与 `TestKnownDeviationCrossWordBigram` 中钉住。
-4. **连接串必填**：不再有隐式默认值；`ymm` 任何子命令缺 `--db-dsn`/`YMM_DB_DSN` 都会直接报错。
-5. **备份依赖客户端工具**：需要 `mariadb-dump` 与 `mariadb`（或用 `YMM_MARIADB_DUMP` /
-   `YMM_MARIADB_CLIENT` 指定路径），仓库自带版本在 `.toolchain/mariadb/root/usr/bin`。
+4. **连接串必填**：不再有隐式默认值；`ysmcloset` 任何子命令缺 `--db-dsn`/`YSMCLOSET_DB_DSN` 都会直接报错。
+5. **备份依赖客户端工具**：需要 `mariadb-dump` 与 `mariadb`（或用 `YSMCLOSET_MARIADB_DUMP` /
+   `YSMCLOSET_MARIADB_CLIENT` 指定路径），仓库自带版本在 `.toolchain/mariadb/root/usr/bin`。
 6. **MariaDB 版本口径**：本机实测 10.11.18；`utf8mb4_bin` 是硬要求（归一在应用层做）。
 
 ## 15. 后端可选与旧数据迁移（2026-11-20 追加）
@@ -233,8 +233,8 @@ PATCH /admin/roots/{id}      {"trusted": true}
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 后端可选 | 已实现 | `--db-dsn`（MariaDB，默认）或 `--sqlite`（备选）；显式参数优先于环境变量；两者互斥 |
-| `ymm doctor` 后端识别 | 已实现 | 打印 `dbBackend`（mariadb/sqlite）与 `dbVersion` |
-| `ymm migrate-from-sqlite` | 已实现 | 表→表映射 + 词元回填 + 校验；`--dry-run` / `--force` / `--include-sessions` |
+| `ysmcloset doctor` 后端识别 | 已实现 | 打印 `dbBackend`（mariadb/sqlite）与 `dbVersion` |
+| `ysmcloset migrate-from-sqlite` | 已实现 | 表→表映射 + 词元回填 + 校验；`--dry-run` / `--force` / `--include-sessions` |
 | 迁移测试 | 通过 | 3 个用例：主链路、非空目标拒绝、dry-run 不写库 |
 
 迁移工具的关键取舍（详见 ADR 0001 补充决定）：
@@ -278,7 +278,7 @@ BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 发行包（tar.gz + zip + SHA256SUMS + VERSION.txt） | 已验收 | `scripts/build-release.sh` 真跑；解包后 `ymm version` 可用 |
+| 发行包（tar.gz + zip + SHA256SUMS + VERSION.txt） | 已验收 | `scripts/build-release.sh` 真跑；解包后 `ysmcloset version` 可用 |
 | 升级（0001 → 0002 真跨版本迁移） | 已验收 | `scripts/upgrade-rollback-drill.sh` 13 步全 PASS |
 | 回滚（= 备份恢复，没有 down 迁移） | 已验收 | 同上：破坏后恢复到备份点，逐表计数一致 |
 | systemd 单元 | **未验证** | 本机无 systemd；单元文件与文档标注复验命令 |
@@ -289,16 +289,16 @@ BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
 
 1. **`--web-dir` 不存在时 `serve` 启动即 panic**（`GET /` 与 `/api/v1/` 路由冲突）——
    已改为用不带方法的 `/` 注册并在处理器里判定，前端未构建时正常降级为 API-only。
-2. **Windows 同目录找不到 worker**：`workerPath()` 只 stat `ymm-worker`，不补 `.exe`，
+2. **Windows 同目录找不到 worker**：`workerPath()` 只 stat `ysmcloset-worker`，不补 `.exe`，
    表现为"服务能起、预览全部 404"——已同时尝试两个文件名并有测试锁定。
 3. `pnpm -C web build` 在干净检出上因遗留的 `allowBuilds: puppeteer` 占位退出 1——
    已清空白名单（`puppeteer-core` 不需要安装脚本）并固定版本。
-4. 容器内 `ymm backup` 不可用：distroless 没有 `mariadb-dump`，已提供 `runtime-debian` target。
+4. 容器内 `ysmcloset backup` 不可用：distroless 没有 `mariadb-dump`，已提供 `runtime-debian` target。
 5. 迁移不可回退且只做 create/add：升级窗口依赖备份恢复，已写进部署文档的硬约束。
 
 ## 18. 迁移工具补齐（回滚与可恢复）
 
-- 新增 `ymm migrate-to-sqlite`（MariaDB → SQLite 回滚路径），校验含
+- 新增 `ysmcloset migrate-to-sqlite`（MariaDB → SQLite 回滚路径），校验含
   「FTS 行数 == models 行数」（证明触发器把检索索引建起来了）；
 - 正向迁移支持 `--checkpoint`（按表提交、中断续跑）与 `--since`（仅 `audit_events` 增量追加，
   **不是 CDC**）；
@@ -317,7 +317,7 @@ BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
 
 | 方向 | 触发 | 行为 |
 |---|---|---|
-| 文件名 → 标签 | `ymm tags-sync`（整根扫描） | `aa_bb.ysm` → 补 custom 标签 `aa`、`bb`；已存在的跳过 |
+| 文件名 → 标签 | `ysmcloset tags-sync`（整根扫描） | `aa_bb.ysm` → 补 custom 标签 `aa`、`bb`；已存在的跳过 |
 | 标签 → 文件名 | 模型标签变更（PATCH / 批量打标） | 加 `cc` → `aa_bb.ysm` 改名成 `aa_bb_cc.ysm`；移除则改回 |
 
 安全边界：
@@ -336,7 +336,7 @@ BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
   （冲突 → `ErrPreconditionFailed`，不改 ID/CreatedAt）；
 - `internal/scanner/filenames.go`：与对账共用按根锁；先改文件、再改库、失败回滚文件；
 - 应用层：`SetRootFilenameTags` / `SyncFilenames` 用例 + 标签变更后自动改名钩子；
-- CLI `ymm tags-sync`（默认预演）、HTTP `POST /admin/roots/{id}/filename-sync`、
+- CLI `ysmcloset tags-sync`（默认预演）、HTTP `POST /admin/roots/{id}/filename-sync`、
   `PATCH /admin/roots/{id}` 支持 `filenameTags`；
 - 验收（`tests/acceptance`，真文件 + 真 HTTP + 真改名）：
   - 预演不写库不改文件 → 应用后补标签并把 `bb_aa` 规范成 `aa_bb` → 二次同步零改动；
@@ -377,22 +377,22 @@ BIND_COLORED=672  POSE_CHANGED=yes  WARNINGS=0  ERRORS=none
    两个数字自相矛盾（ADR 0003 §3）。
 4. `versionLabel` 为空串表示"该模型没有版本词元"；**空版本号不参与**"同组重复版本号"判定
    （同组多个未标版本是正常形态）。版本排序用数值键：`1.10` 排在 `1.9` 之后。
-5. **原包下载默认关闭**：必须**两处都允许**才放行——全局 `YMM_ALLOW_PACKAGE_DOWNLOAD`
+5. **原包下载默认关闭**：必须**两处都允许**才放行——全局 `YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD`
    （默认关）与每根的 `roots.download_enabled`（默认 `true` = 不额外限制；可经
    `PATCH /admin/roots/{id}` 收紧）。关闭时 403 `DOWNLOAD_DISABLED`；
    未发布/来源不可用 **HTTP 一律 404**（不可见=不存在）——`409 SOURCE_UNAVAILABLE`
    只存在于用例层契约，真实适配器上不可达（可见性谓词已包含发布状态与来源状态）。
    需要运维动作时靠扫描/作业日志与审计发现，客户端错误码不会告诉你原因。
-6. 新增 CLI：`ymm groups list|merge|split|rename` 与 `ymm backfill-groups`
+6. 新增 CLI：`ysmcloset groups list|merge|split|rename` 与 `ysmcloset backfill-groups`
    （见 README 的 CLI 表、runbook §20–§23）。
 
 ### 升级到带版本组的版本
 
 ```bash
-bin/ymm backup --out /backup/ymm-$(date +%F).sql   # 1) 备份
-bin/ymm backfill-groups --dry-run                  # 2) 预演
-bin/ymm backfill-groups                            # 3) 回填（幂等）
-bin/ymm groups list | head                         # 4) 复核
+bin/ysmcloset backup --out /backup/ysmcloset-$(date +%F).sql   # 1) 备份
+bin/ysmcloset backfill-groups --dry-run                  # 2) 预演
+bin/ysmcloset backfill-groups                            # 3) 回填（幂等）
+bin/ysmcloset groups list | head                         # 4) 复核
 ```
 
 回填**不会**在启动时自动执行（对无版本号的模型"待回填"条件永远成立，自动跑会每次启动全表重写）。
@@ -416,9 +416,9 @@ bin/ymm groups list | head                         # 4) 复核
 1. **一个组都没有的库已经走快路径**（`f1e4a13` / `db030e9` 之后）：默认模式与 `grouped=false`
    数值同档、结果逐字段相同，刚升级还没回填的大库不再承担收敛成本。
 2. **有版本组的库仍付收敛成本**：2k +11 ms、20k +103 ms（p50），因为一次列表请求要把分组派生表
-   算三次（列表/分面/总数）。20k 有版本组的 p95 实测 228.8 ms（`ymm-bench` N=100，最差用例 246.9 ms），
+   算三次（列表/分面/总数）。20k 有版本组的 p95 实测 228.8 ms（`ysmcloset-bench` N=100，最差用例 246.9 ms），
    仍在 300 ms 预算内，但余量最小：以最差用例 246.9 ms 计余量约 18%（以 p95 228.8 ms 计约 24%）。
-3. 完整表格、`ymm-bench` 权威数字、修复前后对照与口径说明见 `docs/compat/perf-baseline.md` §11。
+3. 完整表格、`ysmcloset-bench` 权威数字、修复前后对照与口径说明见 `docs/compat/perf-baseline.md` §11。
 
 ## 24. 已知限制
 
@@ -437,8 +437,8 @@ bin/ymm groups list | head                         # 4) 复核
 5. **`group_locked=1` 没有撤销命令**：人工并入/拆出后，自动分组不再改动这些行；
    要交回自动分组，本版只能由管理员在库中把 `group_locked` 置 0 后重新对账。
 6. **组管理只有 CLI 与 HTTP**：前端尚未提供组管理页面（`/admin/model-groups` 四个端点已可用）。
-7. **`ymm groups` 没有撤销**：误操作靠再一次 `merge`/`split` 复原；没有事务级 undo。
-8. `ymm groups` 是**运维工具**，不是权限模型的一部分：它以库里真实管理员身份执行，
+7. **`ysmcloset groups` 没有撤销**：误操作靠再一次 `merge`/`split` 复原；没有事务级 undo。
+8. `ysmcloset groups` 是**运维工具**，不是权限模型的一部分：它以库里真实管理员身份执行，
    审计可追溯，但受限标签的可见性仍按该账户的 ACL 判定（管理员≠可读受限资产）。
 9. **编辑备注会更新 `updated_at`**：因此可能改变列表排序，并在 `version_sort` 平局时
    翻转代表版本（同号取 `updated_at` 最新）。需要稳定顺序时以版本号为准。
@@ -457,15 +457,15 @@ bin/ymm groups list | head                         # 4) 复核
 | 死锁重试 | 从"事务内单语句重试"（无效，InnoDB 死锁回滚整个事务）改为**事务边界整段重跑**（最多 3 次、10/20ms 退避、仅最外层）；`Store.WithTx` 的注释写明"回调必须可安全重跑"。注意：**回调里累加统计数字会在重跑后重复**，回填/扫描的报告计数已改为回调内局部累加、成功后一次性赋值 |
 | 联想与分面口径 | 联想改为与分面共用同一份收敛集：**在"无关键词、无分面筛选"的检索下，同一标签的数字必然相等**（联想端口不接受关键词/分面，只跟随默认收敛模式）；只挂在非代表版本上的标签不再出现在联想里（与分面一致的有意收窄） |
 | SQLite 前缀归一 | 改用 `textnorm.Normalize`，全半角/非 ASCII 前缀与 MariaDB 一致 |
-| 空组可见性 | `GroupRepo.List` 与 `ymm groups list`/管理端 API **不再列出 0 成员组**（行仍在库里，本版无删除命令） |
+| 空组可见性 | `GroupRepo.List` 与 `ysmcloset groups list`/管理端 API **不再列出 0 成员组**（行仍在库里，本版无删除命令） |
 | 前端组件测试 | 引入 jsdom + Testing Library（仅 devDependency），新增 6 条组件测试：保存备注后版本面板保留、迟到响应不覆盖新版本、下载 403 只影响当前版本等 |
 | 编译期与注释 | `AssignGroup` 的字符串参数用具名变量传入；`MemberCount` 字段注释写明两种口径；多处测试注释与断言订正 |
 
-仍未做（明确留待后续）：`SuggestVisible` 端口不接受 `grouped`（联想只能跟随默认检索）、SQLite 侧 `tags(canonical)` 前缀索引缺失、`ymm groups prune` 之类空组清理命令、Windows/OCI/arm64 实机验证、真实授权 `.ysm` 素材。
+仍未做（明确留待后续）：`SuggestVisible` 端口不接受 `grouped`（联想只能跟随默认检索）、SQLite 侧 `tags(canonical)` 前缀索引缺失、`ysmcloset groups prune` 之类空组清理命令、Windows/OCI/arm64 实机验证、真实授权 `.ysm` 素材。
 
 ## 26. 50k 规模实测与一次回退（2026-11-22）
 
-**新增工具**：`ymm-bench gen -group-size N` 可复现生成"有组库"（文件名带版本词元 → 生产 `modelversion.Parse` → `AssignGroup`），`run/explain -grouped=false` 做逐版本对照。
+**新增工具**：`ysmcloset-bench gen -group-size N` 可复现生成"有组库"（文件名带版本词元 → 生产 `modelversion.Parse` → `AssignGroup`），`run/explain -grouped=false` 做逐版本对照。
 
 **50k 实测结论（2 vCPU / 128 MiB buffer pool，单并发，N=50）**：
 
@@ -485,7 +485,7 @@ bin/ymm groups list | head                         # 4) 复核
 
 ## 27. 计数/分面缓存（2026-11-22）
 
-**做了什么**：缓存 `TotalEstimate + Facets`（**不含 Items**），键含两次代次 + 组签名 + 归一关键词 + 筛选；命中时只查列表。配置：`YMM_CACHE_DISABLED`、`YMM_CACHE_TTL`（默认 30s）、`YMM_CACHE_SIZE`（512 条）、`YMM_CACHE_MAX_BYTES`（32 MiB）。`ymm doctor` 输出 `hits/misses/evictions/bytes`。
+**做了什么**：缓存 `TotalEstimate + Facets`（**不含 Items**），键含两次代次 + 组签名 + 归一关键词 + 筛选；命中时只查列表。配置：`YSMCLOSET_CACHE_DISABLED`、`YSMCLOSET_CACHE_TTL`（默认 30s）、`YSMCLOSET_CACHE_SIZE`（512 条）、`YSMCLOSET_CACHE_MAX_BYTES`（32 MiB）。`ysmcloset doctor` 输出 `hits/misses/evictions/bytes`。
 
 **顺带补的缺口**：扫描对账成功后递增 `catalogEpoch`（审核侧原本已由 catalog 层覆盖）。
 
@@ -503,7 +503,7 @@ bin/ymm groups list | head                         # 4) 复核
   **不做 `GROUP BY`、不排序**；`TotalEstimate = len(ids)`；
 - **只缓存 id 与计数，不缓存行**：行永远实时取且带可见性谓词；取回行数不足即视为快照失效、回源重查
   （端到端用例覆盖"代表版本被挡但代次没变"的漏 bump 场景）；
-- 容量独立：`YMM_ID_SNAPSHOT_SIZE`（默认 8 份）/ `YMM_ID_SNAPSHOT_MAX_BYTES`（默认 16 MiB，
+- 容量独立：`YSMCLOSET_ID_SNAPSHOT_SIZE`（默认 8 份）/ `YSMCLOSET_ID_SNAPSHOT_MAX_BYTES`（默认 16 MiB，
   实测单份 25k 组 ≈ 1.3 MiB）；
 - miss 路径改为"先建快照 → 从快照出页"，不再重复跑列表/窗口计数。
 
@@ -522,7 +522,7 @@ bin/ymm groups list | head                         # 4) 复核
 - **写操作后不走 SWR**：代次在缓存键里，写后第一个请求仍是同步重建（≈493 ms @50k×2）——这是有意的；
 - 陈旧上限 `TTL × 5`（默认 30 s ⇒ 150 s），超过即强制同步；
 - 后台重建：独立 ctx（30 s 超时）、按**条目代际认领**（一个过期代际至多 1 次重建）、panic 兜底；
-- 配置 `YMM_CACHE_SWR=0` 可关；`ymm doctor` 输出 `staleServed/refreshes/errors`（并拆 `facet/snapshot` 两个来源）。
+- 配置 `YSMCLOSET_CACHE_SWR=0` 可关；`ysmcloset doctor` 输出 `staleServed/refreshes/errors`（并拆 `facet/snapshot` 两个来源）。
 
 **50k×2 实测（TTL=2 s，60 样本）**：SWR 开 → **0 个 >300 ms 样本、max 15.1 ms**；
 关 SWR → **7 个 >300 ms 样本、max 511.3 ms**。TTL=30 s / 75 s 窗口同样 0 个慢样本。
@@ -552,7 +552,7 @@ bin/ymm groups list | head                         # 4) 复核
 **安全边界（评审抓到的 Critical，已修）**：回退集 H 的分支曾用 `LIMIT k+1` 却不感知截断，
 导致"不匹配行数 > 上限但组数 < 上限"时 43 个不可见头混进快照与分面（实测 `SecretDraft=43`）。
 现在**任一分支读满上限即判定 H 不完整并整条退回现算**，并补了三类用例（截断形状、游标+H 非空、state/source 分支）
-与四条变异。`groupHeadCorrectionLimit` 默认 **4096**（`YMM_GROUP_HEAD_LIMIT` 可调）。
+与四条变异。`groupHeadCorrectionLimit` 默认 **4096**（`YSMCLOSET_GROUP_HEAD_LIMIT` 可调）。
 
 **已知限制**：写后重建 207.8 ms 比 200 ms 目标高 3.9%（2 vCPU 机器，最快一次 194.7 已达标；**4 vCPU 目标机未验证**）；
 分面是现在的最大单项（≈122 ms）；迁移回填是 50k 行 3.6 s 的全扫，大库升级窗口未测。
@@ -560,8 +560,8 @@ bin/ymm groups list | head                         # 4) 复核
 ## 32. 写路径与重建路径的性能收口（2026-11-30 → 12-02）
 
 五个提交、六份 ADR（0004–0009），全部是本轮性能工作的产物。**对运维有影响的只有两条**：
-新增迁移 `0007`（降序索引，升级即自动应用）、以及环境变量 `YMM_GROUP_HEAD_LIMIT`
-**改名为** `YMM_GROUP_HEAD_RATIO`（语义也变了，见下）。
+新增迁移 `0007`（降序索引，升级即自动应用）、以及环境变量 `YSMCLOSET_GROUP_HEAD_LIMIT`
+**改名为** `YSMCLOSET_GROUP_HEAD_RATIO`（语义也变了，见下）。
 
 ### 32.1 灌库死锁（ADR 0004）——`fix`，无运维动作
 
@@ -572,7 +572,7 @@ bin/ymm groups list | head                         # 4) 复核
 （249 秒，200 模型/秒）。顺带把事务重试从 3 次提到 **5 次 + 10 ms 抖动**（实测 960 事务：
 3 次/无抖动有 1.67% 整事务失败，5 次/抖动 0 次，墙钟不变）。
 
-### 32.2 分面并行与独立连接池（ADR 0005）——`perf`，新增 `YMM_FACET_PARALLEL`
+### 32.2 分面并行与独立连接池（ADR 0005）——`perf`，新增 `YSMCLOSET_FACET_PARALLEL`
 
 写后重建的最大单项是分面（267 ms / 68%）：25 批、每批 1000 个代表、每批一次覆盖索引点查，
 批之间没有依赖却串行跑。切批**下沉到适配器**并并行（默认 4）：
@@ -581,7 +581,7 @@ bin/ymm groups list | head                         # 4) 复核
 - **独立分面连接池**（容量 = 并发上限）：并行批在调用方持有事务时发出，与事务池共用会成环
   （每个重建攥着一条事务连接、又都在等空闲连接）⇒ 连接池无超时 ⇒ **挂死**。
   用例把主池压到 1 条连接来钉住这个性质；
-- `YMM_FACET_PARALLEL`（默认 4，1 = 串行，与旧版逐字节相同）。
+- `YSMCLOSET_FACET_PARALLEL`（默认 4，1 = 串行，与旧版逐字节相同）。
 
 ### 32.3 组头定序改降序索引（ADR 0006）——`perf`，**新增迁移 0007**
 
@@ -589,11 +589,11 @@ bin/ymm groups list | head                         # 4) 复核
 `(ASC, ASC)` ⇒ 为了取 251 行而 filesort 25k 行（18.5–32.8 ms）。加 `(is_group_head,
 updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后重建 197 → 173 ms。
 
-升级：`ymm serve` 启动时自动应用，`ADD KEY IF NOT EXISTS` 幂等；50k 行建索引 < 1 s。
+升级：`ysmcloset serve` 启动时自动应用，`ADD KEY IF NOT EXISTS` 幂等；50k 行建索引 < 1 s。
 
 ### 32.4 回退集上限：从绝对行数到比例制（ADR 0007/0008）——`fix`，**环境变量改名**
 
-原上限是**绝对行数**（`YMM_GROUP_HEAD_LIMIT`，默认 8192），而「不匹配行数 ≈ 受限比例 ×
+原上限是**绝对行数**（`YSMCLOSET_GROUP_HEAD_LIMIT`，默认 8192），而「不匹配行数 ≈ 受限比例 ×
 模型数」随库线性增长 ⇒ **50 万模型 + 3% 不可读标签 = 15,000 行，每条请求永久退回现算**
 （正确但慢 1.6–3 倍，且不报错）。同时把数字调大又会拖慢关键词请求（+82%）。
 
@@ -603,11 +603,11 @@ updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后�
   预算固定（现算能用同一索引剪枝，尽早退才对）；
 - 两阶段：第一轮用「小 H」预算 8192 行、不查总组数（热路径零额外查询）；只有结构分支读满
   才付一次头数计数，把预算放大到 `组数+1`，再按**比例阈值**收口；
-- **`YMM_GROUP_HEAD_RATIO`**（百分比，默认 **50**）：需要补正的组超过总组数一半就退回现算。
+- **`YSMCLOSET_GROUP_HEAD_RATIO`**（百分比，默认 **50**）：需要补正的组超过总组数一半就退回现算。
   50% 的依据：占比 6% / 26% / 35% / 52% 时快路径相对现算的比值是 0.40 / 0.48 / 0.75 / 0.90
   ——阈值卡在优势消失前；
-- **旧变量 `YMM_GROUP_HEAD_LIMIT` 不再读取**，请改配 `YMM_GROUP_HEAD_RATIO`；
-- 新增 `HeadFallbackCount()`（`doctor` 之外的进程内计数，`ymm-bench cachewatch` 会打印）
+- **旧变量 `YSMCLOSET_GROUP_HEAD_LIMIT` 不再读取**，请改配 `YSMCLOSET_GROUP_HEAD_RATIO`；
+- 新增 `HeadFallbackCount()`（`doctor` 之外的进程内计数，`ysmcloset-bench cachewatch` 会打印）
   ——「组头有没有真的生效」从此有信号，不必靠怀疑再量一次。
 
 实测量级（50k×2，安静窗口）：3% 受限 174.6 ms、6% 209.5、15% 300.7、20% 350 量级、
@@ -619,7 +619,7 @@ updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后�
   规模不变性由机制与 `TestCorrectionPolicyIsScaleInvariant`（纯算术用例）保证，不是实测。
   若将来要验证，先看 `docs/compat/perf-baseline.md` §11.15 的说明。
 - **受限标签很多的库**（>30% 模型带不可读标签）：按设计退回现算，写后首个请求 ≈517 ms。
-  想压下去可以调大 `YMM_GROUP_HEAD_RATIO`（实测到 52% 时快路径仍略快），但会稀释收益。
+  想压下去可以调大 `YSMCLOSET_GROUP_HEAD_RATIO`（实测到 52% 时快路径仍略快），但会稀释收益。
 - **逐组补正那条 SQL 已到地板**（ADR 0009）：五种形状实测 104/116/98/106/120 ms，
   100 ms 就是 6,500 次索引探测本身（≈15 µs/组）；临时表、切块、覆盖索引都试过且更慢。
 
@@ -631,7 +631,7 @@ updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后�
 
 ### 33.1 数据完整性
 
-- **`ymm migrate-from-sqlite` 不再丢版本组/备注/逐根同步开关**。此前 `model_groups` 整表、
+- **`ysmcloset migrate-from-sqlite` 不再丢版本组/备注/逐根同步开关**。此前 `model_groups` 整表、
   `models` 的 5 个组内列、`roots.filename_tags` 都不在映射里，迁移会"成功"却没有它们。
 - **未映射的表/列默认让迁移失败**并逐项点名；确认可丢弃时加 `--allow-unmapped`
   （两个方向都有）。这是有意的摩擦：静默丢数据比迁移失败难查得多。
@@ -653,7 +653,7 @@ updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后�
 - **登录限速补了第二层**（键只有远端地址，默认 12 次/分钟、突发 10）。此前唯一的桶键是
   「用户名|远端」，换一个用户名就得到满桶 ⇒ 单 IP 可用随机用户名无限调用登录，每次都付
   一次完整 Argon2id（m=64 MiB）。新环境变量：
-  `YMM_LOGIN_RATE` / `YMM_LOGIN_BURST` / `YMM_LOGIN_IP_RATE` / `YMM_LOGIN_IP_BURST`
+  `YSMCLOSET_LOGIN_RATE` / `YSMCLOSET_LOGIN_BURST` / `YSMCLOSET_LOGIN_IP_RATE` / `YSMCLOSET_LOGIN_IP_BURST`
   （0 或不设 = 用默认值）。桶数量上限改为硬上限（满了拒绝新键，fail-closed）。
 - **`HEAD /models/{id}/package` 现在返回 405**（`Allow: GET`）。此前 HEAD 会完整打包
   （大目录 = 数十秒 CPU + 一份临时 zip）却不写 `model.package_download` 审计——
@@ -668,7 +668,7 @@ updated_at DESC, id ASC, group_version_count)` 后 **0.33–0.47 ms**，写后�
   你看不见的成员占了这个号"的精确 1 bit）。统一为一个 409，错误串不含版本号。
 - 已知残留（写进 ADR 0002 §B3）：**任何改名都会改变组键**（组键 = 显示名），单版本模型会
   留下空壳组、多版本模型若被改成不同名字会被拆开。缓解：人工分组（`group_locked`）与
-  `ymm backfill-groups`。
+  `ysmcloset backfill-groups`。
 
 ### 33.4 界面
 
@@ -833,14 +833,14 @@ fuzz 发现 `"m-mdl-1-007"` 能被解析成版本 7：数值相等就算匹配�
 （步数超过骨骼总数即为环，不需要额外内存，也不会误伤深链）。5 条用例、变异验证过
 （关掉环检测后正好是环相关用例失败）。
 
-### 36.2 单作业上限（`YMM_JOB_TIMEOUT`，默认 30m）
+### 36.2 单作业上限（`YSMCLOSET_JOB_TIMEOUT`，默认 30m）
 
 队列在单进程里是**一个** worker 串行执行；一条"合法但巨大"的输入（例如 512 MiB 的包）
 会长时间占住它，而心跳一直续租 —— 别的 worker 也抢不走，扫描与入库一起排队（队头阻塞）。
 
 现在每个作业有独立上限：到点用**合作式**取消中止，按 `quota` 类失败并**不**自动重排
 （输入本身决定了它会再超时一次，重排只会把队头再堵一个周期）。错误文案点名上限并提示
-`YMM_JOB_TIMEOUT`；`ymm doctor` 新增 `jobTimeout` 一栏。
+`YSMCLOSET_JOB_TIMEOUT`；`ysmcloset doctor` 新增 `jobTimeout` 一栏。
 
 - 写法：`30s` / `10m` / 纯秒数 `600`；`0`/`off`/`none` = 不设上限；
 - **非法值回落默认 30m**（一个手误不该把队列变成无上限）；
@@ -920,7 +920,7 @@ POSIX 的 `rename(2)` 会原子地把它替换掉。这个窗口需要"人工在
 - **联想**：改为"可见头 + 被挡头的组代表"，并且只补正**前缀命中的标签挂在其中的组**
   （先用一条轻查询收窄：735 组 → 命中组）。596 → 40 ms，且扫描量与库规模脱钩。
   数字口径不变——`TestSuggestMaterializedMatchesCollapsed` 拿现算当预言机逐字段比较。
-- `ymm-bench run` 每用例新增 `退现算=N`（物化路径是否静默退回现算）；新增 `ymm-bench sql`
+- `ysmcloset-bench run` 每用例新增 `退现算=N`（物化路径是否静默退回现算）；新增 `ysmcloset-bench sql`
   （跑一条只读 SQL 并给耗时，替代本机跑不起来的 mysql 客户端）与 `-cpuprofile/-memprofile`；
   新增 `BenchmarkSearchVisible50k` / `BenchmarkFacets50k`。
 

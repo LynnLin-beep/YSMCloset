@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // 本文件是 MariaDB 侧的「检索索引」实现：没有 FTS5，用词元表 model_terms 承载。
@@ -161,7 +161,7 @@ func readExistingTerms(ctx context.Context, q querier, id domain.ModelID) ([]str
 //     `reindexTagModels`（标签本就不进词元表，见文件头）、名字没变的重扫。实测
 //     一次标签编辑会重写约 200 行词元（两棵索引各一次），全属空转；
 //   - 空转的删插还抬高 1213 的概率：`WithTx` 的三次尝试在这种"每次都整段重来"的
-//     模式下一撞到底（ymm-bench gen：4 写手、200 模型/事务，约 2600 个模型处稳定复现）。
+//     模式下一撞到底（ysmcloset-bench gen：4 写手、200 模型/事务，约 2600 个模型处稳定复现）。
 //
 // 因此：**读一遍、比对、无变化就直接返回**（零写、零锁，只剩一次覆盖索引区间读）。
 // 这是"确认无变化"，不是"跳过维护"——若表里已经漂移（历史 bug、半截回滚），比对

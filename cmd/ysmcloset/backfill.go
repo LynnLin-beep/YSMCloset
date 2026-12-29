@@ -20,15 +20,15 @@ import (
 	"os"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/ingest"
-	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysmcloset/ysmcloset/internal/ingest"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
 )
 
 func runBackfillGroups(args []string) error {
 	fs := flag.NewFlagSet("backfill-groups", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（预览缓存）")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录（预览缓存）")
 	batch := fs.Int("batch", 500, "每批处理的来源数（一批一个事务）")
 	limit := fs.Int("limit", 0, "本次最多处理多少个模型（0 = 不限；每次运行都从最小来源 ID 重新开始，不会续跑到表尾）")
 	dryRun := fs.Bool("dry-run", false, "只统计不写库")
@@ -79,8 +79,8 @@ func runBackfillGroups(args []string) error {
 // 为什么单独成函数：输出**流的路由**本身就是对外契约，脚本按 runbook §22 写管道：
 //   - --json：结果 JSON 永远落 stdout（成功或中断都是**一条**文档），中断体现在
 //     JSON 的 interrupted 字段上；stderr 只留给 main 的错误行。于是
-//     `ymm backfill-groups --json > stats.json` 拿到的永远是可解析的单条 JSON。
-//     （旧版把中断的 JSON 写 stderr，main 又把 `ymm backfill-groups: <err>` 追加到
+//     `ysmcloset backfill-groups --json > stats.json` 拿到的永远是可解析的单条 JSON。
+//     （旧版把中断的 JSON 写 stderr，main 又把 `ysmcloset backfill-groups: <err>` 追加到
 //     同一个流，runbook 里 `2> stats.json; jq` 必然解析失败。）
 //   - 非 --json：人读统计落 stdout（中断时标题改成「回填统计（部分）」），
 //     中断说明落 stderr。终端里两者都看得见；脚本不该解析人读输出。

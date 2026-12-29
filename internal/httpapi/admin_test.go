@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 func adminHandler(t *testing.T, svc *fakeService) http.Handler {
@@ -183,14 +183,14 @@ func TestAdminReviewPreviewUsesAdminRoute(t *testing.T) {
 		if !adminRoute || rev != "rev1" {
 			t.Errorf("adminRoute=%v rev=%q", adminRoute, rev)
 		}
-		return &app.PreviewBundle{IR: []byte(`{"schema":"ymm.preview/1"}`)}, nil
+		return &app.PreviewBundle{IR: []byte(`{"schema":"ysmcloset.preview/1"}`)}, nil
 	}
 	h := adminHandler(t, svc)
 	rec := serve(h, http.MethodGet, "/api/v1/admin/reviews/rev1/preview", "", sessionCookie("s"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d (body=%s)", rec.Code, rec.Body.String())
 	}
-	if ct := rec.Header().Get("Content-Type"); ct != "application/vnd.ymm.preview-ir+json" {
+	if ct := rec.Header().Get("Content-Type"); ct != "application/vnd.ysmcloset.preview-ir+json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
 }

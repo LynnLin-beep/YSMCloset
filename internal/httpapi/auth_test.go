@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 const plainToken = "opaque-session-token-value"
@@ -46,15 +46,15 @@ func TestLoginSetsSessionCookie(t *testing.T) {
 	}
 	cookies := rec.Result().Cookies()
 
-	sess := cookieByName(cookies, "ymm_session")
+	sess := cookieByName(cookies, "ysmcloset_session")
 	if sess == nil {
-		t.Fatal("缺少 ymm_session Cookie")
+		t.Fatal("缺少 ysmcloset_session Cookie")
 	}
 	if sess.Value != plainToken {
 		t.Errorf("cookie 值 = %q, want 令牌", sess.Value)
 	}
 	if !sess.HttpOnly {
-		t.Error("ymm_session 必须 HttpOnly")
+		t.Error("ysmcloset_session 必须 HttpOnly")
 	}
 	if sess.SameSite != http.SameSiteLaxMode {
 		t.Errorf("SameSite = %v, want Lax", sess.SameSite)
@@ -66,12 +66,12 @@ func TestLoginSetsSessionCookie(t *testing.T) {
 		t.Error("明文 loopback 模式默认不应 Secure")
 	}
 
-	csrf := cookieByName(cookies, "ymm_csrf")
+	csrf := cookieByName(cookies, "ysmcloset_csrf")
 	if csrf == nil {
-		t.Fatal("缺少 ymm_csrf Cookie")
+		t.Fatal("缺少 ysmcloset_csrf Cookie")
 	}
 	if csrf.HttpOnly {
-		t.Error("ymm_csrf 必须可被同源脚本读取（用于双提交）")
+		t.Error("ysmcloset_csrf 必须可被同源脚本读取（用于双提交）")
 	}
 
 	// 主体只经 Cookie 下发：响应体不能回显令牌。
@@ -105,9 +105,9 @@ func TestLoginSecureCookieWhenHTTPS(t *testing.T) {
 	_, h := loginFixture(t, httpapi.Config{CookieSecure: true})
 	rec := serve(h, http.MethodPost, "/api/v1/sessions", `{"username":"root","password":"pw"}`,
 		origin("http://example.com"))
-	sess := cookieByName(rec.Result().Cookies(), "ymm_session")
+	sess := cookieByName(rec.Result().Cookies(), "ysmcloset_session")
 	if sess == nil || !sess.Secure {
-		t.Fatalf("HTTPS 模式下 ymm_session 必须带 Secure: %+v", sess)
+		t.Fatalf("HTTPS 模式下 ysmcloset_session 必须带 Secure: %+v", sess)
 	}
 }
 
@@ -154,7 +154,7 @@ func TestLogoutClearsCookie(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204 (body=%s)", rec.Code, rec.Body.String())
 	}
-	sess := cookieByName(rec.Result().Cookies(), "ymm_session")
+	sess := cookieByName(rec.Result().Cookies(), "ysmcloset_session")
 	if sess == nil || sess.Value != "" || sess.MaxAge >= 0 {
 		t.Fatalf("注销必须清空 Cookie: %+v", sess)
 	}
@@ -171,9 +171,9 @@ func TestMeReturnsAccountAndIssuesCSRFCookie(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d (body=%s)", rec.Code, rec.Body.String())
 	}
-	csrf := cookieByName(rec.Result().Cookies(), "ymm_csrf")
+	csrf := cookieByName(rec.Result().Cookies(), "ysmcloset_csrf")
 	if csrf == nil || csrf.Value == "" {
-		t.Fatal("已认证的 GET /me 应确保下发 ymm_csrf（供后续写请求双提交）")
+		t.Fatal("已认证的 GET /me 应确保下发 ysmcloset_csrf（供后续写请求双提交）")
 	}
 }
 

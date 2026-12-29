@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestTagPolicyIfMatchPreventsLostUpdate 覆盖 §4.2 的「If-Match 阻止并发覆盖」。

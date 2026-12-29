@@ -107,7 +107,7 @@ export interface Scene {
 }
 
 export interface PreviewIR {
-  readonly schema: 'ymm.preview/1';
+  readonly schema: 'ysmcloset.preview/1';
   readonly modelId: string;
   readonly revisionId: string;
   readonly scene: Scene;
@@ -158,7 +158,7 @@ export function parsePreviewIR(value: unknown): PreviewIR {
   if (!isRecord(value)) {
     throw new InvalidIRError('IR 必须是对象');
   }
-  if (value.schema !== 'ymm.preview/1') {
+  if (value.schema !== 'ysmcloset.preview/1') {
     throw new InvalidIRError('不支持的 IR schema');
   }
   if (typeof value.modelId !== 'string' || typeof value.revisionId !== 'string') {

@@ -12,11 +12,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/classifier"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/mcpserver"
-	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/classifier"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/mcpserver"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
 )
 
 // runMCP 启动标准 MCP (JSON-RPC 2.0 over stdio) 服务，供外部 AI 客户端分类与整理模型。
@@ -25,9 +25,9 @@ import (
 // 必须绑定库内真实启用中的 editor/admin 账户，严格走现有 ACL 与审计。
 func runMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录")
 	as := fs.String("as", "", "以哪个编辑者/管理员身份执行（默认第一个启用中的 admin）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -51,7 +51,7 @@ func runMCP(args []string) error {
 	if err != nil {
 		return err
 	}
-	logger.Info("ymm mcp server started (stdio)", "user", p.Username, "role", p.Role, "aiEnabled", rt.Classifier != nil)
+	logger.Info("ysmcloset mcp server started (stdio)", "user", p.Username, "role", p.Role, "aiEnabled", rt.Classifier != nil)
 
 	srv := &mcpserver.Server{
 		App:        rt.App,
@@ -67,12 +67,12 @@ func runMCP(args []string) error {
 
 // runClassify 调用内置 OpenAI 兼容 AI 接口分类单个或批量模型。
 //
-// 默认预演（只打印建议不写库）；加 --apply 直接落库，加 --enqueue 写入持久队列由 ymm serve 后台异步执行。
+// 默认预演（只打印建议不写库）；加 --apply 直接落库，加 --enqueue 写入持久队列由 ysmcloset serve 后台异步执行。
 func runClassify(args []string) error {
 	fs := flag.NewFlagSet("classify", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录")
 	as := fs.String("as", "", "以哪个编辑者/管理员身份执行（默认第一个启用中的 admin）")
 	modelID := fs.String("model", "", "只分类指定模型 ID（留空则按列表批量处理）")
 	query := fs.String("q", "", "批量筛选关键字")
@@ -80,9 +80,9 @@ func runClassify(args []string) error {
 	limit := fs.Int("limit", 20, "批量模式最多处理的模型数（1-100）")
 	apply := fs.Bool("apply", false, "实际写入标签（默认仅预演输出建议）")
 	allowCreate := fs.Bool("allow-create-tags", false, "允许管理员自动创建 AI 建议的新标签（严禁创建 rating）")
-	minConf := fs.Float64("min-confidence", 0, "自动落库的最低置信度（0-1，默认取 YMM_AI_MIN_CONFIDENCE 或 0.75）")
-	vision := fs.Bool("vision", false, "启用多模态预览贴图视觉分类（显式指定时覆盖 YMM_AI_VISION）")
-	enqueue := fs.Bool("enqueue", false, "不直接调用 AI，改为入队持久作业交给 ymm serve 异步消费")
+	minConf := fs.Float64("min-confidence", 0, "自动落库的最低置信度（0-1，默认取 YSMCLOSET_AI_MIN_CONFIDENCE 或 0.75）")
+	vision := fs.Bool("vision", false, "启用多模态预览贴图视觉分类（显式指定时覆盖 YSMCLOSET_AI_VISION）")
+	enqueue := fs.Bool("enqueue", false, "不直接调用 AI，改为入队持久作业交给 ysmcloset serve 异步消费")
 	asJSON := fs.Bool("json", false, "以 JSON 输出结果")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -121,7 +121,7 @@ func runClassify(args []string) error {
 	}
 
 	if *enqueue && !effectiveApply {
-		return errors.New("--enqueue 模式需要显式开启 --apply 或设置 YMM_AI_AUTO_APPLY=true（避免后台作业消耗 token 后空跑丢弃结果）")
+		return errors.New("--enqueue 模式需要显式开启 --apply 或设置 YSMCLOSET_AI_AUTO_APPLY=true（避免后台作业消耗 token 后空跑丢弃结果）")
 	}
 
 	var targets []domain.ModelID
@@ -178,7 +178,7 @@ func runClassify(args []string) error {
 	}
 
 	if rt.Classifier == nil {
-		return errors.New("未配置 AI 分类器：请设置环境变量 YMM_AI_BASE_URL 与 YMM_AI_MODEL（如本地 Ollama 或 OpenAI 兼容接口）")
+		return errors.New("未配置 AI 分类器：请设置环境变量 YSMCLOSET_AI_BASE_URL 与 YSMCLOSET_AI_MODEL（如本地 Ollama 或 OpenAI 兼容接口）")
 	}
 
 	results := make([]*classifier.Result, 0, len(targets))

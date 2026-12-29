@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/search"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/search"
 )
 
 // mutableClock 是可推进的时钟：TTL 用例不能真的 sleep 30 s。
@@ -1533,7 +1533,7 @@ func TestSearchCacheSWREpochChangeRebuildsSynchronously(t *testing.T) {
 	}
 }
 
-// TestSearchCacheSWRDisabledRebuildsSynchronously 钉住配置开关（YMM_CACHE_SWR=0）：
+// TestSearchCacheSWRDisabledRebuildsSynchronously 钉住配置开关（YSMCLOSET_CACHE_SWR=0）：
 // 关掉 SWR 后 stale 一律按 miss 处理——TTL 到期就是同步重建，行为退回 §10/§11 的样子。
 func TestSearchCacheSWRDisabledRebuildsSynchronously(t *testing.T) {
 	cfg := DefaultConfig()

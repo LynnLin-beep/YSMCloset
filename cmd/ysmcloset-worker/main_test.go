@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
 )
 
 const fixtureAlpha = "../../fixtures/synthetic/plain-dir/alpha"
@@ -171,11 +171,11 @@ func TestRegistryDecodeThroughRealWorkerProcess(t *testing.T) {
 		t.Skip("go toolchain not in PATH; skipping subprocess e2e")
 	}
 	binDir := t.TempDir()
-	bin := filepath.Join(binDir, "ymm-worker")
+	bin := filepath.Join(binDir, "ysmcloset-worker")
 	build := exec.Command("go", "build", "-o", bin, ".")
 	build.Stderr = os.Stderr
 	if err := build.Run(); err != nil {
-		t.Fatalf("go build ymm-worker: %v", err)
+		t.Fatalf("go build ysmcloset-worker: %v", err)
 	}
 
 	stage := t.TempDir()

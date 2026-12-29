@@ -1,4 +1,4 @@
--- 0001_init.sql — YMM 初始 schema（M1 冻结版）
+-- 0001_init.sql — YSMCloset 初始 schema（M1 冻结版）
 --
 -- 约定：
 --   * 所有时间戳为 UTC 微秒整数（INTEGER），便于游标比较与跨平台一致。

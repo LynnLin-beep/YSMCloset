@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
-	"github.com/ysm-model-manager/ymm/tests/testdb"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/tests/testdb"
 )
 
 // 本文件是 ingest 自动分组与备注预填的行为测试（ADR 0003 §3/§5、设计稿 §7/§9）。

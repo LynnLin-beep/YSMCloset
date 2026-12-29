@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // errPayloadTooLarge 是请求体超限的内部哨兵；映射为 413。

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestAdminReviewPreviewRoutes 覆盖审核预览的两条管理路由。

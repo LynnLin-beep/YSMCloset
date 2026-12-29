@@ -9,9 +9,9 @@
 # 退出码：0 = 全部步骤通过；非 0 = 失败（错误信息里带步骤名）。
 #
 # 产物（默认 $ROOT/dist/release/）：
-#   ymm-<version>-linux-amd64.tar.gz
-#   ymm-<version>-linux-arm64.tar.gz
-#   ymm-<version>-windows-amd64.zip
+#   ysmcloset-<version>-linux-amd64.tar.gz
+#   ysmcloset-<version>-linux-arm64.tar.gz
+#   ysmcloset-<version>-windows-amd64.zip
 #   SHA256SUMS
 #   VERSION.txt            （同时打进每个压缩包）
 #
@@ -55,7 +55,7 @@ BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 GO_VERSION="$(go version | awk '{print $3}')"
 SAFE_VERSION="$(printf '%s' "$VERSION" | tr '/ ' '--')"
 
-WORK="$(mktemp -d "$TMPDIR/ymm-release.XXXXXX" 2>/dev/null || mktemp -d)"
+WORK="$(mktemp -d "$TMPDIR/ysmcloset-release.XXXXXX" 2>/dev/null || mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT_DIR"
 
@@ -99,17 +99,17 @@ for target in "${TARGETS[@]}"; do
   goarch="${target#*/}"
   suffix=""
   [ "$goos" = "windows" ] && suffix=".exe"
-  dir="$STAGE/ymm-$SAFE_VERSION-$goos-$goarch"
+  dir="$STAGE/ysmcloset-$SAFE_VERSION-$goos-$goarch"
   mkdir -p "$dir/bin"
   GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
     go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
-      -o "$dir/bin/ymm$suffix" ./cmd/ymm \
-    || fail "编译 ymm ($target) 失败"
+      -o "$dir/bin/ysmcloset$suffix" ./cmd/ysmcloset \
+    || fail "编译 ysmcloset ($target) 失败"
   GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
     go build -trimpath -ldflags "-s -w" \
-      -o "$dir/bin/ymm-worker$suffix" ./cmd/ymm-worker \
-    || fail "编译 ymm-worker ($target) 失败"
-  ok "$target：$(stat -c %s "$dir/bin/ymm$suffix") + $(stat -c %s "$dir/bin/ymm-worker$suffix") 字节"
+      -o "$dir/bin/ysmcloset-worker$suffix" ./cmd/ysmcloset-worker \
+    || fail "编译 ysmcloset-worker ($target) 失败"
+  ok "$target：$(stat -c %s "$dir/bin/ysmcloset$suffix") + $(stat -c %s "$dir/bin/ysmcloset-worker$suffix") 字节"
 done
 
 # ---- 3) 组装发布目录树 ----------------------------------------------------
@@ -118,7 +118,7 @@ step "3) 组装发布目录树（bin/ web/ docs/ packaging/ VERSION.txt）"
 for target in "${TARGETS[@]}"; do
   goos="${target%/*}"
   goarch="${target#*/}"
-  dir="$STAGE/ymm-$SAFE_VERSION-$goos-$goarch"
+  dir="$STAGE/ysmcloset-$SAFE_VERSION-$goos-$goarch"
   cp -R web/dist "$dir/web"
   install -d "$dir/docs/operations"
   for f in docs/operations/deployment.md docs/operations/runbook.md README.md; do
@@ -136,7 +136,7 @@ go:           $GO_VERSION
 target:       $goos/$goarch
 web_build:    $web_via
 storage:      MariaDB 10.11+（schema 迁移 ${MIG_COUNT} 个，当前版本 ${MIG_VER}；SQLite 为可选备选后端）
-verified:     linux/amd64（本机 x64 实测：构建、打包、解包后执行 ymm version）
+verified:     linux/amd64（本机 x64 实测：构建、打包、解包后执行 ysmcloset version）
 unverified:   windows/amd64（仅交叉编译，未在 Windows 11 x64 实机运行）
               linux/arm64（仅交叉编译，未在 arm64 机器运行）
 TXT
@@ -262,7 +262,7 @@ ARCHIVES=()
 for target in "${TARGETS[@]}"; do
   goos="${target%/*}"
   goarch="${target#*/}"
-  name="ymm-$SAFE_VERSION-$goos-$goarch"
+  name="ysmcloset-$SAFE_VERSION-$goos-$goarch"
   if [ "$goos" = "windows" ]; then
     archive="$OUT_DIR/$name.zip"
     if [ -n "$ZIPTOOL" ]; then
@@ -295,35 +295,35 @@ assert_eq() { [ "$1" = "$2" ] || fail "$3（期望 $1，实际 $2）"; }
 for target in "${TARGETS[@]}"; do
   goos="${target%/*}"
   goarch="${target#*/}"
-  dir="$STAGE/ymm-$SAFE_VERSION-$goos-$goarch"
+  dir="$STAGE/ysmcloset-$SAFE_VERSION-$goos-$goarch"
   if [ "$goos" = "windows" ]; then
-    assert_eq "4d5a" "$(od -An -tx1 -N 2 "$dir/bin/ymm.exe" | tr -d ' \n')" "ymm.exe 不是 PE（缺 MZ）"
-    assert_eq "6486" "$(pe_machine "$dir/bin/ymm.exe")" "ymm.exe 的 Machine 不是 x86-64"
-    assert_eq "6486" "$(pe_machine "$dir/bin/ymm-worker.exe")" "ymm-worker.exe 的 Machine 不是 x86-64"
+    assert_eq "4d5a" "$(od -An -tx1 -N 2 "$dir/bin/ysmcloset.exe" | tr -d ' \n')" "ysmcloset.exe 不是 PE（缺 MZ）"
+    assert_eq "6486" "$(pe_machine "$dir/bin/ysmcloset.exe")" "ysmcloset.exe 的 Machine 不是 x86-64"
+    assert_eq "6486" "$(pe_machine "$dir/bin/ysmcloset-worker.exe")" "ysmcloset-worker.exe 的 Machine 不是 x86-64"
     ok "windows/amd64：两个 PE32+ 都是 0x8664（x86-64）"
   elif [ "$goarch" = "amd64" ]; then
-    assert_eq "3e00" "$(elf_machine "$dir/bin/ymm")" "linux/amd64 的 e_machine 不是 0x3e"
+    assert_eq "3e00" "$(elf_machine "$dir/bin/ysmcloset")" "linux/amd64 的 e_machine 不是 0x3e"
     ok "linux/amd64：ELF e_machine=0x3e"
   else
-    assert_eq "b700" "$(elf_machine "$dir/bin/ymm")" "linux/arm64 的 e_machine 不是 0xb7（AArch64）"
+    assert_eq "b700" "$(elf_machine "$dir/bin/ysmcloset")" "linux/arm64 的 e_machine 不是 0xb7（AArch64）"
     ok "linux/arm64：ELF e_machine=0xb7（AArch64）"
   fi
 done
 
 # 回读归档条目（证明压缩包可读、条目没丢）
 if [ -n "$ZIPTOOL" ]; then
-  "$ZIPTOOL" -l "$OUT_DIR/ymm-$SAFE_VERSION-windows-amd64.zip" >"$WORK/zip-list.txt" \
+  "$ZIPTOOL" -l "$OUT_DIR/ysmcloset-$SAFE_VERSION-windows-amd64.zip" >"$WORK/zip-list.txt" \
     || fail "zip 回读失败"
-  grep -q "bin/ymm.exe" "$WORK/zip-list.txt" || fail "zip 里没有 bin/ymm.exe"
-  grep -q "bin/ymm-worker.exe" "$WORK/zip-list.txt" || fail "zip 里没有 bin/ymm-worker.exe"
+  grep -q "bin/ysmcloset.exe" "$WORK/zip-list.txt" || fail "zip 里没有 bin/ysmcloset.exe"
+  grep -q "bin/ysmcloset-worker.exe" "$WORK/zip-list.txt" || fail "zip 里没有 bin/ysmcloset-worker.exe"
   grep -q "web/index.html" "$WORK/zip-list.txt" || fail "zip 里没有 web/index.html"
   ok "zip 回读：$(tail -1 "$WORK/zip-list.txt")"
 else
-  ( cd "$OUT_DIR" && unzip -l "ymm-$SAFE_VERSION-windows-amd64.zip" >/dev/null ) || fail "unzip -l 失败"
+  ( cd "$OUT_DIR" && unzip -l "ysmcloset-$SAFE_VERSION-windows-amd64.zip" >/dev/null ) || fail "unzip -l 失败"
   ok "zip 回读通过（unzip -l）"
 fi
-tar -tzf "$OUT_DIR/ymm-$SAFE_VERSION-linux-amd64.tar.gz" >"$WORK/tar-list.txt" || fail "tar 回读失败"
-for want in "bin/ymm" "bin/ymm-worker" "web/index.html" "VERSION.txt"; do
+tar -tzf "$OUT_DIR/ysmcloset-$SAFE_VERSION-linux-amd64.tar.gz" >"$WORK/tar-list.txt" || fail "tar 回读失败"
+for want in "bin/ysmcloset" "bin/ysmcloset-worker" "web/index.html" "VERSION.txt"; do
   grep -q "/$want\$" "$WORK/tar-list.txt" || fail "tar 里没有 $want"
 done
 ok "tar.gz 回读：$(wc -l <"$WORK/tar-list.txt" | tr -d ' ') 个条目"
@@ -331,11 +331,11 @@ ok "tar.gz 回读：$(wc -l <"$WORK/tar-list.txt" | tr -d ' ') 个条目"
 # 解包实跑（本机是 linux/amd64，只有这个目标可执行）
 unpack="$WORK/unpack"
 mkdir -p "$unpack"
-tar -xzf "$OUT_DIR/ymm-$SAFE_VERSION-linux-amd64.tar.gz" -C "$unpack" || fail "解包失败"
-got_version="$("$unpack/ymm-$SAFE_VERSION-linux-amd64/bin/ymm" version)"
-assert_eq "$VERSION" "$got_version" "解包后的 ymm version 与发布版本号不符"
-"$unpack/ymm-$SAFE_VERSION-linux-amd64/bin/ymm-worker" --help >/dev/null 2>&1 || true
-ok "解包后实跑：bin/ymm version → $got_version"
+tar -xzf "$OUT_DIR/ysmcloset-$SAFE_VERSION-linux-amd64.tar.gz" -C "$unpack" || fail "解包失败"
+got_version="$("$unpack/ysmcloset-$SAFE_VERSION-linux-amd64/bin/ysmcloset" version)"
+assert_eq "$VERSION" "$got_version" "解包后的 ysmcloset version 与发布版本号不符"
+"$unpack/ysmcloset-$SAFE_VERSION-linux-amd64/bin/ysmcloset-worker" --help >/dev/null 2>&1 || true
+ok "解包后实跑：bin/ysmcloset version → $got_version"
 
 # ---- 7) 校验和与清单 ------------------------------------------------------
 
@@ -351,11 +351,11 @@ go:           $GO_VERSION
 web_build:    $web_via
 targets:      ${TARGETS[*]}
 storage:      MariaDB 10.11+（schema 迁移 ${MIG_COUNT} 个，当前版本 ${MIG_VER}；SQLite 为可选备选后端）
-verified:     linux/amd64（本机 x64 实测：构建、打包、解包后执行 ymm version）
+verified:     linux/amd64（本机 x64 实测：构建、打包、解包后执行 ysmcloset version）
 unverified:   windows/amd64（仅交叉编译，未在 Windows 11 x64 实机运行）
               linux/arm64（仅交叉编译，未在 arm64 机器运行）
-backup:       ymm backup --db-dsn "\$YMM_DB_DSN" --out /backup/ymm-\$(date +%F).sql
-rollback:     没有 down 迁移；回滚 = ymm restore（见 scripts/upgrade-rollback-drill.sh）
+backup:       ysmcloset backup --db-dsn "\$YSMCLOSET_DB_DSN" --out /backup/ysmcloset-\$(date +%F).sql
+rollback:     没有 down 迁移；回滚 = ysmcloset restore（见 scripts/upgrade-rollback-drill.sh）
 TXT
 ok "SHA256SUMS：$(grep -c . "$OUT_DIR/SHA256SUMS") 条"
 

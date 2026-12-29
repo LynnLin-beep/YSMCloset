@@ -11,8 +11,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 type fakeAppService struct {
@@ -178,8 +178,8 @@ func TestClassifySkipsLowConfidence(t *testing.T) {
 }
 
 func TestConfigFromEnvFailClosed(t *testing.T) {
-	t.Setenv("YMM_AI_BASE_URL", "")
-	t.Setenv("YMM_AI_MODEL", "")
+	t.Setenv("YSMCLOSET_AI_BASE_URL", "")
+	t.Setenv("YSMCLOSET_AI_MODEL", "")
 	cfg := ConfigFromEnv()
 	if cfg.Enabled() {
 		t.Fatal("未配置环境变量时 AI 分类器应默认关闭（fail-closed）")

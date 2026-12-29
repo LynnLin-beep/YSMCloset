@@ -4,7 +4,7 @@ import { InvalidIRError, parsePreviewIR } from './ir';
 
 function minimalIR(): Record<string, unknown> {
   return {
-    schema: 'ymm.preview/1',
+    schema: 'ysmcloset.preview/1',
     modelId: 'm1',
     revisionId: 'r1',
     scene: {
@@ -60,7 +60,7 @@ describe('parsePreviewIR (browser-side validation)', () => {
 
   it('rejects an unknown schema before rendering anything', () => {
     const value = minimalIR();
-    value.schema = 'ymm.preview/2';
+    value.schema = 'ysmcloset.preview/2';
     expect(() => parsePreviewIR(value)).toThrow(InvalidIRError);
   });
 

@@ -1,4 +1,4 @@
-// Package domain 定义 YMM 的领域类型。本包不含 I/O，不依赖任何适配器。
+// Package domain 定义 YSMCloset 的领域类型。本包不含 I/O，不依赖任何适配器。
 //
 // 冻结契约：以下类型与常量被 persistence/httpapi/search/preview 各层共享，
 // 修改需同步 api/openapi.yaml、api/preview-ir.schema.json 与 docs/superpowers/plans 下计划。

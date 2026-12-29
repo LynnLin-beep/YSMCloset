@@ -47,6 +47,6 @@ ALTER TABLE models
     FOREIGN KEY (group_id) REFERENCES model_groups (id) ON DELETE SET NULL;
 
 -- 逐根的下载开关（设计稿 §3.2.1）：默认 1 = 不额外限制；
--- 真正的总开关是 YMM_ALLOW_PACKAGE_DOWNLOAD（默认关，见 app.Config.AllowPackageDownload）。
+-- 真正的总开关是 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD（默认关，见 app.Config.AllowPackageDownload）。
 ALTER TABLE roots
     ADD COLUMN IF NOT EXISTS download_enabled TINYINT(1) NOT NULL DEFAULT 1;

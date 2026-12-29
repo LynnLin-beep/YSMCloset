@@ -5,13 +5,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 本文件钉住「词元重写」的**写放大**与**锁足迹**：
 //
-// 症状（2026-11-30 现场）：并行灌库（ymm-bench gen，4 写手 × 200 模型/事务）在
+// 症状（2026-11-30 现场）：并行灌库（ysmcloset-bench gen，4 写手 × 200 模型/事务）在
 // model_terms 上 1213 死锁，`WithTx` 三次尝试全部撞死。InnoDB 死锁记录显示两方
 // 同时在 PRIMARY 的 supremum 处等 X insert intention，各自又持有同一页上
 // `model-0002600` 的一批 X 记录锁。

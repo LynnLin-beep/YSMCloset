@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // Normalize 执行检索归一：NFKC → Unicode casefold → 空白折叠。

@@ -14,12 +14,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
 )
 
 func TestGroupsParseAllowsFlagsAfterPositionals(t *testing.T) {
-	// 运维很自然会写 `ymm groups merge mg-1 mdl-a --db-dsn …`：
+	// 运维很自然会写 `ysmcloset groups merge mg-1 mdl-a --db-dsn …`：
 	// 若照搬 flag 包（遇位置参数即停），--db-dsn 会被当成一个 modelId。
 	g := newGroupsFlags("groups merge")
 	pos, err := g.parse([]string{"mg-1", "mdl-a", "--db-dsn", "/tmp/x.db", "--as", "admin"})

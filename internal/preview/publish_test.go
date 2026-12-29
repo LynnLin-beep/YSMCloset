@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
 )
 
 var updateGolden = flag.Bool("update", false, "update golden files")
@@ -224,7 +224,7 @@ func TestPublishRejectsInvalidIR(t *testing.T) {
 	p := NewPublisher(PublisherConfig{Root: root})
 	tx := newFixtureTx(7)
 	bundle := fixtureBundle(t)
-	bundle.IR = []byte(`{"schema":"ymm.preview/2"}`)
+	bundle.IR = []byte(`{"schema":"ysmcloset.preview/2"}`)
 
 	err := p.Publish(context.Background(), tx, "rev-alpha", 7, bundle)
 	if !errors.Is(err, domain.ErrValidation) {

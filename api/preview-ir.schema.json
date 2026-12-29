@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://ymm.local/schema/preview-ir/1.json",
+  "$id": "https://ysmcloset.local/schema/preview-ir/1.json",
   "title": "ModelIR v1",
-  "description": "YMM 预览中间表示。服务与浏览器共同校验：先本 Schema，再检查骨骼拓扑、唯一 ID、资源引用、数值有限与范围（设计稿 §6）。坐标统一右手系 Y 向上，16 个模型单位 = 1 个显示单位；角度为弧度，时间为秒；适配器负责原坐标/pivot/轴变换。",
+  "description": "YSMCloset 预览中间表示。服务与浏览器共同校验：先本 Schema，再检查骨骼拓扑、唯一 ID、资源引用、数值有限与范围（设计稿 §6）。坐标统一右手系 Y 向上，16 个模型单位 = 1 个显示单位；角度为弧度，时间为秒；适配器负责原坐标/pivot/轴变换。",
   "type": "object",
   "required": ["schema", "modelId", "revisionId", "scene", "resources", "clips", "warnings"],
   "additionalProperties": false,
   "properties": {
-    "schema": { "const": "ymm.preview/1" },
+    "schema": { "const": "ysmcloset.preview/1" },
     "modelId": { "type": "string", "minLength": 1, "maxLength": 128 },
     "revisionId": { "type": "string", "minLength": 1, "maxLength": 128 },
     "scene": {

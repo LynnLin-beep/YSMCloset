@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // snapshotSource 用受信快照路径实现 BoundedSource：只按相对路径读取，永远不暴露目录列举之外的入口。

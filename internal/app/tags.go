@@ -4,7 +4,7 @@ import (
 	"context"
 	"strconv"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Tags 列出标签定义（管理员）。

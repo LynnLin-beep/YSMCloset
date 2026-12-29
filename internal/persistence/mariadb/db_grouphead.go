@@ -1,6 +1,6 @@
 package mariadb
 
-// 本文件只放"物化组头开关"的装配面（设计稿 §14.2 的 `YMM_GROUP_HEAD=0`）。
+// 本文件只放"物化组头开关"的装配面（设计稿 §14.2 的 `YSMCLOSET_GROUP_HEAD=0`）。
 //
 // 为什么开关在适配器上而不是 app.Config 里：收敛发生在 SQL 里，读路径的形态由适配器决定；
 // app 层看不到也管不着"这一条查询是索引扫还是全扫聚合"。app.Config 只保留同名的
@@ -14,7 +14,7 @@ package mariadb
 // （怀疑物化列坏了、doctor 报了不一致）与对照测试，不是常规配置。
 //
 // 为什么用 setter 而不是 Open 的参数：Open 的签名被 cmd/tests/parity 等十几处调用，
-// 为一个排障开关改签名只会制造无谓的改动面；而跨进程配置仍走 YMM_GROUP_HEAD（wire 负责读）。
+// 为一个排障开关改签名只会制造无谓的改动面；而跨进程配置仍走 YSMCLOSET_GROUP_HEAD（wire 负责读）。
 func (db *DB) SetGroupHead(enabled bool) {
 	if db == nil {
 		return

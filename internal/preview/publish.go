@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
 )
 
 // 发布相关的稳定错误码（放在 domain.FieldError.Field，映射 422）。

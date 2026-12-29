@@ -19,7 +19,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // defaultCorrectionRatioPercent 是"需要补正的组占总组数的比例"超过多少时退回现算。
@@ -28,7 +28,7 @@ import (
 // 否则"同一份数据灌两边、逐字段对比"的 parity 虽然仍绿（结果相同），但一边快一边慢，
 // 排障时会以为是数据差异。取值依据见 mariadb/grouphead.go（50k×2 实测：52% 时快路径
 // 436 ms vs 现算 487 ms，26% 时 315 vs 526 ms）与 ADR 0008。
-// 可用 YMM_GROUP_HEAD_RATIO 覆盖（见 wire.GroupHeadRatio / DB.SetGroupHeadRatio）。
+// 可用 YSMCLOSET_GROUP_HEAD_RATIO 覆盖（见 wire.GroupHeadRatio / DB.SetGroupHeadRatio）。
 const defaultCorrectionRatioPercent = 50
 
 // correctionRatioPercent 返回生效的比例阈值（0 ⇒ 默认值）。
@@ -210,7 +210,7 @@ func (r *modelRepo) resolveGroupHeads(ctx context.Context, vis domain.Visibility
 	//
 	// needTotal=false（SkipTotal，缓存命中路径）时返回 0，与现算路径**逐字段一致**：
 	// 旧实现这里返回 len(rows)（可能是 limit+1），于是同一个请求在
-	// "物化组头 vs YMM_GROUP_HEAD=0" 两侧会看到 51 与 0 两种 TotalEstimate——
+	// "物化组头 vs YSMCLOSET_GROUP_HEAD=0" 两侧会看到 51 与 0 两种 TotalEstimate——
 	// 一个既不是总数、又随开关跳变的值，只会误导日志与指标。
 	total := 0
 	if needTotal {

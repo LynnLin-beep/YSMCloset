@@ -6,14 +6,14 @@ import (
 	"sort"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 本文件是历史数据回填（设计稿 §3.3）：把引入版本组之前入库、group_id 仍为 NULL
 // 的模型补上组归属。
 //
-// 为什么是**显式命令**（`ymm backfill-groups`）而不是启动时自动跑：
+// 为什么是**显式命令**（`ysmcloset backfill-groups`）而不是启动时自动跑：
 // 「group_id IS NULL AND group_locked = 0」对无版本号的模型永远成立（它们本就不该
 // 入组），启动自动回填会每次重扫全表并重写这批行，永远收敛不了。
 // 显式命令让"大库上一次全表重写"成为一次有意的运维动作，而不是每次启动的固定成本。

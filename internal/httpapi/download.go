@@ -7,22 +7,22 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // msgPackageTooLarge 是**下载端**的 413 文案：这里超限的是"要产出的包"，
 // 不是"客户端发来的请求体"（后者由 classify 的 msgPayloadTooLarge 覆盖）。
 //
 // 为什么值得一条独立文案：两种 413 的处置完全不同——请求体过大要分页或缩小请求，
-// 包过大要换版本/联系管理员调整 YMM_PACKAGE_MAX_BYTES，用同一句"request body too large"
+// 包过大要换版本/联系管理员调整 YSMCLOSET_PACKAGE_MAX_BYTES，用同一句"request body too large"
 // 会把人引到错误的方向。状态码与稳定码仍与 413 / PAYLOAD_TOO_LARGE 保持一致。
 const msgPackageTooLarge = "package exceeds the configured size limit"
 
 // msgPackageTooManyEntries 是"条目数超过上限"的专用文案。
 //
 // 与 msgPackageTooLarge 一样是 413 / PAYLOAD_TOO_LARGE，但处置不同：字节上限可以调
-// YMM_PACKAGE_MAX_BYTES 解决，条目数上限（资源保护）只能拆分来源或改常量——
+// YSMCLOSET_PACKAGE_MAX_BYTES 解决，条目数上限（资源保护）只能拆分来源或改常量——
 // 复用 size limit 文案会把运维引到调字节上限上。
 const msgPackageTooManyEntries = "package has too many entries"
 

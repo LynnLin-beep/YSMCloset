@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // nowUTC 返回统一精度的当前时间。
@@ -96,24 +96,24 @@ func countRows(t *testing.T, e *env, query string) int {
 	return n
 }
 
-// TestMain 预构建 ymm-worker 并注入 YMM_WORKER_PATH：
+// TestMain 预构建 ysmcloset-worker 并注入 YSMCLOSET_WORKER_PATH：
 // 解码链路需要真实子进程，测试不能在进程内伪造。
 func TestMain(m *testing.M) {
-	if os.Getenv("YMM_WORKER_PATH") == "" {
-		dir, err := os.MkdirTemp("", "ymm-testbin")
+	if os.Getenv("YSMCLOSET_WORKER_PATH") == "" {
+		dir, err := os.MkdirTemp("", "ysmcloset-testbin")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "TestMain: mktemp: %v\n", err)
 			os.Exit(1)
 		}
 		defer os.RemoveAll(dir)
-		bin := filepath.Join(dir, "ymm-worker")
-		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/ymm-worker")
+		bin := filepath.Join(dir, "ysmcloset-worker")
+		cmd := exec.Command("go", "build", "-o", bin, "../../cmd/ysmcloset-worker")
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 		if err := cmd.Run(); err != nil {
-			fmt.Fprintf(os.Stderr, "TestMain: build ymm-worker: %v\n", err)
+			fmt.Fprintf(os.Stderr, "TestMain: build ysmcloset-worker: %v\n", err)
 			os.Exit(1)
 		}
-		os.Setenv("YMM_WORKER_PATH", bin)
+		os.Setenv("YSMCLOSET_WORKER_PATH", bin)
 	}
 	os.Exit(m.Run())
 }

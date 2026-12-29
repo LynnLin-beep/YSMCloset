@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // policyRepo 是受限标签策略：tag_policies 存在行即"受限"，tag_policy_groups 为允许组。

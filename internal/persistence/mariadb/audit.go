@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // auditRepo 追加与查询审计。审计内容不含 token、完整本机路径、资产正文或敏感预览。

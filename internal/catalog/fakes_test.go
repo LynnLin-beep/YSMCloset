@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/catalog"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/catalog"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // testNow 是注入时钟的固定时刻：测试不得读真实时间。

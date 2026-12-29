@@ -12,7 +12,7 @@ package mariadb
 //	. scripts/env.sh && . scripts/ci-local-mariadb.sh
 //	go test ./internal/persistence/mariadb/ -run '^$' -bench 'GroupHead' -count=1 -benchtime=5x
 //
-// 基准库名默认 ymm_bench_50k_g2（round13 生成、group-size=2 的 50k 形态）；
+// 基准库名默认 ysmcloset_bench_50k_g2（round13 生成、group-size=2 的 50k 形态）；
 // 用一份**独立副本**（r22）跑，因为 Open 会应用 0005 迁移（新增两列 + 回填），
 // 不该改写被其它测量复用的原始数据集。
 
@@ -24,8 +24,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // benchDBName50kG2 是 50k 模型 / 25k 组（group-size=2）的基准库。
@@ -33,21 +33,21 @@ import (
 // 默认用 round22 的**副本**而不是原件：原件 schema_migrations 里有一条实验期留下的
 // 版本 5（不属于当前迁移集），Open 会据此认为 0005 已应用，于是跳过本次新增两列——
 // 测量会在"Unknown column is_group_head"上失败。副本建法见 round22-head-report.md。
-// 用 YMM_BENCH_DSN_50K 可以直接指定任何已迁移的 50k 库。
-const benchDBName50kG2 = "ymm_bench_50k_g2_r22"
+// 用 YSMCLOSET_BENCH_DSN_50K 可以直接指定任何已迁移的 50k 库。
+const benchDBName50kG2 = "ysmcloset_bench_50k_g2_r22"
 
 // openBench50k 打开基准库；库不存在时 Skip（不 Fake 一份小数据集：那就不是 §14.4 的口径）。
 func openBench50k(b *testing.B) *DB {
 	b.Helper()
-	dsn := os.Getenv("YMM_BENCH_DSN_50K")
+	dsn := os.Getenv("YSMCLOSET_BENCH_DSN_50K")
 	if dsn == "" {
-		base := os.Getenv("YMM_DB_DSN")
+		base := os.Getenv("YSMCLOSET_DB_DSN")
 		if base == "" {
-			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh（或设 YMM_BENCH_DSN_50K）")
+			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh（或设 YSMCLOSET_BENCH_DSN_50K）")
 		}
 		cfg, err := mysql.ParseDSN(base)
 		if err != nil {
-			b.Fatalf("parse YMM_DB_DSN: %v", err)
+			b.Fatalf("parse YSMCLOSET_DB_DSN: %v", err)
 		}
 		cfg.DBName = benchDBName50kG2
 		dsn = cfg.FormatDSN()
@@ -156,7 +156,7 @@ func BenchmarkGroupHeadRebuild50k(b *testing.B) {
 // 为什么需要单独量：阈值语义是"**不匹配行数** > 512 ⇒ 整条退回现算"。带关键词/分面筛选时，
 // "不匹配这个筛选的行"几乎就是全库（50k 行），所以这类请求在分组库上**基本都会退化**——
 // 结果正确、路径退回 collapsedGroupsSQL，但会先付一遍"各分支读到 513 行就停"的探测成本。
-// 这条基准就是那个探测成本的量级：对比同一请求在 `YMM_GROUP_HEAD=0`（直接现算）下的耗时。
+// 这条基准就是那个探测成本的量级：对比同一请求在 `YSMCLOSET_GROUP_HEAD=0`（直接现算）下的耗时。
 func BenchmarkGroupHeadFilteredRequest50k(b *testing.B) {
 	db := openBench50k(b)
 	defer db.Close()
@@ -201,7 +201,7 @@ func BenchmarkGroupHeadFilteredRequest50k(b *testing.B) {
 		if nRef != nMat || sumRef != sumMat {
 			b.Fatalf("%s: 两条路径不等（%d/%d vs %d/%d）", c.name, nRef, sumRef, nMat, sumMat)
 		}
-		b.Run(c.name+"_现算（YMM_GROUP_HEAD=0）", func(b *testing.B) {
+		b.Run(c.name+"_现算（YSMCLOSET_GROUP_HEAD=0）", func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				list(c.spec, false)
@@ -218,20 +218,20 @@ func BenchmarkGroupHeadFilteredRequest50k(b *testing.B) {
 
 // benchDBName50kRestricted 是 50k×2、带约 3% 受限数据的库（Fix round 2 的目标形态）：
 // 主体不持有受限标签授权的组时，被 ACL 挡掉的头约 736 个——正是"512 上限翻车"的现场。
-const benchDBName50kRestricted = "ymm_bench_50k_g2_v9"
+const benchDBName50kRestricted = "ysmcloset_bench_50k_g2_v9"
 
-// openBench50kRestricted 打开上面那个库；可用 YMM_BENCH_DSN_50K_RESTRICTED 覆盖。
+// openBench50kRestricted 打开上面那个库；可用 YSMCLOSET_BENCH_DSN_50K_RESTRICTED 覆盖。
 func openBench50kRestricted(b *testing.B) *DB {
 	b.Helper()
-	dsn := os.Getenv("YMM_BENCH_DSN_50K_RESTRICTED")
+	dsn := os.Getenv("YSMCLOSET_BENCH_DSN_50K_RESTRICTED")
 	if dsn == "" {
-		base := os.Getenv("YMM_DB_DSN")
+		base := os.Getenv("YSMCLOSET_DB_DSN")
 		if base == "" {
 			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh")
 		}
 		cfg, err := mysql.ParseDSN(base)
 		if err != nil {
-			b.Fatalf("parse YMM_DB_DSN: %v", err)
+			b.Fatalf("parse YSMCLOSET_DB_DSN: %v", err)
 		}
 		cfg.DBName = benchDBName50kRestricted
 		dsn = cfg.FormatDSN()

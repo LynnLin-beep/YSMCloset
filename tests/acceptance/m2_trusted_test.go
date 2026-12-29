@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // zipFixture 把目录打包成 zip，返回 zip 路径（用于「目录与 ZIP 语义一致」验收）。

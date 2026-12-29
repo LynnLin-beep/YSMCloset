@@ -17,7 +17,7 @@ cd "$ROOT"
 . scripts/env.sh
 . scripts/chrome-env.sh
 
-PORT="${YMM_VERIFY_PORT:-18999}"
+PORT="${YSMCLOSET_VERIFY_PORT:-18999}"
 URL="http://127.0.0.1:$PORT/verify.html"
 SHOT="$ROOT/docs/evidence/webgl-verify.png"
 LOG="$ROOT/.toolchain/tmp/verify-webgl.log"

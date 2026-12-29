@@ -7,12 +7,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // modelRepo 覆盖目录、检索与分面。可见性 SQL 只经 visibility.go 组装。
 //
-// noGroupHead 是物化组头读路径的**反向**开关（设计稿 §14.2、`YMM_GROUP_HEAD=0`）：
+// noGroupHead 是物化组头读路径的**反向**开关（设计稿 §14.2、`YSMCLOSET_GROUP_HEAD=0`）：
 // 物化是默认路径，零值 = 用物化。反向布尔与 domain.SearchSpec.Ungrouped / app.Config.CacheDisabled
 // 同一裁决——任何忘记赋值的构造点都退回"生产默认"，而不是静默换掉检索口径。
 type modelRepo struct {
@@ -28,7 +28,7 @@ type modelRepo struct {
 	// headFallback 指向 DB 上的"退回现算"计数器（nil ⇒ 不计数，用例里的裸 repo）。
 	headFallback *atomic.Int64
 	// groupHeadRatio 是"需要补正的组占总组数"的比例阈值（百分比；0 ⇒ 默认 50）。
-	// 来自 DB.SetGroupHeadRatio（wire 读 YMM_GROUP_HEAD_RATIO），见 correctionRatioPercent()。
+	// 来自 DB.SetGroupHeadRatio（wire 读 YSMCLOSET_GROUP_HEAD_RATIO），见 correctionRatioPercent()。
 	groupHeadRatio int
 }
 

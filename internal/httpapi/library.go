@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 分页与检索参数上限（与 api/openapi.yaml 一致）。
@@ -22,7 +22,7 @@ const (
 )
 
 // previewIRMediaType 是 ModelIR v1 的固定媒体类型。
-const previewIRMediaType = "application/vnd.ymm.preview-ir+json"
+const previewIRMediaType = "application/vnd.ysmcloset.preview-ir+json"
 
 // searchModels 处理 GET /models：关键词 + 五类分面 + 游标。
 func (s *server) searchModels(w http.ResponseWriter, r *http.Request) {

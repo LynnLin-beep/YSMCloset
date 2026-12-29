@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/app"
 )
 
 const (

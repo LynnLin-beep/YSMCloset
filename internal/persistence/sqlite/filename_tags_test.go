@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 本文件覆盖 ADR 0002（文件名 ↔ 自定义标签双向同步）在持久层落地的两件事：
@@ -19,7 +19,7 @@ import (
 
 // TestRootFilenameTags 覆盖列的默认值、写入、开关与持久化。
 func TestRootFilenameTags(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ymm.db")
+	path := filepath.Join(t.TempDir(), "ysmcloset.db")
 	db, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -269,7 +269,7 @@ func TestSourceRename(t *testing.T) {
 func TestFilenameTagsMigrationOnExistingDatabase(t *testing.T) {
 	target := filenameTagsMigration(t)
 
-	path := filepath.Join(t.TempDir(), "ymm.db")
+	path := filepath.Join(t.TempDir(), "ysmcloset.db")
 	pool, err := sql.Open("sqlite", buildDSN(path))
 	if err != nil {
 		t.Fatalf("open raw: %v", err)

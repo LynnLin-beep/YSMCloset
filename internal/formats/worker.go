@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // ProtocolVersion 是 worker 协议版本（api/worker-protocol.md，冻结）。
@@ -26,7 +26,7 @@ const (
 )
 
 // EnvUntrustedDecode 是操作员显式开关：只有 `on` 才在沙箱门控拒绝时仍允许解码。
-const EnvUntrustedDecode = "YMM_UNTRUSTED_DECODE"
+const EnvUntrustedDecode = "YSMCLOSET_UNTRUSTED_DECODE"
 
 // SnapshotHandle 指向只读输入快照。路径由主进程构造并受信。
 type SnapshotHandle struct {

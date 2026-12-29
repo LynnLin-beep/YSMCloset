@@ -12,7 +12,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestEnsurePatchableMatchesEditorPredicate 角色 × 可见性矩阵。

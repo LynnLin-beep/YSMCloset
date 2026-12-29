@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 本文件是 policy 测试用的最小 app.Tx 桩：只实现判定路径用到的仓储，

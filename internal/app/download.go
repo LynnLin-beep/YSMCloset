@@ -24,7 +24,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 const (
@@ -76,7 +76,7 @@ var errUnsafePackagePath = errors.New("app: unsafe package path")
 
 // ErrPackageTooManyEntries 表示源包条目数超过 maxPackageEntries。
 //
-// 为什么与"包太大"分开：调 YMM_PACKAGE_MAX_BYTES 解决不了它——条目数上限是资源
+// 为什么与"包太大"分开：调 YSMCLOSET_PACKAGE_MAX_BYTES 解决不了它——条目数上限是资源
 // 保护（堆/CPU/临时磁盘），处置是拆分来源或调整上限常量，不是放宽字节上限。
 // 对外仍是 413 PAYLOAD_TOO_LARGE（同一个大类），但文案不同，运维才不会被引到错方向。
 var ErrPackageTooManyEntries = errors.New("app: package has too many entries")

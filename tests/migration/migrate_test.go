@@ -10,12 +10,12 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "modernc.org/sqlite"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/migrate"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
-	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
-	"github.com/ysm-model-manager/ymm/tests/testdb"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/migrate"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
+	"github.com/ysmcloset/ysmcloset/tests/testdb"
 )
 
 // seedSQLite 用真实仓储往 SQLite 里写一批数据（模拟"旧库"）。

@@ -13,15 +13,15 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
 )
 
 func runTagsSync(args []string) error {
 	fs := flag.NewFlagSet("tags-sync", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（预览缓存）")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录（预览缓存）")
 	rootPath := fs.String("root", "", "要同步的根目录绝对路径（须已在管理器中登记）")
 	rootID := fs.String("root-id", "", "或直接给根 ID（与 --root 二选一）")
 	apply := fs.Bool("apply", false, "真正修改文件与数据库（默认只预演）")

@@ -12,8 +12,8 @@ fi
 "$ROOT/scripts/mariadb.sh" initdb >/dev/null
 
 SOCK="$ROOT/.toolchain/mariadb/run/mysqld.sock"
-export YMM_DB_DSN="ymm:ymm@unix($SOCK)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true"
-export YMM_DB_ADMIN_DSN="root@unix($SOCK)/?multiStatements=true"
+export YSMCLOSET_DB_DSN="ysmcloset:ysmcloset@unix($SOCK)/ysmcloset?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true"
+export YSMCLOSET_DB_ADMIN_DSN="root@unix($SOCK)/?multiStatements=true"
 echo "ci: MariaDB ready"
-echo "    YMM_DB_DSN=$YMM_DB_DSN"
-echo "    YMM_DB_ADMIN_DSN=$YMM_DB_ADMIN_DSN"
+echo "    YSMCLOSET_DB_DSN=$YSMCLOSET_DB_DSN"
+echo "    YSMCLOSET_DB_ADMIN_DSN=$YSMCLOSET_DB_ADMIN_DSN"

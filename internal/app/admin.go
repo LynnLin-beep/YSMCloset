@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // ---- 根目录与作业 ----

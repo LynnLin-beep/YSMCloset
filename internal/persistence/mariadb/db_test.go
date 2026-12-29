@@ -14,24 +14,24 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 测试环境约定（与 scripts/ci.sh、CI workflow 一致）：
 //
-//	YMM_DB_DSN        普通用户 DSN，形如 ymm:ymm@unix(<sock>)/ymm?...
-//	YMM_DB_ADMIN_DSN  管理员 DSN，形如 root@unix(<sock>)/?...（仅本机 socket）
+//	YSMCLOSET_DB_DSN        普通用户 DSN，形如 ysmcloset:ysmcloset@unix(<sock>)/ysmcloset?...
+//	YSMCLOSET_DB_ADMIN_DSN  管理员 DSN，形如 root@unix(<sock>)/?...（仅本机 socket）
 //
-// 每个测试用独立库 ymm_t_<随机>：用管理员连接建库、把普通 DSN 的库名替换掉，
+// 每个测试用独立库 ysmcloset_t_<随机>：用管理员连接建库、把普通 DSN 的库名替换掉，
 // 结束时 DROP。数据库不可达一律 t.Fatalf（不静默 skip），否则「本机没起库」会
 // 伪装成「持久层没问题」。
 func testDSNs(t *testing.T) (userDSN, adminDSN string) {
 	t.Helper()
-	userDSN = os.Getenv("YMM_DB_DSN")
-	adminDSN = os.Getenv("YMM_DB_ADMIN_DSN")
+	userDSN = os.Getenv("YSMCLOSET_DB_DSN")
+	adminDSN = os.Getenv("YSMCLOSET_DB_ADMIN_DSN")
 	if userDSN == "" || adminDSN == "" {
-		t.Fatalf("需要 MariaDB：先跑 scripts/mariadb.sh start && scripts/mariadb.sh initdb，并设置 YMM_DB_DSN/YMM_DB_ADMIN_DSN")
+		t.Fatalf("需要 MariaDB：先跑 scripts/mariadb.sh start && scripts/mariadb.sh initdb，并设置 YSMCLOSET_DB_DSN/YSMCLOSET_DB_ADMIN_DSN")
 	}
 	return userDSN, adminDSN
 }
@@ -42,7 +42,7 @@ func uniqueDBName() string {
 	if _, err := rand.Read(b[:]); err != nil {
 		panic("mariadb tests: crypto/rand: " + err.Error())
 	}
-	return "ymm_t_" + hex.EncodeToString(b[:])
+	return "ysmcloset_t_" + hex.EncodeToString(b[:])
 }
 
 // adminPool 用管理员 DSN 连接（库名为空：可以 CREATE/DROP DATABASE）。
@@ -50,7 +50,7 @@ func adminPool(t *testing.T, adminDSN string) *sql.DB {
 	t.Helper()
 	cfg, err := mysql.ParseDSN(adminDSN)
 	if err != nil {
-		t.Fatalf("parse YMM_DB_ADMIN_DSN: %v", err)
+		t.Fatalf("parse YSMCLOSET_DB_ADMIN_DSN: %v", err)
 	}
 	pool, err := sql.Open("mysql", cfg.FormatDSN())
 	if err != nil {
@@ -65,7 +65,7 @@ func adminPool(t *testing.T, adminDSN string) *sql.DB {
 
 // createTestDB 用管理员连接建一个独立的库，并把库权限授予普通用户。
 //
-// 之所以要 GRANT：CI 里的普通用户通常只有 `ymm.*` 的权限（没有建库权限，也没有
+// 之所以要 GRANT：CI 里的普通用户通常只有 `ysmcloset.*` 的权限（没有建库权限，也没有
 // 新库的访问权）。管理员连接负责建库与授权，被测代码仍然用普通 DSN 连库，
 // 保证测试覆盖的是生产用的那套权限。
 func createTestDB(t *testing.T, admin *sql.DB, name, userDSN string) {
@@ -128,7 +128,7 @@ func dsnForDB(t *testing.T, userDSN, dbName string) string {
 	t.Helper()
 	cfg, err := mysql.ParseDSN(userDSN)
 	if err != nil {
-		t.Fatalf("parse YMM_DB_DSN: %v", err)
+		t.Fatalf("parse YSMCLOSET_DB_DSN: %v", err)
 	}
 	cfg.DBName = dbName
 	return cfg.FormatDSN()

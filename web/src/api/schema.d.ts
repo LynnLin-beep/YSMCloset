@@ -350,7 +350,7 @@ export interface paths {
         };
         /**
          * 下载该版本的源包（受控，默认关闭；流式返回）
-         * @description 前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、 全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、 目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、 包大小 ≤ YMM_PACKAGE_MAX_BYTES（默认 512 MiB）。 目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径）， 不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。 任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。 错误语义（对外契约）： - 不可见 / 未发布 / 来源不活跃一律 **404**（不可见即不存在，不泄露评审阶段）； - 下载未开启（全局开关或根级开关关闭、根已停用）一律 **403 DOWNLOAD_DISABLED**，
+         * @description 前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、 全局开关 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、 目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、 包大小 ≤ YSMCLOSET_PACKAGE_MAX_BYTES（默认 512 MiB）。 目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径）， 不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。 任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。 错误语义（对外契约）： - 不可见 / 未发布 / 来源不活跃一律 **404**（不可见即不存在，不泄露评审阶段）； - 下载未开启（全局开关或根级开关关闭、根已停用）一律 **403 DOWNLOAD_DISABLED**，
          *       语义是"这里不提供下载"，不是状态冲突；
          *     - 路径守卫失败（根外、符号链接、非普通文件或目录、目标消失）→ **404**； - 超过大小上限 → **413 PAYLOAD_TOO_LARGE**。 HEAD **不受支持**，返回 405 METHOD_NOT_ALLOWED（`Allow: GET`）。 原因：Go 1.22+ 的 GET 路由同时匹配 HEAD，若放行就会完整打包（大目录 = 数十秒 CPU + 一份临时 zip）而响应体被丢弃，且不写 model.package_download 审计—— 等于零痕迹地反复消耗资源。本路由的语义是"取走一个 zip"，探活没有意义。 大小上限按**交付物**判定：估算计入每条目的 zip 结构开销（本地头 + 中央目录 + 两次名字）， 条目数上限 10000，且在写入过程中与收尾时各复查一次落盘字节，绝不交付超限包。
          */
@@ -408,7 +408,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description 源包（交付物）超过 YMM_PACKAGE_MAX_BYTES，或条目数超过上限（10000）， code = PAYLOAD_TOO_LARGE。两种原因的文案不同： - 体积超限："package exceeds the configured size limit"（调字节上限可解决）； - 条目数超限："package has too many entries"（调字节上限解决不了，需拆分来源）。 两者都与"请求体过大"区分（处置方向完全不同）。 */
+                /** @description 源包（交付物）超过 YSMCLOSET_PACKAGE_MAX_BYTES，或条目数超过上限（10000）， code = PAYLOAD_TOO_LARGE。两种原因的文案不同： - 体积超限："package exceeds the configured size limit"（调字节上限可解决）； - 条目数超限："package has too many entries"（调字节上限解决不了，需拆分来源）。 两者都与"请求体过大"区分（处置方向完全不同）。 */
                 413: {
                     headers: {
                         [name: string]: unknown;
@@ -554,13 +554,13 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description ModelIR v1（application/vnd.ymm.preview-ir+json） */
+                /** @description ModelIR v1（application/vnd.ysmcloset.preview-ir+json） */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/vnd.ymm.preview-ir+json": Record<string, never>;
+                        "application/vnd.ysmcloset.preview-ir+json": Record<string, never>;
                     };
                 };
                 404: components["responses"]["NotFound"];
@@ -739,7 +739,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/vnd.ymm.preview-ir+json": Record<string, never>;
+                        "application/vnd.ysmcloset.preview-ir+json": Record<string, never>;
                     };
                 };
                 404: components["responses"]["NotFound"];
@@ -2187,7 +2187,7 @@ export interface components {
             trusted: boolean;
             /** @description 是否参与「文件名 ↔ 自定义标签」双向同步（会重命名用户文件，默认 false） */
             filenameTags: boolean;
-            /** @description 该根是否允许下载原包（全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 之外的第二道收紧， 默认 true = 不额外限制）。两处都允许才放行；关闭任一处即收紧。 */
+            /** @description 该根是否允许下载原包（全局开关 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD 之外的第二道收紧， 默认 true = 不额外限制）。两处都允许才放行；关闭任一处即收紧。 */
             downloadEnabled: boolean;
             /** Format: date-time */
             createdAt: string;
@@ -2325,7 +2325,7 @@ export interface components {
             allowCreateTags: boolean;
             /** @description 覆盖默认自动应用置信度门槛（0.01–1.0） */
             minConfidence?: number;
-            /** @description 单次覆盖多模态贴图视觉开关；不传则继承服务端 YMM_AI_VISION */
+            /** @description 单次覆盖多模态贴图视觉开关；不传则继承服务端 YSMCLOSET_AI_VISION */
             useVision?: boolean;
         };
         ClassifyTagRef: {

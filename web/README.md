@@ -1,4 +1,4 @@
-# YMM Web（T13 前端与查看器）
+# YSMCloset Web（T13 前端与查看器）
 
 Vite + React + TypeScript（strict）+ Three.js（WebGL2）。构建产物 `web/dist`，由 Go 服务同源嵌入。
 
@@ -39,7 +39,7 @@ pnpm -C web dev           # 开发服务器；/api 代理到 http://127.0.0.1:80
 
 ## 与其它 shard 的契约假设（需要 httpapi 对齐）
 
-1. **CSRF Cookie**：客户端从同源非 HttpOnly Cookie `ymm_csrf` 读取令牌，写入 `X-CSRF-Token`。
+1. **CSRF Cookie**：客户端从同源非 HttpOnly Cookie `ysmcloset_csrf` 读取令牌，写入 `X-CSRF-Token`。
    启动时会先 `GET /api/v1/me` 给服务端机会种 Cookie；如果 httpapi 采用其它名称/下发方式，需同步 `src/api/client.ts`。
 2. **审核 `If-Match`**：httpapi 使用 `"r-<revisionId>-<generation>"`。`version` 来自 `GET /admin/reviews`
    响应的 `version` 字段（domain.ReviewItem 有该字段），但**冻结的 `api/openapi.yaml` 的 ReviewItem 未声明它**，

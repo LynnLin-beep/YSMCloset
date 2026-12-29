@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# YMM 性能基线一键复现（设计稿 §10）。
+# YSMCloset 性能基线一键复现（设计稿 §10）。
 #
 # 用法：
 #   scripts/perf-baseline.sh                 # 50,000 模型 / 250,000 关联（约 5-10 分钟）
 #   scripts/perf-baseline.sh --quick         # 2,000 模型，用于快速冒烟
 #                                            # 注意：gen 会 DROP 并重建基准库，--quick 会把
 #                                            # 已有的 50,000 数据集覆盖成 2,000（--skip-gen 不会）
-#   scripts/perf-baseline.sh --skip-gen      # 复用已有 ymm_bench 库（只重跑测量）
+#   scripts/perf-baseline.sh --skip-gen      # 复用已有 ysmcloset_bench 库（只重跑测量）
 #   scripts/perf-baseline.sh --models 10000  # 自定义规模
 #   scripts/perf-baseline.sh --group-size 3  # 生成「有组库」：每 3 个模型一组
 #                                            # （经 modelversion.Parse + Models.AssignGroup
@@ -40,7 +40,7 @@ CONC_ITERATIONS=500
 CONCURRENCY=10
 WARMUP=50
 SKIP_GEN=0
-DB=ymm_bench
+DB=ysmcloset_bench
 GROUP_SIZE=0
 ANALYZE=1
 GROUPED=1
@@ -87,8 +87,8 @@ scripts/mariadb.sh sql -e "SELECT VERSION() AS mariadb_version, @@innodb_buffer_
 
 echo
 echo "== 2/5 编译 =="
-BIN="$ROOT/.toolchain/tmp/ymm-bench"
-go build -o "$BIN" ./cmd/ymm-bench
+BIN="$ROOT/.toolchain/tmp/ysmcloset-bench"
+go build -o "$BIN" ./cmd/ysmcloset-bench
 echo "ok: $BIN"
 
 COMMON=(-db "$DB")

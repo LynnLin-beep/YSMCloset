@@ -1,12 +1,12 @@
 openapi: 3.1.0
 info:
-  title: YMM API
+  title: YSMCloset API
   version: 1.0.0
   description: |
-    YSM Model Manager 的 HTTP 契约（冻结稿）。
+    YSMCloset 的 HTTP 契约（冻结稿）。
 
     通用约定：
-    - 认证走 `ymm_session` Cookie（HttpOnly / SameSite=Lax / 生产 HTTPS 加 Secure）。
+    - 认证走 `ysmcloset_session` Cookie（HttpOnly / SameSite=Lax / 生产 HTTPS 加 Secure）。
     - 写请求必须带 `X-CSRF-Token` 且 `Origin` 校验通过。
     - 不可见资源与不存在资源统一返回 `404`，角色不足返回 `403`。
     - 所有响应带 `Cache-Control: private, no-store`。
@@ -174,9 +174,9 @@ paths:
       summary: 下载该版本的源包（受控，默认关闭；流式返回）
       description: >-
         前置条件**全部**满足才返回字节流：版本可见且已发布、来源 active、
-        全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、
+        全局开关 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD 打开、根 roots.download_enabled 打开、
         目标路径通过路径守卫（根内、无符号链接、普通文件或目录）、
-        包大小 ≤ YMM_PACKAGE_MAX_BYTES（默认 512 MiB）。
+        包大小 ≤ YSMCLOSET_PACKAGE_MAX_BYTES（默认 512 MiB）。
         目录包现场打 zip 并流式返回：zip 条目使用相对路径（不含根路径），
         不跟随符号链接；临时 zip 在响应结束后删除，请求取消时中止并清理。
         任何守卫失败都在写出第一个字节之前返回错误——不会出现半截 zip。
@@ -238,7 +238,7 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '413':
           description: >-
-            源包（交付物）超过 YMM_PACKAGE_MAX_BYTES，或条目数超过上限（10000），
+            源包（交付物）超过 YSMCLOSET_PACKAGE_MAX_BYTES，或条目数超过上限（10000），
             code = PAYLOAD_TOO_LARGE。两种原因的文案不同：
             - 体积超限："package exceeds the configured size limit"（调字节上限可解决）；
             - 条目数超限："package has too many entries"（调字节上限解决不了，需拆分来源）。
@@ -304,9 +304,9 @@ paths:
       summary: 已审 IR（仅对当前发布版本与当前可见用户开放）
       responses:
         '200':
-          description: ModelIR v1（application/vnd.ymm.preview-ir+json）
+          description: ModelIR v1（application/vnd.ysmcloset.preview-ir+json）
           content:
-            application/vnd.ymm.preview-ir+json:
+            application/vnd.ysmcloset.preview-ir+json:
               schema: { type: object }
         '404': { $ref: '#/components/responses/NotFound' }
   /models/{id}/revisions/{rev}/resources/{rid}:
@@ -381,7 +381,7 @@ paths:
         '200':
           description: ModelIR v1
           content:
-            application/vnd.ymm.preview-ir+json:
+            application/vnd.ysmcloset.preview-ir+json:
               schema: { type: object }
         '404': { $ref: '#/components/responses/NotFound' }
   /admin/reviews/{rev}/resources/{rid}:
@@ -961,7 +961,7 @@ components:
     sessionCookie:
       type: apiKey
       in: cookie
-      name: ymm_session
+      name: ysmcloset_session
   responses:
     Unauthorized:
       description: 未认证或会话失效
@@ -1304,7 +1304,7 @@ components:
         downloadEnabled:
           type: boolean
           description: >-
-            该根是否允许下载原包（全局开关 YMM_ALLOW_PACKAGE_DOWNLOAD 之外的第二道收紧，
+            该根是否允许下载原包（全局开关 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD 之外的第二道收紧，
             默认 true = 不额外限制）。两处都允许才放行；关闭任一处即收紧。
         createdAt: { type: string, format: date-time }
     JobView:
@@ -1464,7 +1464,7 @@ components:
         apply: { type: boolean, default: false, description: "为 true 时达到置信度门槛后直接写入匹配标签" }
         allowCreateTags: { type: boolean, default: false, description: "仅管理员在 apply=true 时生效，允许创建建议的新规范标签" }
         minConfidence: { type: number, minimum: 0.01, maximum: 1, description: "覆盖默认自动应用置信度门槛（0.01–1.0）" }
-        useVision: { type: boolean, description: "单次覆盖多模态贴图视觉开关；不传则继承服务端 YMM_AI_VISION" }
+        useVision: { type: boolean, description: "单次覆盖多模态贴图视觉开关；不传则继承服务端 YSMCLOSET_AI_VISION" }
     ClassifyTagRef:
       type: object
       required: [type, name]

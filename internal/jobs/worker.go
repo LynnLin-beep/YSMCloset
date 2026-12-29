@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Run 是该 owner 的工作循环：Claim → 心跳 Renew（租期 1/3）→ 执行 → Finish。
@@ -162,7 +162,7 @@ func (q *Queue) runOne(ctx context.Context, owner string, job *domain.Job, fn fu
 type jobTimeoutError struct{ limit time.Duration }
 
 func (e *jobTimeoutError) Error() string {
-	return fmt.Sprintf("job exceeded time limit %s (tune YMM_JOB_TIMEOUT or investigate this source)", e.limit)
+	return fmt.Sprintf("job exceeded time limit %s (tune YSMCLOSET_JOB_TIMEOUT or investigate this source)", e.limit)
 }
 
 func (e *jobTimeoutError) Unwrap() error { return context.DeadlineExceeded }

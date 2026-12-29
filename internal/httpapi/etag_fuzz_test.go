@@ -3,7 +3,7 @@ package httpapi
 import (
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // FuzzParseIfMatch 把 If-Match 头当成敌意输入：它由客户端任意构造。

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 type fakePinger struct{ err error }

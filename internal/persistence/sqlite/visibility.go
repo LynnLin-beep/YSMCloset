@@ -1,7 +1,7 @@
 package sqlite
 
 import (
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 本文件是可见性谓词的**唯一**实现点（设计稿 §4.1/§4.2；计划 T3 要求 3）。

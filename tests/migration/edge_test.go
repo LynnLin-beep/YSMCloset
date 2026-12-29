@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/migrate"
-	"github.com/ysm-model-manager/ymm/tests/testdb"
+	"github.com/ysmcloset/ysmcloset/internal/migrate"
+	"github.com/ysmcloset/ysmcloset/tests/testdb"
 )
 
 // TestFreshCheckpointStillRefusesNonEmptyTarget 锁定一条硬性约束：

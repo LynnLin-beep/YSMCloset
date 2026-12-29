@@ -55,6 +55,6 @@ A≈C≈D≈E，唯一有差别的 B 是更慢。也就是说这 100 ms 就是**
 （库不在就 Skip）。任何人想再来一次，先跑它：
 
 ```
-YMM_BENCH_DSN=$(echo "$YMM_DB_DSN" | sed 's#/ymm?#/ymm_bench_h15?#') \
+YSMCLOSET_BENCH_DSN=$(echo "$YSMCLOSET_DB_DSN" | sed 's#/ysmcloset?#/ysmcloset_bench_h15?#') \
   go test ./internal/persistence/mariadb/ -run '^$' -bench CorrectionShape -count=1 -benchtime=6x
 ```

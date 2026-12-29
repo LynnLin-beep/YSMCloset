@@ -42,8 +42,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 const (
@@ -119,7 +119,7 @@ func (db *DB) facetParallelism() int {
 
 // SetFacetParallelism 设置分面分批的并发上限（0/负值 ⇒ 默认 4；1 ⇒ 串行）。
 //
-// 与 SetGroupHeadLimit 同一类旋钮：**性能开关**，跨进程配置走 YMM_FACET_PARALLEL（wire 读取）。
+// 与 SetGroupHeadLimit 同一类旋钮：**性能开关**，跨进程配置走 YSMCLOSET_FACET_PARALLEL（wire 读取）。
 // 关到 1 时行为与旧版逐字节相同（同一批 SQL、同一条连接），用于对照与排障。
 //
 // 可在运行期调用（与查询并发安全）：它整组替换 facetLimit 快照，正在飞的请求继续用
@@ -148,7 +148,7 @@ var _ app.Store = (*DB)(nil)
 
 // Open 打开 DSN 指向的数据库（库必须已存在）、应用挂起的迁移，返回可用的 *DB。
 //
-// DSN 形如 "ymm:ymm@unix(/path/mysqld.sock)/ymm?parseTime=false&loc=UTC&multiStatements=true"。
+// DSN 形如 "ysmcloset:ysmcloset@unix(/path/mysqld.sock)/ysmcloset?parseTime=false&loc=UTC&multiStatements=true"。
 // 连接参数会被规范化：ClientFoundRows 强制开启（见包注释第 2 条），
 // 连接排序规则缺省为 utf8mb4_bin。
 func Open(dsn string) (*DB, error) {
@@ -260,7 +260,7 @@ const (
 	// txRetryAttempts 是事务的总尝试次数（含首次）。
 	//
 	// 原为 3（首次 + 2 次重试），2026-11-30 实测不够（见 docs/adr/0004 的现场：
-	// ymm-bench 4 写手灌库在 2,600 模型处三次尝试全撞死，整次灌库中断）。用
+	// ysmcloset-bench 4 写手灌库在 2,600 模型处三次尝试全撞死，整次灌库中断）。用
 	// .toolchain/tmp/deadlocklab 在真实表上复刻"整段删 + 整段插"的写负载（8 写手 ×
 	// 40 事务 × 25 模型 × 50 词元，3 轮）后，两种失败率的对比是决定性的：
 	//

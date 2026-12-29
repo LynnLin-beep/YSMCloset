@@ -2,9 +2,9 @@ package mariadb
 
 // 本文件是"检索热路径"的基准：把 SearchVisible / facets 拆开量，避免只能看到"整条请求"。
 //
-// 用哪些库：默认 `ymm_bench`（50k 模型 / 25k 组 / 0% 受限），可用
-// YMM_BENCH_DSN_50K 指到别的基准库。库里没有数据时 b.Skip —— 基准不该自己造数据，
-// 数据集由 cmd/ymm-bench gen 生成（同一份数据才可比）。
+// 用哪些库：默认 `ysmcloset_bench`（50k 模型 / 25k 组 / 0% 受限），可用
+// YSMCLOSET_BENCH_DSN_50K 指到别的基准库。库里没有数据时 b.Skip —— 基准不该自己造数据，
+// 数据集由 cmd/ysmcloset-bench gen 生成（同一份数据才可比）。
 
 import (
 	"context"
@@ -12,28 +12,28 @@ import (
 	"testing"
 
 	mysqldrv "github.com/go-sql-driver/mysql"
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 func openSearchBench(b *testing.B) *DB {
 	b.Helper()
-	dsn := os.Getenv("YMM_BENCH_DSN_50K")
+	dsn := os.Getenv("YSMCLOSET_BENCH_DSN_50K")
 	if dsn == "" {
-		base := os.Getenv("YMM_DB_DSN")
+		base := os.Getenv("YSMCLOSET_DB_DSN")
 		if base == "" {
 			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh")
 		}
 		cfg, err := mysqldrv.ParseDSN(base)
 		if err != nil {
-			b.Fatalf("parse YMM_DB_DSN: %v", err)
+			b.Fatalf("parse YSMCLOSET_DB_DSN: %v", err)
 		}
-		cfg.DBName = "ymm_bench"
+		cfg.DBName = "ysmcloset_bench"
 		dsn = cfg.FormatDSN()
 	}
 	db, err := Open(dsn)
 	if err != nil {
-		b.Skipf("打开基准库失败（先跑 ymm-bench gen）: %v", err)
+		b.Skipf("打开基准库失败（先跑 ysmcloset-bench gen）: %v", err)
 	}
 	return db
 }

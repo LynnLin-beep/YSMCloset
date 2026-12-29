@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 本文件钉住 ADR 0008 的**判据**本身，而不是它的耗时——耗时会被同机其它负载污染，

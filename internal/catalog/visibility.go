@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // DefaultVisibility 是未注入 ModelVisibility 时的兜底判定。

@@ -12,10 +12,10 @@
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| Go 构建命令与 ldflags 注入 | `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.1.0-dockercheck" -o /tmp/ymm ./cmd/ymm` | 通过；产出 13.8 MB；`./ymm version` 输出 `0.1.0-dockercheck` |
-| worker 构建命令 | `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/ymm-worker ./cmd/ymm-worker` | 通过；产出 3.4 MB |
+| Go 构建命令与 ldflags 注入 | `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=0.1.0-dockercheck" -o /tmp/ysmcloset ./cmd/ysmcloset` | 通过；产出 13.8 MB；`./ysmcloset version` 输出 `0.1.0-dockercheck` |
+| worker 构建命令 | `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/ysmcloset-worker ./cmd/ysmcloset-worker` | 通过；产出 3.4 MB |
 | 前端构建命令（镜像里用的显式 node 调用） | `node node_modules/typescript/bin/tsc -p tsconfig.json --noEmit && node node_modules/vite/bin/vite.js build` | 通过；`web/dist/{index.html,assets/*}` 产出，35 modules，约 0.3 s |
-| COPY 源路径都存在 | `web/package.json`、`web/pnpm-lock.yaml`、`web/pnpm-workspace.yaml`、`go.mod`、`go.sum`、`cmd/ymm`、`cmd/ymm-worker` | 全部存在 |
+| COPY 源路径都存在 | `web/package.json`、`web/pnpm-lock.yaml`、`web/pnpm-workspace.yaml`、`go.mod`、`go.sum`、`cmd/ysmcloset`、`cmd/ysmcloset-worker` | 全部存在 |
 | 镜像 build 阶段的工具路径存在 | `web/node_modules/typescript/bin/tsc`、`web/node_modules/vite/bin/vite.js` | 存在（`pnpm install --ignore-scripts` 会产出同样布局） |
 | 构建上下文体积（.dockerignore 的必要性） | `du -sh .toolchain` = **4.2 G**，`.git` = 15 M，`bin` = 25 M | 不排除会让上下文膨胀 4 G+，多数 CI 直接失败/极慢 |
 
@@ -50,28 +50,28 @@
 
 ### 2.4 运行目标 A `gcr.io/distroless/static-debian12:nonroot`
 
-- **worker 同目录**：`COPY --from=build /out/ymm /out/ymm-worker /usr/local/bin/` 把两个二进制放在
-  同一目录。这是硬要求——`internal/wire` 的 `workerPath()` 先看 `filepath.Dir(os.Executable())/ymm-worker`，
+- **worker 同目录**：`COPY --from=build /out/ysmcloset /out/ysmcloset-worker /usr/local/bin/` 把两个二进制放在
+  同一目录。这是硬要求——`internal/wire` 的 `workerPath()` 先看 `filepath.Dir(os.Executable())/ysmcloset-worker`，
   再看 `PATH`，都没有时**不降级**，解码时才报 `WORKER_START`。分开放（例如把 worker 放到 /usr/bin）
   会让镜像“能启动、能检索、但预览永远失败”，是最容易漏的部署错误。
-- `HEALTHCHECK` 用 `ymm doctor --json`：distroless static 里没有 curl/wget/shell，`CMD ["..."]`
+- `HEALTHCHECK` 用 `ysmcloset doctor --json`：distroless static 里没有 curl/wget/shell，`CMD ["..."]`
   形式（exec 形式）不经过 shell，可行。但它只校验**数据库连通与 schema 可读**，不校验 HTTP；
   HTTP 就绪应由反代探测 `/healthz`。这一点已写进 deployment.md，不要当成“HTTP 健康检查”。
 - `USER nonroot:nonroot` + `EXPOSE 8080` + `CMD serve --addr 0.0.0.0:8080`：容器内必须监听
   0.0.0.0（否则端口映射无效）；对外只经反代，compose 里已把 publish 绑到 `127.0.0.1`。
-- `ENTRYPOINT ["/usr/local/bin/ymm"]` + `CMD [serve ...]`：`docker compose run --rm ymm user-init ...`
+- `ENTRYPOINT ["/usr/local/bin/ysmcloset"]` + `CMD [serve ...]`：`docker compose run --rm ysmcloset user-init ...`
   因此可用（覆盖 CMD，保留 ENTRYPOINT）。
-- **已知缺口**：distroless 里**没有 `mariadb-dump` / `mariadb` 客户端**，而 `cmd/ymm/dbadmin.go`
-  的 `findTool` 只在 `YMM_MARIADB_DUMP`/`YMM_MARIADB_ROOT`/仓库相对路径/`PATH` 里找。
-  结论：**这个 target 不能执行 `ymm backup` / `ymm restore`**。需要容器内备份时用下面的 target B，
+- **已知缺口**：distroless 里**没有 `mariadb-dump` / `mariadb` 客户端**，而 `cmd/ysmcloset/dbadmin.go`
+  的 `findTool` 只在 `YSMCLOSET_MARIADB_DUMP`/`YSMCLOSET_MARIADB_ROOT`/仓库相对路径/`PATH` 里找。
+  结论：**这个 target 不能执行 `ysmcloset backup` / `ysmcloset restore`**。需要容器内备份时用下面的 target B，
   或在宿主机/独立备份作业里跑 `mariadb-dump`（deployment.md 给了两种做法）。
-- `COPY --from=web /src/web/dist /usr/local/share/ymm/web`：所有权是 root，服务只需读，
+- `COPY --from=web /src/web/dist /usr/local/share/ysmcloset/web`：所有权是 root，服务只需读，
   非 root 用户可读（distroless 默认 0755）——满足；但 `--web-dir` 指向不存在的目录时
-  `ymm serve` 会 panic（本机已复现，见 deployment.md「已知问题」），所以容器**必须**带前端产物。
+  `ysmcloset serve` 会 panic（本机已复现，见 deployment.md「已知问题」），所以容器**必须**带前端产物。
 
 ### 2.5 运行目标 B `debian:bookworm-slim`（`--target runtime-debian`）
 
-- 装 `mariadb-client` 是为了让容器内 `ymm backup/restore` 可用；`curl` 让 HEALTHCHECK 能探 HTTP；
+- 装 `mariadb-client` 是为了让容器内 `ysmcloset backup/restore` 可用；`curl` 让 HEALTHCHECK 能探 HTTP；
   `tini` 作 PID 1 收尸（服务会 fork worker 子进程，PID 1 若不回收僵尸会堆积）。
 - `useradd --system --uid 10001`：与 target A 的 uid **不同**（65532 vs 10001）。挂同一份数据卷
   交叉运行两个 target 时要注意目录属主，否则不可写。这是有意留的“同一份档案、两套运行时”的坑，
@@ -92,10 +92,10 @@
 - `mariadb:10.11` + `--character-set-server=utf8mb4 --collation-server=utf8mb4_bin`：与
   ADR 0001 一致（归一在应用层，库层不做折叠）。
 - `depends_on: condition: service_healthy` + 官方镜像自带 `healthcheck.sh --connect --innodb`：
-  避免“数据库还没接受连接就启动 ymm”。注意：`healthcheck.sh` 的存在依据是官方镜像文档，
+  避免“数据库还没接受连接就启动 ysmcloset”。注意：`healthcheck.sh` 的存在依据是官方镜像文档，
   **未在本机验证**。
 - 3306 不 publish：只走 compose 网络。
-- `read_only: true` + `tmpfs /tmp`：rootfs 只读。风险：`ymm` 若在某处写非数据目录（例如把缓存写到
+- `read_only: true` + `tmpfs /tmp`：rootfs 只读。风险：`ysmcloset` 若在某处写非数据目录（例如把缓存写到
   cwd），会以 `EROFS` 失败——本机审查 `internal/wire` 只写 `<data-dir>/cache` 与 `<data-dir>/cache/.staging`，
   但**没有**在只读 rootfs 下实测过。
 - 应用账号权限：官方镜像创建的 `MARIADB_USER` 对 `MARIADB_DATABASE` 有全部权限，够迁移用
@@ -107,24 +107,24 @@
 ```bash
 # 1) 语法与构建（第一次会拉基础镜像；如需 arm64 也一并构建）
 docker buildx build --ignorefile packaging/docker/.dockerignore \
-  -f packaging/docker/Dockerfile -t ymm:dev --platform linux/amd64 --load .
-docker build -f packaging/docker/Dockerfile --target runtime-debian -t ymm:dev-debian .
+  -f packaging/docker/Dockerfile -t ysmcloset:dev --platform linux/amd64 --load .
+docker build -f packaging/docker/Dockerfile --target runtime-debian -t ysmcloset:dev-debian .
 
 # 2) 静态检查（如果装了 hadolint）
 hadolint packaging/docker/Dockerfile
 
-# 3) 运行期关键约束：worker 必须与 ymm 同目录
-docker run --rm --entrypoint /usr/local/bin/ymm ymm:dev doctor --json | head -20   # 需要 YMM_DB_DSN
-docker run --rm --entrypoint /bin/ls ymm:dev /usr/local/bin          # 期望同时看到 ymm 与 ymm-worker
+# 3) 运行期关键约束：worker 必须与 ysmcloset 同目录
+docker run --rm --entrypoint /usr/local/bin/ysmcloset ysmcloset:dev doctor --json | head -20   # 需要 YSMCLOSET_DB_DSN
+docker run --rm --entrypoint /bin/ls ysmcloset:dev /usr/local/bin          # 期望同时看到 ysmcloset 与 ysmcloset-worker
                                                                      # （distroless 无 ls → 见下）
 
 # 4) 端到端
-export YMM_DB_PASSWORD=devpassword YMM_DB_ROOT_PASSWORD=rootpassword
+export YSMCLOSET_DB_PASSWORD=devpassword YSMCLOSET_DB_ROOT_PASSWORD=rootpassword
 docker compose -f packaging/docker/compose.yaml up -d --build
 curl -s localhost:8080/healthz
-docker compose -f packaging/docker/compose.yaml run --rm --no-deps ymm user-init \
-  --data-dir /var/lib/ymm --username admin
-docker compose logs --tail=50 ymm
+docker compose -f packaging/docker/compose.yaml run --rm --no-deps ysmcloset user-init \
+  --data-dir /var/lib/ysmcloset --username admin
+docker compose logs --tail=50 ysmcloset
 docker compose down -v
 ```
 

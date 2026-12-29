@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/modelversion"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/modelversion"
 )
 
-// 本文件是历史数据回填（`ymm backfill-groups`）的行为测试（设计稿 §3.3、§9）。
+// 本文件是历史数据回填（`ysmcloset backfill-groups`）的行为测试（设计稿 §3.3、§9）。
 //
 // 回填面对的是引入版本组之前入库的模型：它们的 group_id 还是 NULL。
 // 断言的四件事（brief Step 1）：回填后同组、版本号正确、group_locked=1 不被改动、

@@ -1,4 +1,4 @@
-// Command ymm 是 YSM Model Manager 的服务入口。
+// Command ysmcloset 是 YSMCloset 的服务入口。
 //
 // 子命令：
 //
@@ -33,14 +33,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
-	"github.com/ysm-model-manager/ymm/internal/identity"
-	"github.com/ysm-model-manager/ymm/internal/jobs"
-	"github.com/ysm-model-manager/ymm/internal/platform"
-	"github.com/ysm-model-manager/ymm/internal/scanner"
-	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/identity"
+	"github.com/ysmcloset/ysmcloset/internal/jobs"
+	"github.com/ysmcloset/ysmcloset/internal/platform"
+	"github.com/ysmcloset/ysmcloset/internal/scanner"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
 )
 
 // version 由构建注入（-ldflags "-X main.version=..."）；未注入时为 dev。
@@ -95,13 +95,13 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ymm %s: %v\n", cmd, err)
+		fmt.Fprintf(os.Stderr, "ysmcloset %s: %v\n", cmd, err)
 		os.Exit(1)
 	}
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `用法: ymm <serve|scan|doctor|backup|restore|user-init|migrate-from-sqlite|migrate-to-sqlite|tags-sync|backfill-groups|groups> [flags]
+	fmt.Fprint(os.Stderr, `用法: ysmcloset <serve|scan|doctor|backup|restore|user-init|migrate-from-sqlite|migrate-to-sqlite|tags-sync|backfill-groups|groups> [flags]
 
   serve      启动 Web 服务（默认只监听 127.0.0.1）
   scan       对根目录执行一次对账
@@ -124,10 +124,10 @@ func usage() {
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	addr := fs.String("addr", "127.0.0.1:8080", "监听地址（默认仅 loopback）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（不得位于 SMB/NFS）")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录（不得位于 SMB/NFS）")
 	webDir := fs.String("web-dir", "web/dist", "前端静态目录（不存在时只提供 API）")
 	openBrowser := fs.Bool("open", false, "启动后打开系统浏览器（仅桌面便利功能）")
 	secureCookie := fs.Bool("secure-cookie", false, "会话 Cookie 加 Secure（生产 HTTPS 必须开启）")
@@ -139,7 +139,7 @@ func runServe(args []string) error {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	logger.Info("starting ymm", "version", version, "dataDir", *dataDir, "addr", *addr)
+	logger.Info("starting ysmcloset", "version", version, "dataDir", *dataDir, "addr", *addr)
 
 	dsn, sqlitePath, err := storageArgs(*dbDSN, *sqliteFlag)
 	if err != nil {
@@ -158,7 +158,7 @@ func runServe(args []string) error {
 	}
 
 	// 检索缓存生效配置打一行（设计稿 §10.6 / §11.5 的可观测项）：命中率不可见，配置也常被
-	// 环境变量悄悄改掉（例如运维为排障设了 YMM_CACHE_DISABLED=1 却忘了摘）。
+	// 环境变量悄悄改掉（例如运维为排障设了 YSMCLOSET_CACHE_DISABLED=1 却忘了摘）。
 	// 与 doctor 同源（wire.CacheConfig），两处不会各说一套。
 	{
 		cc := wire.CacheConfig()
@@ -185,7 +185,7 @@ func runServe(args []string) error {
 		go func() {
 			defer bgWG.Done()
 			logger.Info("job loop started")
-			if err := rt.RunJobLoop(ctx, "ymm-serve"); err != nil && !errors.Is(err, context.Canceled) {
+			if err := rt.RunJobLoop(ctx, "ysmcloset-serve"); err != nil && !errors.Is(err, context.Canceled) {
 				logger.Error("job loop stopped", "err", err)
 			}
 		}()
@@ -201,10 +201,10 @@ func runServe(args []string) error {
 	api := httpapi.New(rt.App, httpapi.Config{
 		CookieSecure:         *secureCookie,
 		AllowedOrigins:       splitCSV(*allowedOrigins),
-		LoginRatePerSecond:   envFloat("YMM_LOGIN_RATE"),
-		LoginBurst:           envCount("YMM_LOGIN_BURST"),
-		LoginIPRatePerSecond: envFloat("YMM_LOGIN_IP_RATE"),
-		LoginIPBurst:         envCount("YMM_LOGIN_IP_BURST"),
+		LoginRatePerSecond:   envFloat("YSMCLOSET_LOGIN_RATE"),
+		LoginBurst:           envCount("YSMCLOSET_LOGIN_BURST"),
+		LoginIPRatePerSecond: envFloat("YSMCLOSET_LOGIN_IP_RATE"),
+		LoginIPBurst:         envCount("YSMCLOSET_LOGIN_IP_BURST"),
 		Logf: func(format string, args ...any) {
 			logger.Error(fmt.Sprintf(format, args...))
 		},
@@ -236,7 +236,7 @@ func runServe(args []string) error {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "private, no-store")
 			_ = json.NewEncoder(w).Encode(map[string]string{
-				"service": "ymm",
+				"service": "ysmcloset",
 				"version": version,
 				"hint":    "API 在 /api/v1；前端未构建（pnpm -C web build）",
 			})
@@ -398,9 +398,9 @@ func sessionJanitor(ctx context.Context, db app.Store, log *slog.Logger) {
 
 func runScan(args []string) error {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录")
 	rootPath := fs.String("root", "", "要扫描的根目录绝对路径（须已在数据库中登记）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -453,9 +453,9 @@ func findRootByPath(db app.Store, path string) (domain.RootID, error) {
 
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录")
 	asJSON := fs.Bool("json", false, "以 JSON 输出")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -490,22 +490,22 @@ func runDoctor(args []string) error {
 		ratio = app.DefaultGroupHeadRatio
 	}
 	report["groupHead"] = fmt.Sprintf(
-		"materialized=%t correctionRatio=%d%% (YMM_GROUP_HEAD=0 退回现算；YMM_GROUP_HEAD_RATIO 调需要补正的组占比阈值)",
+		"materialized=%t correctionRatio=%d%% (YSMCLOSET_GROUP_HEAD=0 退回现算；YSMCLOSET_GROUP_HEAD_RATIO 调需要补正的组占比阈值)",
 		wire.GroupHeadEnabled(), ratio)
 
 	// 单作业上限（资源保护）：0 表示不设上限。doctor 展示它，运维排"作业一直 running"
 	// 时才知道自己被什么限制住了。
 	if timeout := wire.JobTimeout(); timeout > 0 {
-		report["jobTimeout"] = fmt.Sprintf("%s (YMM_JOB_TIMEOUT；超时按 quota 失败、不自动重排)", timeout)
+		report["jobTimeout"] = fmt.Sprintf("%s (YSMCLOSET_JOB_TIMEOUT；超时按 quota 失败、不自动重排)", timeout)
 	} else {
-		report["jobTimeout"] = "off (YMM_JOB_TIMEOUT=0：单作业无上限)"
+		report["jobTimeout"] = "off (YSMCLOSET_JOB_TIMEOUT=0：单作业无上限)"
 	}
 
 	if aiCfg := wire.AIConfig(); aiCfg.Enabled() {
-		report["aiClassifier"] = fmt.Sprintf("enabled model=%s minConfidence=%.2f vision=%t autoApply=%t allowCreateTags=%t (YMM_AI_BASE_URL/YMM_AI_MODEL)",
+		report["aiClassifier"] = fmt.Sprintf("enabled model=%s minConfidence=%.2f vision=%t autoApply=%t allowCreateTags=%t (YSMCLOSET_AI_BASE_URL/YSMCLOSET_AI_MODEL)",
 			aiCfg.Model, aiCfg.MinConfidence, aiCfg.Vision, aiCfg.AutoApply, aiCfg.AllowCreateTags)
 	} else {
-		report["aiClassifier"] = "disabled (未配置 YMM_AI_BASE_URL / YMM_AI_MODEL)"
+		report["aiClassifier"] = "disabled (未配置 YSMCLOSET_AI_BASE_URL / YSMCLOSET_AI_MODEL)"
 	}
 
 	// 数据库诊断：连不上不算 doctor 失败，但要把原因原样报出来。
@@ -527,9 +527,9 @@ func runDoctor(args []string) error {
 
 func runUserInit(args []string) error {
 	fs := flag.NewFlagSet("user-init", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	dataDir := fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录")
+	dataDir := fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录")
 	username := fs.String("username", "admin", "管理员用户名")
 	role := fs.String("role", string(domain.RoleAdmin), "角色（admin/editor/viewer）")
 	password := fs.String("password", "", "指定口令（留空则生成一次性口令）")
@@ -680,7 +680,7 @@ var _ = jobs.DefaultLease
 
 func runBackup(args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	out := fs.String("out", "", "备份输出文件路径（.sql）")
 	if err := fs.Parse(args); err != nil {
@@ -717,7 +717,7 @@ func runBackup(args []string) error {
 
 func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
-	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	sqliteFlag := fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
 	in := fs.String("in", "", "备份文件路径（.sql）")
 	skipBackup := fs.Bool("skip-pre-backup", false, "恢复前不做现场备份（默认会先 dump 一份）")

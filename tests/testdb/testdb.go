@@ -21,12 +21,12 @@ import (
 
 // Create 创建一个独立的测试库并返回它的 DSN；测试结束自动 DROP 并收回授权。
 //
-// 需要环境变量 YMM_DB_DSN（普通用户）与 YMM_DB_ADMIN_DSN（管理员，能建库与授权）。
+// 需要环境变量 YSMCLOSET_DB_DSN（普通用户）与 YSMCLOSET_DB_ADMIN_DSN（管理员，能建库与授权）。
 // 缺失时直接失败而不是跳过——否则「本机没起库」会伪装成「测试通过」。
 func Create(t *testing.T) string {
 	t.Helper()
 	base, admin := dsns(t)
-	name := fmt.Sprintf("ymm_t_%d_%d", os.Getpid(), rand.Int63())
+	name := fmt.Sprintf("ysmcloset_t_%d_%d", os.Getpid(), rand.Int63())
 	user, host := userHost(t, base)
 
 	adminDB := open(t, admin)
@@ -59,11 +59,11 @@ func Create(t *testing.T) string {
 // dsns 读取并校验环境变量。
 func dsns(t *testing.T) (base, admin string) {
 	t.Helper()
-	base = strings.TrimSpace(os.Getenv("YMM_DB_DSN"))
-	admin = strings.TrimSpace(os.Getenv("YMM_DB_ADMIN_DSN"))
+	base = strings.TrimSpace(os.Getenv("YSMCLOSET_DB_DSN"))
+	admin = strings.TrimSpace(os.Getenv("YSMCLOSET_DB_ADMIN_DSN"))
 	if base == "" || admin == "" {
 		t.Fatalf("需要 MariaDB：先跑 `scripts/mariadb.sh start && scripts/mariadb.sh initdb`，" +
-			"再 `. scripts/ci-local-mariadb.sh`（设置 YMM_DB_DSN / YMM_DB_ADMIN_DSN）")
+			"再 `. scripts/ci-local-mariadb.sh`（设置 YSMCLOSET_DB_DSN / YSMCLOSET_DB_ADMIN_DSN）")
 	}
 	return base, admin
 }
@@ -86,7 +86,7 @@ func userHost(t *testing.T, dsn string) (user, host string) {
 	t.Helper()
 	cfg, err := mysql.ParseDSN(dsn)
 	if err != nil {
-		t.Fatalf("testdb: 解析 YMM_DB_DSN: %v", err)
+		t.Fatalf("testdb: 解析 YSMCLOSET_DB_DSN: %v", err)
 	}
 	host = "localhost"
 	if cfg.Net != "" && cfg.Net != "unix" {
@@ -97,7 +97,7 @@ func userHost(t *testing.T, dsn string) (user, host string) {
 		}
 	}
 	if cfg.User == "" {
-		t.Fatal("testdb: YMM_DB_DSN 缺少用户名")
+		t.Fatal("testdb: YSMCLOSET_DB_DSN 缺少用户名")
 	}
 	return cfg.User, host
 }

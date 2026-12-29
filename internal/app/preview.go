@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Preview 返回已审 IR 与资源清单。

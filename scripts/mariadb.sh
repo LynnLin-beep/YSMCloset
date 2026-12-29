@@ -28,9 +28,9 @@ ERRLOG="$RUN/error.log"
 CLIENT="$ROOTDIR/usr/bin/mariadb"
 DAEMON="$ROOTDIR/usr/sbin/mariadbd"
 
-DB_NAME="${YMM_DB_NAME:-ymm}"
-DB_USER="${YMM_DB_USER:-ymm}"
-DB_PASS="${YMM_DB_PASS:-ymm}"
+DB_NAME="${YSMCLOSET_DB_NAME:-ysmcloset}"
+DB_USER="${YSMCLOSET_DB_USER:-ysmcloset}"
+DB_PASS="${YSMCLOSET_DB_PASS:-ysmcloset}"
 
 export LD_LIBRARY_PATH="$ROOTDIR/usr/lib/x86_64-linux-gnu:$ROOTDIR/lib/x86_64-linux-gnu"
 
@@ -79,7 +79,7 @@ start() {
     --pid-file="$PID" \
     --skip-networking \
     --tmpdir="$PREFIX/tmp" \
-    --innodb-buffer-pool-size="${YMM_INNODB_BUFFER_POOL:-128M}" \
+    --innodb-buffer-pool-size="${YSMCLOSET_INNODB_BUFFER_POOL:-128M}" \
     --character-set-server=utf8mb4 \
     --collation-server=utf8mb4_bin \
     --log-error="$ERRLOG" \

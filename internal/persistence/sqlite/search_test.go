@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // searchFixture 是检索/分面专用数据集。
@@ -784,7 +784,7 @@ func TestSearchProbesGroupsOncePerRequest(t *testing.T) {
 				t.Fatalf("unexpected Tx implementation %T", atx)
 			}
 			rec.querier = sqltx.q
-			// 物化组头（§14）是默认路径；本用例钉的是**现算收敛**那一条（YMM_GROUP_HEAD=0）
+			// 物化组头（§14）是默认路径；本用例钉的是**现算收敛**那一条（YSMCLOSET_GROUP_HEAD=0）
 			// 的 SQL 形状，所以显式关掉物化。物化路径的形状由 TestGroupHeadReadPathShape 钉住。
 			repo := &modelRepo{q: rec, noGroupHead: true}
 			_, err := repo.SearchVisible(ctx, vis, spec)
@@ -1480,7 +1480,7 @@ func TestFacetsVisibleIssuesNoListQuery(t *testing.T) {
 //
 // SkipTotal 的语义是"不要付计数的代价"（缓存命中路径自己带总数）。旧实现在物化组头
 // 路径上把 len(rows)（可能等于 limit+1）当 total 返回，而现算路径返回 0 —— 同一个请求
-// 在 YMM_GROUP_HEAD 开关两侧会看到 51 与 0 两种 TotalEstimate，既不是总数、又会随开关
+// 在 YSMCLOSET_GROUP_HEAD 开关两侧会看到 51 与 0 两种 TotalEstimate，既不是总数、又会随开关
 // 跳变，只会误导日志与指标。
 func TestSkipTotalEstimateIsZeroOnBothPaths(t *testing.T) {
 	db := openTestDB(t)

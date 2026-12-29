@@ -46,7 +46,7 @@ export function LoginPage({ onSuccess }: LoginPageProps): ReactNode {
   return (
     <main className="login">
       <form className="login-card" onSubmit={(event) => void submit(event)}>
-        <h1>YMM 模型管理器</h1>
+        <h1>YSMCloset</h1>
         <p className="muted">使用本地账户登录。没有匿名注册，也没有默认密码。</p>
         <label>
           用户名

@@ -1,4 +1,4 @@
-// Command ymm-worker 是独立解析入口。
+// Command ysmcloset-worker 是独立解析入口。
 //
 // 约束（设计稿 §7.1、api/worker-protocol.md）：
 //   - 不监听任何网络端口，不访问数据库，不接收任意目标路径。
@@ -15,8 +15,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/ysm-model-manager/ymm/internal/formats"
-	"github.com/ysm-model-manager/ymm/internal/platform"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/platform"
 )
 
 // maxRequestBytes 是单条请求上限（主进程只会发很小的控制消息）。
@@ -54,11 +54,11 @@ func run(ctx context.Context, in io.Reader, out, errw io.Writer) int {
 			})
 			continue
 		}
-		fmt.Fprintf(errw, "ymm-worker: operation=%s request=%s\n", req.Operation, req.RequestID)
+		fmt.Fprintf(errw, "ysmcloset-worker: operation=%s request=%s\n", req.Operation, req.RequestID)
 		writeResponse(out, errw, formats.ServeWorker(ctx, req))
 	}
 	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(errw, "ymm-worker: stdin error: %v\n", err)
+		fmt.Fprintf(errw, "ysmcloset-worker: stdin error: %v\n", err)
 		return 1
 	}
 	return 0
@@ -68,10 +68,10 @@ func run(ctx context.Context, in io.Reader, out, errw io.Writer) int {
 func writeResponse(out, errw io.Writer, resp formats.Response) {
 	line, err := formats.EncodeLine(resp)
 	if err != nil {
-		fmt.Fprintf(errw, "ymm-worker: cannot encode response: %v\n", err)
+		fmt.Fprintf(errw, "ysmcloset-worker: cannot encode response: %v\n", err)
 		return
 	}
 	if _, err := out.Write(append(line, '\n')); err != nil {
-		fmt.Fprintf(errw, "ymm-worker: cannot write response: %v\n", err)
+		fmt.Fprintf(errw, "ysmcloset-worker: cannot write response: %v\n", err)
 	}
 }

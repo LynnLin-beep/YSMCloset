@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
 )
 
 // 本文件把"不可信模型文件 → 解析 → IR"整条链路交给 fuzz。

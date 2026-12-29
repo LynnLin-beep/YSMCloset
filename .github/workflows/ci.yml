@@ -11,8 +11,8 @@ permissions:
 # 存储后端是 MariaDB（见 docs/adr/0001-storage-mariadb.md）：
 # Go 测试需要一个真实数据库实例，用 service container 提供。
 env:
-  YMM_DB_DSN: 'ymm:ymm@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true'
-  YMM_DB_ADMIN_DSN: 'root@tcp(127.0.0.1:3306)/?multiStatements=true'
+  YSMCLOSET_DB_DSN: 'ysmcloset:ysmcloset@tcp(127.0.0.1:3306)/ysmcloset?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true'
+  YSMCLOSET_DB_ADMIN_DSN: 'root@tcp(127.0.0.1:3306)/?multiStatements=true'
 
 jobs:
   go:
@@ -22,9 +22,9 @@ jobs:
         image: mariadb:10.11
         env:
           MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: '1'
-          MARIADB_DATABASE: ymm
-          MARIADB_USER: ymm
-          MARIADB_PASSWORD: ymm
+          MARIADB_DATABASE: ysmcloset
+          MARIADB_USER: ysmcloset
+          MARIADB_PASSWORD: ysmcloset
         ports:
           - 3306:3306
         options: >-

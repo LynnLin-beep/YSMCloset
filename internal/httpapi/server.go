@@ -3,7 +3,7 @@ package httpapi
 import (
 	"net/http"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/app"
 )
 
 // server 持有依赖与配置；所有处理器都是它的方法。

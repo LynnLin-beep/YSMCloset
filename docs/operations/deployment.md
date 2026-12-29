@@ -30,17 +30,17 @@
 - 库与账号（口令换成自己的；生产按最小权限给）：
 
 ```sql
-CREATE DATABASE ymm CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
-CREATE USER 'ymm'@'%' IDENTIFIED BY '<强口令>';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON ymm.* TO 'ymm'@'%';
+CREATE DATABASE ysmcloset CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE USER 'ysmcloset'@'%' IDENTIFIED BY '<强口令>';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON ysmcloset.* TO 'ysmcloset'@'%';
 ```
 
 - **必须 `utf8mb4_bin`**：归一（NFKC + casefold）在应用层做，库层不得再做大小写/重音折叠。
 - 迁移在服务启动时自动执行（`schema_migrations` 表），所以账号需要 `CREATE/ALTER/INDEX/REFERENCES`。
-- DSN 通过 `--db-dsn` 或环境变量 `YMM_DB_DSN` 提供，**没有隐式默认值**：
+- DSN 通过 `--db-dsn` 或环境变量 `YSMCLOSET_DB_DSN` 提供，**没有隐式默认值**：
 
 ```text
-ymm:<口令>@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true
+ysmcloset:<口令>@tcp(127.0.0.1:3306)/ysmcloset?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true
 ```
 
   口令里的 `@ : / ?` 必须 percent-encode。容器内主机名写服务名（如 `mariadb`）而不是 `127.0.0.1`。
@@ -62,7 +62,7 @@ ymm:<口令>@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&col
 三形态通用（口令只打印一次）：
 
 ```bash
-ymm user-init --data-dir <data-dir> --username admin     # 需要 YMM_DB_DSN
+ysmcloset user-init --data-dir <data-dir> --username admin     # 需要 YSMCLOSET_DB_DSN
 ```
 
 ### 1.4 监听与入口
@@ -78,7 +78,7 @@ ymm user-init --data-dir <data-dir> --username admin     # 需要 YMM_DB_DSN
 ```bash
 . scripts/env.sh
 scripts/build-release.sh                     # 版本号默认取 git describe
-# 产物：dist/release/ymm-<version>-{linux-amd64.tar.gz,linux-arm64.tar.gz,windows-amd64.zip}
+# 产物：dist/release/ysmcloset-<version>-{linux-amd64.tar.gz,linux-arm64.tar.gz,windows-amd64.zip}
 #       dist/release/{SHA256SUMS,VERSION.txt}
 ```
 
@@ -95,15 +95,15 @@ scripts/build-release.sh                     # 版本号默认取 git describe
    PASS linux/arm64：ELF e_machine=0xb7（AArch64）
    PASS zip 回读：32 entries, 18034809 bytes uncompressed
    PASS tar.gz 回读：33 个条目
-   PASS 解包后实跑：bin/ymm version → 4688f48-dirty
+   PASS 解包后实跑：bin/ysmcloset version → 4688f48-dirty
 ```
 
 发行包结构：
 
 ```text
-ymm-<version>-<os>-<arch>/
-  bin/ymm[.exe]          服务与运维 CLI
-  bin/ymm-worker[.exe]   解析 worker（必须与 ymm 同目录）
+ysmcloset-<version>-<os>-<arch>/
+  bin/ysmcloset[.exe]          服务与运维 CLI
+  bin/ysmcloset-worker[.exe]   解析 worker（必须与 ysmcloset 同目录）
   web/                   前端静态目录
   docs/operations/{deployment,runbook}.md
   packaging/             systemd 单元、Dockerfile/compose、Windows 说明
@@ -113,13 +113,13 @@ ymm-<version>-<os>-<arch>/
 ### 2.2 首次部署（Linux x64，实测流程）
 
 ```bash
-tar -xzf ymm-<version>-linux-amd64.tar.gz
-cd ymm-<version>-linux-amd64
+tar -xzf ysmcloset-<version>-linux-amd64.tar.gz
+cd ysmcloset-<version>-linux-amd64
 
-export YMM_DB_DSN='ymm:<口令>@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true'
+export YSMCLOSET_DB_DSN='ysmcloset:<口令>@tcp(127.0.0.1:3306)/ysmcloset?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true'
 
-bin/ymm user-init --data-dir ~/.local/share/ymm --username admin
-bin/ymm serve --data-dir ~/.local/share/ymm --web-dir ./web --addr 127.0.0.1:8080
+bin/ysmcloset user-init --data-dir ~/.local/share/ysmcloset --username admin
+bin/ysmcloset serve --data-dir ~/.local/share/ysmcloset --web-dir ./web --addr 127.0.0.1:8080
 # 浏览器打开 http://127.0.0.1:8080
 ```
 
@@ -139,7 +139,7 @@ level=INFO msg="shutting down"
 
 要点：
 
-- `--open` **不生效**：本版实现里它是显式空操作（`cmd/ymm/main.go` 的 `_ = openBrowser`）。
+- `--open` **不生效**：本版实现里它是显式空操作（`cmd/ysmcloset/main.go` 的 `_ = openBrowser`）。
   桌面便利性请自己写快捷方式（先起服务再打开 `http://127.0.0.1:8080`）。
 - `Ctrl-C` / `kill -TERM` 会走优雅停止（内部最多等 10s），退出码 0。
 - 数据目录会自建 `data/`、`cache/`、`cache/.staging`；不需要手工建。
@@ -153,85 +153,85 @@ level=INFO msg="shutting down"
 
 ### 3.1 单元文件
 
-见 `packaging/systemd/ymm.service`。它的关键约束：
+见 `packaging/systemd/ysmcloset.service`。它的关键约束：
 
 | 指令 | 值 | 为什么 |
 |---|---|---|
-| `User` / `Group` | `ymm` / `ymm` | 非特权账号；数据目录属主 |
-| `EnvironmentFile` | `/etc/ymm/ymm.env` | `YMM_DB_DSN` 只在这一处配置，`ExecStart` 不重复 `--db-dsn` |
-| `ExecStart` | `/opt/ymm/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm --web-dir /opt/ymm/web` | 默认只监听 loopback |
-| `ExecStartPre` | 检查 `/opt/ymm/web/index.html` 存在 | `--web-dir` 不存在时 `serve` 会 panic（§9 问题 1），先把它变成可读的启动失败 |
+| `User` / `Group` | `ysmcloset` / `ysmcloset` | 非特权账号；数据目录属主 |
+| `EnvironmentFile` | `/etc/ysmcloset/ysmcloset.env` | `YSMCLOSET_DB_DSN` 只在这一处配置，`ExecStart` 不重复 `--db-dsn` |
+| `ExecStart` | `/opt/ysmcloset/ysmcloset serve --addr 127.0.0.1:8080 --data-dir /var/lib/ysmcloset --web-dir /opt/ysmcloset/web` | 默认只监听 loopback |
+| `ExecStartPre` | 检查 `/opt/ysmcloset/web/index.html` 存在 | `--web-dir` 不存在时 `serve` 会 panic（§9 问题 1），先把它变成可读的启动失败 |
 | `NoNewPrivileges` | `yes` | 禁止 setuid 提权 |
 | `ProtectSystem` | `strict` | 整棵树只读，只留 `ReadWritePaths` |
-| `ReadWritePaths` | `/var/lib/ymm` | 服务唯一需要写的路径（`data/`、`cache/`、`cache/.staging`） |
-| `StateDirectory` | `ymm` | 由 systemd 建 `/var/lib/ymm` 并 chown，省掉手工 mkdir |
+| `ReadWritePaths` | `/var/lib/ysmcloset` | 服务唯一需要写的路径（`data/`、`cache/`、`cache/.staging`） |
+| `StateDirectory` | `ysmcloset` | 由 systemd 建 `/var/lib/ysmcloset` 并 chown，省掉手工 mkdir |
 | `Restart` / `RestartSec` | `on-failure` / `5s` | 数据库不可用时退避重试，不做无限紧循环 |
-| `KillSignal` | `SIGTERM` | `ymm` 只监听 `SIGTERM`/`os.Interrupt` |
+| `KillSignal` | `SIGTERM` | `ysmcloset` 只监听 `SIGTERM`/`os.Interrupt` |
 | `TimeoutStopSec` | `30s` | 必须 > 应用内部 10s 停机超时，否则优雅停止会被 SIGKILL 打断 |
 | `KillMode` | `mixed` | SIGTERM 只给主进程；超时后再整组 SIGKILL，避免 worker 变孤儿 |
 
-**`ymm-worker` 不需要单独的单元**：它不是常驻进程，而是 `ymm serve` 的作业循环在每次解码时
+**`ysmcloset-worker` 不需要单独的单元**：它不是常驻进程，而是 `ysmcloset serve` 的作业循环在每次解码时
 按任务拉起（`internal/formats/worker.go` 的 `ProcessRunner`），完成后退出；生命周期归服务单元管。
 给它单独建常驻单元只会造出「没有任务却常驻」或「停服漏杀」的问题。
 
 **系统级限制有行为副作用**：`RestrictNamespaces=yes` 会拒掉 `unshare(CLONE_NEWUSER)`，而
-`internal/platform` 的沙箱能力探测正是用它试探（`ymm doctor` 里的 `userns`/`decodeAllowed`）。
+`internal/platform` 的沙箱能力探测正是用它试探（`ysmcloset doctor` 里的 `userns`/`decodeAllowed`）。
 副作用是：未标记可信的根一律「只索引、不产预览」。要保留沙箱内解码就把这一行改成
-`RestrictNamespaces=~user`，并用 `ymm doctor` 复核 `decodeAllowed`——这一步本环境无法实测。
+`RestrictNamespaces=~user`，并用 `ysmcloset doctor` 复核 `decodeAllowed`——这一步本环境无法实测。
 
 ### 3.2 哪些部分其实已经验证过（但仍不足以标“已验证”）
 
 | 应用侧行为 | 怎么验的 | 结果 |
 |---|---|---|
 | `SIGTERM` → 优雅停止、退出码 0 | 解包发行物后 `kill -TERM`，`wait` 取退出码 | 退出码 0，日志 `shutting down` |
-| 内部停机超时 10s | 读 `cmd/ymm/main.go`（`Shutdown` 用 `10*time.Second`） | 因此 `TimeoutStopSec=30s` |
+| 内部停机超时 10s | 读 `cmd/ysmcloset/main.go`（`Shutdown` 用 `10*time.Second`） | 因此 `TimeoutStopSec=30s` |
 | 只写 `<data-dir>` | 实测数据目录内容 + 读 `internal/wire`（只 `MkdirAll(<data>/data)`、`<data>/cache`、`<data>/cache/.staging`） | 唯一写入点 |
-| worker 必须与 `ymm` 同目录 | 读 `internal/wire` 的 `workerPath()` | 先同目录、再 `PATH` |
+| worker 必须与 `ysmcloset` 同目录 | 读 `internal/wire` 的 `workerPath()` | 先同目录、再 `PATH` |
 
 ### 3.3 安装步骤（**未验证，逐条执行后请回填结果**）
 
 ```bash
 # 1) 账号与目录
-sudo useradd --system --home-dir /var/lib/ymm --shell /usr/sbin/nologin ymm
-sudo install -d -o root -g ymm -m 0750 /etc/ymm
-sudo install -d -o ymm -g ymm -m 0750 /opt/ymm /opt/ymm/web
-sudo install -d -o ymm -g ymm -m 0750 /var/lib/ymm
+sudo useradd --system --home-dir /var/lib/ysmcloset --shell /usr/sbin/nologin ysmcloset
+sudo install -d -o root -g ysmcloset -m 0750 /etc/ysmcloset
+sudo install -d -o ysmcloset -g ysmcloset -m 0750 /opt/ysmcloset /opt/ysmcloset/web
+sudo install -d -o ysmcloset -g ysmcloset -m 0750 /var/lib/ysmcloset
 
 # 2) 二进制、前端与文档（把发行包内容放进去）
-sudo install -m 0755 bin/ymm bin/ymm-worker /opt/ymm/
-sudo cp -R web/. /opt/ymm/web/
-sudo install -d /opt/ymm/docs/operations
-sudo install -m 0644 docs/operations/*.md /opt/ymm/docs/operations/   # 供 Documentation= 指向
-sudo chown -R root:root /opt/ymm/bin /opt/ymm/web /opt/ymm/docs   # 只读，属主 root
+sudo install -m 0755 bin/ysmcloset bin/ysmcloset-worker /opt/ysmcloset/
+sudo cp -R web/. /opt/ysmcloset/web/
+sudo install -d /opt/ysmcloset/docs/operations
+sudo install -m 0644 docs/operations/*.md /opt/ysmcloset/docs/operations/   # 供 Documentation= 指向
+sudo chown -R root:root /opt/ysmcloset/bin /opt/ysmcloset/web /opt/ysmcloset/docs   # 只读，属主 root
 
-# 3) 数据库连接串（0640 root:ymm；systemd 以 root 读 EnvironmentFile，服务进程再降权到 ymm）
-sudo install -m 0640 -o root -g ymm /dev/null /etc/ymm/ymm.env
-sudo tee /etc/ymm/ymm.env >/dev/null <<'EOF'
-YMM_DB_DSN=ymm:<口令>@tcp(127.0.0.1:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true
+# 3) 数据库连接串（0640 root:ysmcloset；systemd 以 root 读 EnvironmentFile，服务进程再降权到 ysmcloset）
+sudo install -m 0640 -o root -g ysmcloset /dev/null /etc/ysmcloset/ysmcloset.env
+sudo tee /etc/ysmcloset/ysmcloset.env >/dev/null <<'EOF'
+YSMCLOSET_DB_DSN=ysmcloset:<口令>@tcp(127.0.0.1:3306)/ysmcloset?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true
 EOF
 
 # 4) 单元
-sudo install -m 0644 packaging/systemd/ymm.service /etc/systemd/system/ymm.service
-sudo systemd-analyze verify /etc/systemd/system/ymm.service
+sudo install -m 0644 packaging/systemd/ysmcloset.service /etc/systemd/system/ysmcloset.service
+sudo systemd-analyze verify /etc/systemd/system/ysmcloset.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now ymm
+sudo systemctl enable --now ysmcloset
 
 # 5) 首次初始化管理员（停服做，避免与运行中的迁移/作业并发）
-sudo systemctl stop ymm
-sudo -u ymm sh -c 'set -a; . /etc/ymm/ymm.env; set +a; \
-  exec /opt/ymm/ymm user-init --data-dir /var/lib/ymm --username admin'
-sudo systemctl start ymm
+sudo systemctl stop ysmcloset
+sudo -u ysmcloset sh -c 'set -a; . /etc/ysmcloset/ysmcloset.env; set +a; \
+  exec /opt/ysmcloset/ysmcloset user-init --data-dir /var/lib/ysmcloset --username admin'
+sudo systemctl start ysmcloset
 
 # 6) 验收
 curl -s localhost:8080/healthz
-systemctl status ymm --no-pager
-journalctl -u ymm -n 50
-systemd-analyze security ymm            # 记录 exposure 分数
-time sudo systemctl stop ymm           # 应远小于 30s，且 journal 有 shutting down
-pgrep -a ymm-worker                    # 停服后应为空
+systemctl status ysmcloset --no-pager
+journalctl -u ysmcloset -n 50
+systemd-analyze security ysmcloset            # 记录 exposure 分数
+time sudo systemctl stop ysmcloset           # 应远小于 30s，且 journal 有 shutting down
+pgrep -a ysmcloset-worker                    # 停服后应为空
 ```
 
-`ReadWritePaths` 只给 `/var/lib/ymm`。若 DSN 走 unix socket 且连接被拒，先把
+`ReadWritePaths` 只给 `/var/lib/ysmcloset`。若 DSN 走 unix socket 且连接被拒，先把
 `ReadWritePaths=/run/mysqld` 放开再试（单元文件里已留注释，本环境无法实测）。
 
 ## 4. 形态三：OCI 容器——**未验证（本机无 docker）**
@@ -240,7 +240,7 @@ pgrep -a ymm-worker                    # 停服后应为空
 
 - `packaging/docker/Dockerfile`：多阶段（前端 → Go → distroless 运行；没有用 scratch，因为要 ca-certificates/tzdata 与 nonroot 用户），两个运行目标：
   - `runtime`（默认，distroless static + nonroot）：最小攻击面，**不含 mariadb 客户端**，
-    因此容器内**不能**跑 `ymm backup/restore`；
+    因此容器内**不能**跑 `ysmcloset backup/restore`；
   - `runtime-debian`：debian-slim + `mariadb-client` + `curl` + `tini`，可在容器内备份/恢复。
 - `packaging/docker/compose.yaml`：`mariadb:10.11`（utf8mb4/utf8mb4_bin）+ 应用 + 两个卷。
 - `packaging/docker/.dockerignore`：排除 `.toolchain/`（**4.2 GB**）、`.git`、`bin/`、`tests/`、`fixtures/`。
@@ -252,32 +252,32 @@ pgrep -a ymm-worker                    # 停服后应为空
 # .dockerignore 只在构建上下文根生效；本文件放在 packaging/docker/ 下，二选一：
 cp packaging/docker/.dockerignore .dockerignore   # 或：docker buildx build --ignorefile packaging/docker/.dockerignore ...
 
-docker build -f packaging/docker/Dockerfile -t ymm:dev .
-docker build -f packaging/docker/Dockerfile --target runtime-debian -t ymm:dev-debian .
+docker build -f packaging/docker/Dockerfile -t ysmcloset:dev .
+docker build -f packaging/docker/Dockerfile --target runtime-debian -t ysmcloset:dev-debian .
 
-export YMM_DB_PASSWORD='<强口令>' YMM_DB_ROOT_PASSWORD='<更强口令>'
+export YSMCLOSET_DB_PASSWORD='<强口令>' YSMCLOSET_DB_ROOT_PASSWORD='<更强口令>'
 docker compose -f packaging/docker/compose.yaml up -d --build
 curl -s localhost:8080/healthz
 
 # 首次管理员（distroless 无 shell，用 run --rm 调 ENTRYPOINT 子命令）
-docker compose -f packaging/docker/compose.yaml run --rm --no-deps ymm \
-  user-init --data-dir /var/lib/ymm --username admin
+docker compose -f packaging/docker/compose.yaml run --rm --no-deps ysmcloset \
+  user-init --data-dir /var/lib/ysmcloset --username admin
 ```
 
 ### 4.3 三个必须知道的点
 
-1. **worker 同目录**：镜像把 `ymm` 与 `ymm-worker` 都装到 `/usr/local/bin/`。分开放会导致
+1. **worker 同目录**：镜像把 `ysmcloset` 与 `ysmcloset-worker` 都装到 `/usr/local/bin/`。分开放会导致
    “能启动、能检索、预览永远失败”（`WORKER_START`）。
-2. **容器内备份**：默认镜像没有 `mariadb-dump`，`ymm backup` 会以“找不到 mariadb-dump”失败。
+2. **容器内备份**：默认镜像没有 `mariadb-dump`，`ysmcloset backup` 会以“找不到 mariadb-dump”失败。
    要么用 `runtime-debian` target，要么在宿主机/独立备份作业里跑（§5）。
-3. **健康检查语义**：distroless 版 HEALTHCHECK 调的是 `ymm doctor`（只校验数据库连通），
+3. **健康检查语义**：distroless 版 HEALTHCHECK 调的是 `ysmcloset doctor`（只校验数据库连通），
    不是 HTTP 就绪。HTTP 就绪请让反代探 `/healthz`。
 
 ## 5. 备份策略
 
 ### 5.1 备份什么
 
-| 对象 | 是否在 `ymm backup` 里 | 说明 |
+| 对象 | 是否在 `ysmcloset backup` 里 | 说明 |
 |---|---|---|
 | 标签、审核、账户、策略、作业、审计、`schema_migrations` | ✅ | 权威状态，逻辑备份 |
 | 预览缓存（IR/贴图） | ❌ | 可重建 |
@@ -290,10 +290,10 @@ docker compose -f packaging/docker/compose.yaml run --rm --no-deps ymm \
 
 ```bash
 # 应用自带（推荐：走 --single-transaction，不锁表）
-YMM_DB_DSN='...' ymm backup --out /backup/ymm-$(date +%F).sql
+YSMCLOSET_DB_DSN='...' ysmcloset backup --out /backup/ysmcloset-$(date +%F).sql
 
-# 或直接用数据库工具（不依赖 ymm 二进制；容器/托管库场景更方便）
-mariadb-dump --single-transaction --databases ymm > /backup/ymm-$(date +%F).sql
+# 或直接用数据库工具（不依赖 ysmcloset 二进制；容器/托管库场景更方便）
+mariadb-dump --single-transaction --databases ysmcloset > /backup/ysmcloset-$(date +%F).sql
 ```
 
 ### 5.3 建议口径（**策略是建议，不是已验证的自动化**）
@@ -318,15 +318,15 @@ scripts/upgrade-rollback-drill.sh      # 临时库：旧形态升级 → 备份 
 
 ```bash
 # 1) 记录现场
-ymm doctor --json > /tmp/ymm-doctor-before.json           # 看 migrations / models / users 计数
+ysmcloset doctor --json > /tmp/ysmcloset-doctor-before.json           # 看 migrations / models / users 计数
 mysql -N -B -e "SELECT version FROM schema_migrations ORDER BY version"   # 记录 schema 版本
 
 # 2) 备份（必须；不能接受“等升级失败再找备份”）
-YMM_DB_DSN='...' ymm backup --out /backup/ymm-pre-upgrade-$(date +%F).sql
-test -s /backup/ymm-pre-upgrade-$(date +%F).sql
+YSMCLOSET_DB_DSN='...' ysmcloset backup --out /backup/ysmcloset-pre-upgrade-$(date +%F).sql
+test -s /backup/ysmcloset-pre-upgrade-$(date +%F).sql
 
 # 3) 记录当前二进制版本（回滚时要拿回同一个）
-ymm version
+ysmcloset version
 ```
 
 ### 6.2 三种形态的替换动作
@@ -334,7 +334,7 @@ ymm version
 | 形态 | 动作 |
 |---|---|
 | 桌面包 | 停进程 → 覆盖 `bin/` 与 `web/`（保留 `<data-dir>` 与配置）→ 启动 |
-| systemd | `systemctl stop ymm` → 覆盖 `/opt/ymm/{bin,web}` → `systemctl start ymm` |
+| systemd | `systemctl stop ysmcloset` → 覆盖 `/opt/ysmcloset/{bin,web}` → `systemctl start ysmcloset` |
 | OCI | `docker compose pull`/`--build` → `docker compose up -d`（数据卷与数据库不动） |
 
 **替换后首次启动会自动应用未执行的迁移**（`schema_migrations` 里没有的版本）。
@@ -350,7 +350,7 @@ ymm version
 ### 6.3 升级后
 
 ```bash
-ymm doctor --json                     # migrations 计数、models/users 计数、database: ok
+ysmcloset doctor --json                     # migrations 计数、models/users 计数、database: ok
 curl -s localhost:8080/healthz
 ```
 
@@ -398,11 +398,11 @@ curl -s localhost:8080/healthz
 ```
 
 ```bash
-sudo systemctl stop ymm                                        # 或 nssm stop ymm / compose stop ymm
-YMM_DB_DSN='...' ymm restore --in /backup/ymm-pre-upgrade-2026-11-20.sql
+sudo systemctl stop ysmcloset                                        # 或 nssm stop ysmcloset / compose stop ysmcloset
+YSMCLOSET_DB_DSN='...' ysmcloset restore --in /backup/ysmcloset-pre-upgrade-2026-11-20.sql
 # ↑ restore 会自动把“恢复前现场”另存为 <备份名>.pre-restore.<时间戳>.sql
-sudo systemctl start ymm
-ymm doctor --json
+sudo systemctl start ysmcloset
+ysmcloset doctor --json
 ```
 
 演练已证明（§6.3 第 8–10 步）：备份时点 `users,tags,models,revisions,model_tags,jobs,audit=2,2,1,1,1,1,1`；
@@ -411,12 +411,12 @@ ymm doctor --json
 `backup.pre-restore.*.sql` 确实被另存。
 
 补充一条容易混淆的：**数据库后端的反向迁移**（MariaDB → SQLite）是另一回事，而且当前**不可用**。
-`cmd/ymm/migrate_to_sqlite.go` 里写了 `migrate-to-sqlite --to <file>` 子命令、`internal/migrate.RunToSQLite`
-也实现了、`tests/migration/reverse_test.go` 还覆盖了往返，但 `cmd/ymm/main.go` 的子命令分派里**没有**
+`cmd/ysmcloset/migrate_to_sqlite.go` 里写了 `migrate-to-sqlite --to <file>` 子命令、`internal/migrate.RunToSQLite`
+也实现了、`tests/migration/reverse_test.go` 还覆盖了往返，但 `cmd/ysmcloset/main.go` 的子命令分派里**没有**
 `migrate-to-sqlite` 分支，实测：
 
 ```text
-$ bin/ymm migrate-to-sqlite --help
+$ bin/ysmcloset migrate-to-sqlite --help
 未知子命令 "migrate-to-sqlite"      # 退出码 2
 ```
 
@@ -427,7 +427,7 @@ $ bin/ymm migrate-to-sqlite --help
 
 1. **旧二进制 + 新 schema 不会被检测**。把 `schema_migrations` 写进一个未来版本号（如 999）
    后，当前二进制仍能正常启动（它只跳过自己认识的版本）。所以“版本对不上”不会被程序发现，
-   必须靠发布记录人工控制：升级前记下 `ymm version` 与 `schema_migrations` 版本，回滚时按记录操作。
+   必须靠发布记录人工控制：升级前记下 `ysmcloset version` 与 `schema_migrations` 版本，回滚时按记录操作。
 2. 恢复只还原数据库。`<data-dir>` 的缓存可以留着（可重建），但如果升级改过缓存布局，
    建议同时清空 `<data-dir>/cache`（不影响权威状态）。
 
@@ -446,11 +446,11 @@ $ bin/ymm migrate-to-sqlite --help
 ### 问题 1（阻断级，未修）：`--web-dir` 不存在时 `serve` 直接 panic
 
 ```text
-panic: pattern "GET /" (registered at cmd/ymm/main.go:161) conflicts with pattern "/api/v1/" (registered at cmd/ymm/main.go:155):
+panic: pattern "GET /" (registered at cmd/ysmcloset/main.go:161) conflicts with pattern "/api/v1/" (registered at cmd/ysmcloset/main.go:155):
 	GET / matches fewer methods than /api/v1/, but has a more general path pattern
 ```
 
-`cmd/ymm/main.go` 在 `webDir` 不存在时注册 `mux.HandleFunc("GET /", ...)`，与 `mux.Handle("/api/v1/", api)`
+`cmd/ysmcloset/main.go` 在 `webDir` 不存在时注册 `mux.HandleFunc("GET /", ...)`，与 `mux.Handle("/api/v1/", api)`
 在 Go 1.22+ 的 mux 语义下冲突，进程启动即 panic（**不是**“只提供 API”的降级路径）。
 
 影响：OCI 镜像漏拷前端、systemd 的 `--web-dir` 写错、桌面包只解压了 `bin/`，都会变成“服务起不来”。
@@ -460,14 +460,14 @@ panic: pattern "GET /" (registered at cmd/ymm/main.go:161) conflicts with patter
 
 ### 问题 2：`--open` 是空操作
 
-设计稿 §2 说桌面形态 `ymm serve --open` 会打开系统浏览器，实现里是 `_ = openBrowser`（有意不实现）。
+设计稿 §2 说桌面形态 `ysmcloset serve --open` 会打开系统浏览器，实现里是 `_ = openBrowser`（有意不实现）。
 发布说明与桌面快捷方式不要依赖它。
 
 ### 问题 3：Windows 上同目录找不到 worker
 
-`internal/wire` 的 `workerPath()` 只 `os.Stat(<exe 目录>/ymm-worker)`（**不带 `.exe`**），Windows 上该
-查找必然失败；兜底是 `exec.LookPath("ymm-worker")`（按 `PATHEXT` 补全，要求目录在 `PATH` 里）。
-发行说明里要求设 `YMM_WORKER_PATH=C:\ymm\bin\ymm-worker.exe` 或把 bin 加入 `PATH`（`packaging/windows/README.md` §6）。
+`internal/wire` 的 `workerPath()` 只 `os.Stat(<exe 目录>/ysmcloset-worker)`（**不带 `.exe`**），Windows 上该
+查找必然失败；兜底是 `exec.LookPath("ysmcloset-worker")`（按 `PATHEXT` 补全，要求目录在 `PATH` 里）。
+发行说明里要求设 `YSMCLOSET_WORKER_PATH=C:\ysmcloset\bin\ysmcloset-worker.exe` 或把 bin 加入 `PATH`（`packaging/windows/README.md` §6）。
 
 ### 问题 4：迁移可建表/加索引/补列，但不可回退，且分批执行不是事务
 
@@ -475,13 +475,13 @@ panic: pattern "GET /" (registered at cmd/ymm/main.go:161) conflicts with patter
 `0003_roots_filename_tags.sql` 是**第一条 alter 型补列**迁移（`ADD COLUMN IF NOT EXISTS`）。
 - 补列对已存在表有效，既有行取 DDL 默认值（`filename_tags` 默认 0，行为不变）；
 - MariaDB DDL 隐式提交，所以 alter 型迁移必须写成可重跑的 `IF NOT EXISTS` 形式；
-- **没有 down 迁移**：回滚只能靠备份恢复（`ymm restore` 会先另存现场）；
+- **没有 down 迁移**：回滚只能靠备份恢复（`ysmcloset restore` 会先另存现场）；
 - 演练脚本会自动把新迁移计入「已应用版本」，并在旧库上验证补列后旧数据仍可读
   （`scripts/upgrade-rollback-drill.sh` 第 5 步）。
 
 ### 问题 5：distroless 镜像里没有数据库客户端
 
-`ymm backup` / `ymm restore` 依赖 `mariadb-dump` / `mariadb`（`cmd/ymm/dbadmin.go` 的 `findTool`），
+`ysmcloset backup` / `ysmcloset restore` 依赖 `mariadb-dump` / `mariadb`（`cmd/ysmcloset/dbadmin.go` 的 `findTool`），
 distroless 镜像里没有，容器内备份会失败。已提供 `runtime-debian` target 作为出路，文档也给了宿主机备份命令。
 
 ### 问题 6：`.dockerignore` 只在构建上下文根生效
@@ -501,7 +501,7 @@ distroless 镜像里没有，容器内备份会失败。已提供 `runtime-debia
 
 ### 问题 8：`doctor` 里两个平台字段是硬编码
 
-`tlsVerified: false`、`windowsVerified: false` 是写死的（`cmd/ymm/main.go`），不代表真实检测结果；
+`tlsVerified: false`、`windowsVerified: false` 是写死的（`cmd/ysmcloset/main.go`），不代表真实检测结果；
 运维看到 `false` 不要当成“本机 TLS/Windows 有问题”，也不要把它当验收证据。
 
 ### 问题 9：systemd 的 `RestrictNamespaces=yes` 会连带关掉沙箱解码
@@ -509,6 +509,6 @@ distroless 镜像里没有，容器内备份会失败。已提供 `runtime-debia
 `internal/platform` 用 `unshare(CLONE_NEWUSER)` 探测沙箱能力；`RestrictNamespaces=yes` 把
 namespace 创建全部拒掉，探测因此返回 `userns=false`/`decodeAllowed=false`，未标记可信的根
 退回「只索引」。安全上更紧，功能上更少——这不是 bug，但**必须在运维文档里说清楚**，
-否则会被误报成“预览坏了”。要沙箱解码就改成 `RestrictNamespaces=~user` 并用 `ymm doctor` 复核。
-（本环境无 systemd，实际行为未验证；`ymm doctor` 在本机的输出确实是 `userns=false`，
+否则会被误报成“预览坏了”。要沙箱解码就改成 `RestrictNamespaces=~user` 并用 `ysmcloset doctor` 复核。
+（本环境无 systemd，实际行为未验证；`ysmcloset doctor` 在本机的输出确实是 `userns=false`，
 因为容器的 seccomp 已经拒了它——两种拒绝看起来一样。）

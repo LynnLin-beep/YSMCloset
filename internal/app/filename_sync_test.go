@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // recordingSyncer 记录"改名那一刻的 ctx 是否还活着"。

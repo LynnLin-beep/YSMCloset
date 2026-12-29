@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Login 校验凭据并签发会话。失败统一 domain.ErrUnauthorized（不区分用户不存在/口令错误/禁用）。

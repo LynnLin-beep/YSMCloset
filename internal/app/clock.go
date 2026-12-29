@@ -23,7 +23,7 @@ func (RandomIDGen) NewID(prefix string) string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand 失败意味着系统熵源不可用；此处不可降级到可预测随机数。
-		panic("ymm: crypto/rand unavailable: " + err.Error())
+		panic("ysmcloset: crypto/rand unavailable: " + err.Error())
 	}
 	enc := strings.ToLower(idEncoding.EncodeToString(b[:]))
 	if prefix == "" {

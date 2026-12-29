@@ -10,7 +10,7 @@ package formats
 import (
 	"context"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Family 是容器家族，取值与 api/worker-protocol.md 一致。

@@ -17,7 +17,7 @@ import (
 // 本环境实测：/proc/sys/user/max_user_namespaces > 0，但 CLONE_NEWUSER 被容器安全策略
 // 拒绝（operation not permitted）。若只看内核参数就会误判为「可沙箱」，因此这里以
 // 实际 clone 结果为准（fail-closed）。
-const isolationProbeEnv = "YMM_ISOLATION_PROBE"
+const isolationProbeEnv = "YSMCLOSET_ISOLATION_PROBE"
 
 var (
 	isolationOnce   sync.Once
@@ -51,7 +51,7 @@ func verifyUserNamespaces() (bool, string) {
 
 // MaybeRunIsolationProbe 在子进程分支里执行隔离自检并直接退出。
 //
-// 必须在 main 的最开始调用：当自身以 YMM_ISOLATION_PROBE=1 被 fork 时，
+// 必须在 main 的最开始调用：当自身以 YSMCLOSET_ISOLATION_PROBE=1 被 fork 时，
 // 它只验证「新命名空间内无法连外网」，用退出码把结论回传给父进程。
 func MaybeRunIsolationProbe() {
 	if os.Getenv(isolationProbeEnv) != "1" {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // artifactRepo 登记已发布衍生物；未登记文件不可获取（设计稿 §5.3）。

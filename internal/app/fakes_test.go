@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/search"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/search"
 )
 
 // errFakeNotImplemented 是"端口方法实现了但本包用例不该调用它"的显式信号：

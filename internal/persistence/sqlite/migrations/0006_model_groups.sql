@@ -41,5 +41,5 @@ ALTER TABLE models ADD COLUMN group_locked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX idx_models_group_version ON models (group_id, version_sort);
 
 -- 逐根的下载开关（设计稿 §3.2.1）：默认 1 = 不额外限制；
--- 真正的总开关是 YMM_ALLOW_PACKAGE_DOWNLOAD（默认关，见 app.Config.AllowPackageDownload）。
+-- 真正的总开关是 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD（默认关，见 app.Config.AllowPackageDownload）。
 ALTER TABLE roots ADD COLUMN download_enabled INTEGER NOT NULL DEFAULT 1;

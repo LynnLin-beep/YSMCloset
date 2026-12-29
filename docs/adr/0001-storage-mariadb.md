@@ -2,12 +2,12 @@
 
 - 状态：已采纳（用户要求）
 - 日期：2026-11-20
-- 影响范围：`internal/persistence/**`、`internal/wire`、`cmd/ymm`、`scripts/**`、部署与备份口径
+- 影响范围：`internal/persistence/**`、`internal/wire`、`cmd/ysmcloset`、`scripts/**`、部署与备份口径
 - 取代：设计稿 §2「SQLite（候选 modernc.org/sqlite）」与 §4.1 FTS5 检索方案
 
 ## 背景
 
-原设计（`docs/superpowers/specs/2026-11-18-ysm-model-manager-design.md`）选择 SQLite：单文件、
+原设计（`docs/superpowers/specs/2026-11-18-ysmcloset-design.md`）选择 SQLite：单文件、
 零运维、WAL 单写者足够支撑单实例。用户明确要求「YSM 的存储管理使用 MariaDB」，这是产品级约束，
 不是性能优化——意味着**部署形态、检索实现、备份方式、并发模型**都要相应改变。
 
@@ -26,7 +26,7 @@
    `dedupe_active = IF(state IN ('queued','running') AND dedupe_key<>'', dedupe_key, NULL)`，`UNIQUE(dedupe_active)`。
 5. 长文本唯一约束改用 `SHA2` 生成列（`path_hash` / `rel_path_hash`），避免 InnoDB 索引长度上限。
 6. 备份/恢复从 `VACUUM INTO` 改为 `mariadb-dump --single-transaction` / 客户端导入。
-7. 部署前提：需要可用的 MariaDB 实例与账号；`YMM_DB_DSN`（或 `--db-dsn`）为必需配置，
+7. 部署前提：需要可用的 MariaDB 实例与账号；`YSMCLOSET_DB_DSN`（或 `--db-dsn`）为必需配置，
    不再存在「单文件即全部状态」的部署方式。
 
 ## 后果
@@ -56,7 +56,7 @@
 1. `scripts/bootstrap-mariadb.sh` + `scripts/mariadb.sh` 提供本机可复现实例（无需 root）。
 2. `internal/persistence/mariadb` 与 SQLite 版**语义对等**，用跨适配器一致性测试锁定（同数据、同查询、同结果集）。
 3. `internal/wire` 切换到 MariaDB；SQLite 适配器保留一个版本周期并标注弃用，之后删除（需另行确认）。
-4. 旧 SQLite 数据迁移工具（表→表 + 词元回填）放在 `cmd/ymm migrate-from-sqlite`（后续里程碑，未在本 ADR 一次性完成）。
+4. 旧 SQLite 数据迁移工具（表→表 + 词元回填）放在 `cmd/ysmcloset migrate-from-sqlite`（后续里程碑，未在本 ADR 一次性完成）。
 
 ## 补充决定（2026-11-20，用户确认）
 
@@ -68,7 +68,7 @@
    - 都没有则报错，不做隐式默认。
    用途：单文件部署、离线环境、以及 `tests/parity` 的参照实现。
 
-2. **提供 `ymm migrate-from-sqlite`**（`internal/migrate`）：
+2. **提供 `ysmcloset migrate-from-sqlite`**（`internal/migrate`）：
    - 显式列映射（`groups`→`user_groups`、`settings.key`→`setting_key`）；
    - 迁移中用 `SET FOREIGN_KEY_CHECKS=0` 处理 `models ↔ model_revisions` 的互相引用，
      提交后用孤儿检查证明完整性；

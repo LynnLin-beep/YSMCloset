@@ -3,7 +3,7 @@
 - 状态：已采纳
 - 日期：2026-12-03
 - 影响范围：`internal/migrate`（映射表、源 schema 探测、`Config.AllowUnmapped`）、
-  两后端新增 `RecomputeGroupHeads`、`cmd/ymm` 的 `--allow-unmapped`
+  两后端新增 `RecomputeGroupHeads`、`cmd/ysmcloset` 的 `--allow-unmapped`
 - 关联：ADR 0001（存储后端）、ADR 0003（版本组）、规格 §3.1
 
 ## 背景
@@ -15,7 +15,7 @@
    `filename_tags`（ADR 0002 的逐根同步开关）。
 2. 迁移的校验只数**映射里那些表**的行数，源库里多出来的表/列一律静默忽略。
 
-合起来的后果是"绿灯下的数据丢失"：`ymm migrate-from-sqlite` 成功退出，然后版本组、
+合起来的后果是"绿灯下的数据丢失"：`ysmcloset migrate-from-sqlite` 成功退出，然后版本组、
 版本号、人工归组、用户手写的备注、逐根同步开关全部消失。`doctor` 也不会告警，
 因为物化列本身仍然自洽（都退化成"未分组"）。
 

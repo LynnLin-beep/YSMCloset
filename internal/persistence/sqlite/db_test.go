@@ -10,7 +10,7 @@ import (
 // 不用内存库：WAL、外键与单写池的行为必须与生产一致。
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "ymm.db")
+	path := filepath.Join(t.TempDir(), "ysmcloset.db")
 	db, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open(%q): %v", path, err)
@@ -52,7 +52,7 @@ func TestOpenAppliesPinnedPragmas(t *testing.T) {
 }
 
 func TestMigrationsAreIdempotent(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ymm.db")
+	path := filepath.Join(t.TempDir(), "ysmcloset.db")
 	ctx := context.Background()
 
 	migrations, err := loadMigrations()

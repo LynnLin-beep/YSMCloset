@@ -18,8 +18,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 默认参数。
@@ -168,7 +168,7 @@ func (q *Queue) prepare(ctx context.Context, spec domain.Job) (domain.Job, error
 // WithJobTimeout 设置单作业的执行上限；0 表示不设上限（默认）。设置时机同 WithLease。
 //
 // 超时按 **quota** 类失败、不自动重排：输入本身决定了它会再超时一次，自动重排只会
-// 把队头再堵一个上限周期。要放宽就调 YMM_JOB_TIMEOUT 或排查该来源。
+// 把队头再堵一个上限周期。要放宽就调 YSMCLOSET_JOB_TIMEOUT 或排查该来源。
 func (q *Queue) WithJobTimeout(d time.Duration) *Queue {
 	if q == nil {
 		return q

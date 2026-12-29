@@ -5,10 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/migrate"
-	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/migrate"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
 )
 
 // TestMariaDBToSQLiteRoundTrip 覆盖回滚路径：SQLite → MariaDB → SQLite 后数据仍然可用。

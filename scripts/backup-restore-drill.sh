@@ -11,36 +11,36 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 . scripts/env.sh
 
-if [ -z "${YMM_DB_DSN:-}" ]; then
+if [ -z "${YSMCLOSET_DB_DSN:-}" ]; then
   . scripts/ci-local-mariadb.sh
 fi
 
-BIN="$ROOT/bin/ymm"
+BIN="$ROOT/bin/ysmcloset"
 if [ ! -x "$BIN" ]; then
-  echo "先构建：go build -o bin/ymm ./cmd/ymm" >&2
+  echo "先构建：go build -o bin/ysmcloset ./cmd/ysmcloset" >&2
   exit 1
 fi
 
-WORK="$(mktemp -d "$TMPDIR/ymm-drill.XXXXXX" 2>/dev/null || mktemp -d)"
+WORK="$(mktemp -d "$TMPDIR/ysmcloset-drill.XXXXXX" 2>/dev/null || mktemp -d)"
 DATA="$WORK/data"
 BACKUP="$WORK/backup.sql"
-DB="ymm_drill_$$"
+DB="ysmcloset_drill_$$"
 trap 'rm -rf "$WORK"' EXIT
 
 # 用管理员 DSN 建临时库（与 tests 里的做法一致）。
 admin_exec() {
   "$ROOT/scripts/mariadb.sh" sql -e "$1" >/dev/null
 }
-admin_exec "DROP DATABASE IF EXISTS \`$DB\`; CREATE DATABASE \`$DB\` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin; GRANT ALL PRIVILEGES ON \`$DB\`.* TO 'ymm'@'localhost'; FLUSH PRIVILEGES;"
+admin_exec "DROP DATABASE IF EXISTS \`$DB\`; CREATE DATABASE \`$DB\` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin; GRANT ALL PRIVILEGES ON \`$DB\`.* TO 'ysmcloset'@'localhost'; FLUSH PRIVILEGES;"
 
-# 把 YMM_DB_DSN 的库名换成临时库。
-DRILL_DSN="$(printf '%s' "$YMM_DB_DSN" | sed "s#/[^/?]*\(?\)#/$DB\1#")"
+# 把 YSMCLOSET_DB_DSN 的库名换成临时库。
+DRILL_DSN="$(printf '%s' "$YSMCLOSET_DB_DSN" | sed "s#/[^/?]*\(?\)#/$DB\1#")"
 case "$DRILL_DSN" in
   *"/$DB"*) ;;
-  *) echo "无法构造演练 DSN（原 DSN: $YMM_DB_DSN）" >&2; exit 1 ;;
+  *) echo "无法构造演练 DSN（原 DSN: $YSMCLOSET_DB_DSN）" >&2; exit 1 ;;
 esac
 cleanup() {
-  admin_exec "REVOKE ALL PRIVILEGES ON \`$DB\`.* FROM 'ymm'@'localhost'; DROP DATABASE IF EXISTS \`$DB\`;" || true
+  admin_exec "REVOKE ALL PRIVILEGES ON \`$DB\`.* FROM 'ysmcloset'@'localhost'; DROP DATABASE IF EXISTS \`$DB\`;" || true
 }
 trap 'cleanup; rm -rf "$WORK"' EXIT
 

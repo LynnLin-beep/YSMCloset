@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // seedVersionGroup 造一个组：三个版本 1.0 / 1.9 / 1.10，其中 1.0 挂"只允许另一组"的受限标签。

@@ -9,7 +9,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // SetRootFilenameTags 开启/关闭某根的文件名同步（管理员，写审计）。

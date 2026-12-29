@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
-	"github.com/ysm-model-manager/ymm/tests/perf"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/tests/perf"
 )
 
 // 本文件是「可重复的性能回归测试」：它不是基准报告，而是把报告里的结论钉成
-// 一个能在 CI 里跑的断言。规模由 YMM_PERF_MODELS 控制，默认远小于 50k（CI 要在
-// 分钟级完成）；YMM_PERF_FULL=1 时用设计稿 §10 的 50,000 规模做真正的验收。
+// 一个能在 CI 里跑的断言。规模由 YSMCLOSET_PERF_MODELS 控制，默认远小于 50k（CI 要在
+// 分钟级完成）；YSMCLOSET_PERF_FULL=1 时用设计稿 §10 的 50,000 规模做真正的验收。
 //
 // 与 docs/compat/perf-baseline.md 的关系：报告记录一次给定机器上的实测数字，
 // 这里记录「同样的 SQL 形状不应退化成 p95 > 300ms」。两者都跑同一个 perf 包。
@@ -154,7 +154,7 @@ func TestGroupAssignmentFollowsIngestRules(t *testing.T) {
 
 // testDSN 建一个独立基准库并返回 (dsn, meta)。
 //
-// 库名带 pid，避免与本机并行的 ymm-bench 用同一库互相踩。
+// 库名带 pid，避免与本机并行的 ysmcloset-bench 用同一库互相踩。
 func testDSN(t *testing.T, ctx context.Context, models int) (string, *mariadb.DB, *perf.Meta) {
 	t.Helper()
 	// 单写入者：并发写会在 sources 的间隙锁上互相死锁（见 docs/compat/perf-baseline.md §8），
@@ -167,13 +167,13 @@ func testDSN(t *testing.T, ctx context.Context, models int) (string, *mariadb.DB
 // testDSNConfig 用给定 Config 建库灌数据；suffix 用于同一次 go test 里跑多份数据集。
 func testDSNConfig(t *testing.T, ctx context.Context, suffix string, cfg perf.Config) (string, *mariadb.DB, *perf.Meta) {
 	t.Helper()
-	base := strings.TrimSpace(os.Getenv("YMM_DB_DSN"))
-	admin := strings.TrimSpace(os.Getenv("YMM_DB_ADMIN_DSN"))
+	base := strings.TrimSpace(os.Getenv("YSMCLOSET_DB_DSN"))
+	admin := strings.TrimSpace(os.Getenv("YSMCLOSET_DB_ADMIN_DSN"))
 	if base == "" || admin == "" {
 		t.Fatalf("需要 MariaDB：先 `scripts/mariadb.sh start && scripts/mariadb.sh initdb`，" +
-			"再 `. scripts/ci-local-mariadb.sh`（设置 YMM_DB_DSN / YMM_DB_ADMIN_DSN）")
+			"再 `. scripts/ci-local-mariadb.sh`（设置 YSMCLOSET_DB_DSN / YSMCLOSET_DB_ADMIN_DSN）")
 	}
-	name := fmt.Sprintf("ymm_bench_test_%d%s", os.Getpid(), suffix)
+	name := fmt.Sprintf("ysmcloset_bench_test_%d%s", os.Getpid(), suffix)
 	dsn, err := perf.Provision(ctx, admin, base, name)
 	if err != nil {
 		t.Fatalf("建库: %v", err)
@@ -197,18 +197,18 @@ func testDSNConfig(t *testing.T, ctx context.Context, suffix string, cfg perf.Co
 }
 
 // TestSearchLatencyBudget 是设计稿 §10 的可执行版本：同一份数据、同一组用例，
-// 断言「预热后 p95 ≤ 300ms」。默认规模小（快），YMM_PERF_FULL=1 时跑 50,000。
+// 断言「预热后 p95 ≤ 300ms」。默认规模小（快），YSMCLOSET_PERF_FULL=1 时跑 50,000。
 func TestSearchLatencyBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
 	models := 2000
-	if os.Getenv("YMM_PERF_FULL") == "1" {
+	if os.Getenv("YSMCLOSET_PERF_FULL") == "1" {
 		models = 50000
-	} else if v := os.Getenv("YMM_PERF_MODELS"); v != "" {
+	} else if v := os.Getenv("YSMCLOSET_PERF_MODELS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
-			t.Fatalf("YMM_PERF_MODELS=%q 不是正整数", v)
+			t.Fatalf("YSMCLOSET_PERF_MODELS=%q 不是正整数", v)
 		}
 		models = n
 	}

@@ -16,7 +16,7 @@
 - 联想（suggest）：也用 `collapsedGroupsSQL`（`IN (SELECT v.id FROM …)`）。
 
 后果是**同样的收敛被算了好几遍**。50,000 模型 / 25,000 组 / 256,561 条 `model_tags`
-（`ymm-bench gen -models 50000 -seed 42`）上实测：
+（`ysmcloset-bench gen -models 50000 -seed 42`）上实测：
 
 | 形态 | 耗时 |
 |---|---:|
@@ -35,7 +35,7 @@
 1. **一个请求最多推导一次"可见代表集合"这一语义**：列表、总数、分面、联想都必须从
    `is_group_head` + 补正集 H（`resolveGroupHeads` / `correctedGroupHeads`）出发，
    **不允许**再出现 `GROUP BY v.gk` 形态的全量收敛。
-2. `collapsedGroupsSQL` 保留，但只用于三种情况：`YMM_GROUP_HEAD=0` 的退化、
+2. `collapsedGroupsSQL` 保留，但只用于三种情况：`YSMCLOSET_GROUP_HEAD=0` 的退化、
    回退集过大（ADR 0008 的 `exceeded`）、以及**对照预言机**（等价性用例）。
 3. 分面的"单遍"实现放在适配器里（`facetsFromRepresentatives`），与 app 层 `facetsFor`
    同一形状（代表 id → `FacetCountsForModels` → `MergeFacetCounts`）：两层各自持有
@@ -54,7 +54,7 @@
   `TestMaterializedHeadMatchesCollapsed`（代表 id 快照）。
 - 形状：`TestGroupHeadReadPathShape`（读路径不得出现 `GROUP BY v.gk`）、
   `TestSuggestSkipsCollapseWithoutGroups`（有组库按组计数、无组库不白付聚合）。
-- 基线数字与命令：`docs/compat/perf-baseline.md` §12（`ymm-bench run` / `ymm-bench sql` /
+- 基线数字与命令：`docs/compat/perf-baseline.md` §12（`ysmcloset-bench run` / `ysmcloset-bench sql` /
   `BenchmarkSearchVisible50k` / `BenchmarkFacets50k`）。
 
 ## 后果与边界

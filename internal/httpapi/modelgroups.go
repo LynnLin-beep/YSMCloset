@@ -15,7 +15,7 @@ package httpapi
 import (
 	"net/http"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // listModelGroups 处理 GET /admin/model-groups。

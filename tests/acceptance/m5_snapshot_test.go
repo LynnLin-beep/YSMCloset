@@ -27,8 +27,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // snapshotQuery 是两条用例共用的检索串：预热、命中、回源必须打**同一个键**
@@ -302,7 +302,7 @@ func TestSnapshotDoesNotLeakWhenRepresentativeBecomeInvisible(t *testing.T) {
 	}
 }
 
-// TestSnapshotMatchesUncachedInstance 用**关缓存实例**（YMM_CACHE_DISABLED=1）做同一场景的
+// TestSnapshotMatchesUncachedInstance 用**关缓存实例**（YSMCLOSET_CACHE_DISABLED=1）做同一场景的
 // 对照：两个进程内的缓存开关不同、数据相同 → 规范化后的列表与总数必须逐字段相等。
 //
 // 为什么还要两个实例：上条用例比的是"同一实例的命中页 vs 回源页"，它证明不了
@@ -321,7 +321,7 @@ func TestSnapshotMatchesUncachedInstance(t *testing.T) {
 	cached.hideRepresentative(t)
 	withCache := cached.search(t, snapshotQuery)
 
-	t.Setenv("YMM_CACHE_DISABLED", "1")
+	t.Setenv("YSMCLOSET_CACHE_DISABLED", "1")
 	plainEnv := newEnv(t)
 	plain := seedSnapshotFixture(t, plainEnv)
 	// 关缓存实例不需要预热：它每次都整查，本身就是"回源路径"。
@@ -330,7 +330,7 @@ func TestSnapshotMatchesUncachedInstance(t *testing.T) {
 
 	// 自证开关生效：否则这就是"缓存对缓存"，什么也没证明。
 	if _, _, _, bytes := plainEnv.rt.App.SnapshotStats(); bytes != 0 {
-		t.Fatalf("YMM_CACHE_DISABLED=1 的实例仍然建了 id 快照（bytes=%d）：对照前提不成立", bytes)
+		t.Fatalf("YSMCLOSET_CACHE_DISABLED=1 的实例仍然建了 id 快照（bytes=%d）：对照前提不成立", bytes)
 	}
 	if _, _, _, bytes := cachedEnv.rt.App.SnapshotStats(); bytes == 0 {
 		t.Fatalf("缓存实例没有快照（bytes=0）：对照前提不成立")

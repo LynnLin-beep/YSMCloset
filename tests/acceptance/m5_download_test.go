@@ -28,11 +28,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
-	"github.com/ysm-model-manager/ymm/internal/wire"
-	"github.com/ysm-model-manager/ymm/tests/testdb"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/ysmcloset/ysmcloset/tests/testdb"
 )
 
 // newDownloadEnv 组装一个显式声明了下载开关的完整服务。
@@ -221,13 +221,13 @@ func (e *env) auditDetails(t *testing.T, action string) []string {
 }
 
 // TestPackageDownloadDisabledByDefaultReturns403 是「默认关闭」的第一条断言：
-// 不配置 YMM_ALLOW_PACKAGE_DOWNLOAD 时，即使版本已发布、来源 active、根开关开着，
+// 不配置 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD 时，即使版本已发布、来源 active、根开关开着，
 // 也必须 403 DOWNLOAD_DISABLED，并且响应体不得泄露源路径（错误信息不能变成探测器）。
 func TestPackageDownloadDisabledByDefaultReturns403(t *testing.T) {
-	// 固定宿主环境：宿主若导出 YMM_ALLOW_PACKAGE_DOWNLOAD=1，这条用例会假绿/假红。
+	// 固定宿主环境：宿主若导出 YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD=1，这条用例会假绿/假红。
 	// （wire.Build 会读环境变量，t.Setenv 让"默认关闭"只取决于本用例。）
-	t.Setenv("YMM_ALLOW_PACKAGE_DOWNLOAD", "")
-	t.Setenv("YMM_PACKAGE_MAX_BYTES", "")
+	t.Setenv("YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD", "")
+	t.Setenv("YSMCLOSET_PACKAGE_MAX_BYTES", "")
 	e := newEnv(t)
 	e.seedAdmin(t)
 	admin := e.login("admin", "admin-password-123")
@@ -756,7 +756,7 @@ func assertDownloadHeaders(t *testing.T, r resp, wantName string, wantSize int64
 
 // TestPackageDownloadTooManyEntries 断言条目数上限走**独立文案**：
 // 413 PAYLOAD_TOO_LARGE 但消息是 "package has too many entries"——
-// 调 YMM_PACKAGE_MAX_BYTES 解决不了它，运维需要知道这是条目数（资源保护）问题。
+// 调 YSMCLOSET_PACKAGE_MAX_BYTES 解决不了它，运维需要知道这是条目数（资源保护）问题。
 func TestPackageDownloadTooManyEntries(t *testing.T) {
 	e := newDownloadEnv(t, true, 0)
 	e.seedAdmin(t)

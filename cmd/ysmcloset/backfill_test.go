@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/ingest"
+	"github.com/ysmcloset/ysmcloset/internal/ingest"
 )
 
 // backfillStats 是 --json 输出的形状（脚本按它解析，字段名即契约）。
@@ -105,9 +105,9 @@ func TestReportBackfillInterruptedJSONGoesToStdout(t *testing.T) {
 // 进程级口径：把 reportBackfill 的输出与 main 在错误路径上写的那一行组合起来，
 // 断言 runbook §22 的脚本写法真的成立——
 //
-//	ymm backfill-groups --json >stats.json   # stdout 是一条可解析 JSON
+//	ysmcloset backfill-groups --json >stats.json   # stdout 是一条可解析 JSON
 //
-// stderr 里有且只有错误行（`ymm backfill-groups: <err>`，见 cmd/ymm/main.go）。
+// stderr 里有且只有错误行（`ysmcloset backfill-groups: <err>`，见 cmd/ysmcloset/main.go）。
 // 先 output 后 error line 的顺序也只是"main 在命令返回后才写"，断言里不依赖顺序。
 func TestBackfillGroupsJSONInterruptLeavesOneParsableDocumentOnStdout(t *testing.T) {
 	res := ingest.BackfillResult{Scanned: 5, Assigned: 4, Failed: 1, Duration: 2 * time.Millisecond}
@@ -115,10 +115,10 @@ func TestBackfillGroupsJSONInterruptLeavesOneParsableDocumentOnStdout(t *testing
 
 	var stdout, stderr bytes.Buffer
 	reportBackfill(&stdout, &stderr, res, false, true, runErr)
-	// main 的收尾（cmd/ymm/main.go：fmt.Fprintf(os.Stderr, "ymm %s: %v\n", cmd, err)）。
+	// main 的收尾（cmd/ysmcloset/main.go：fmt.Fprintf(os.Stderr, "ysmcloset %s: %v\n", cmd, err)）。
 	// 这里照抄格式串而不是调用 main：那条路径以 os.Exit 结束，只能在真实进程里跑；
 	// 但"stderr 里有且只有错误行"这条契约必须被钉住，否则 --json 的单条文档又会被掺坏。
-	fmt.Fprintf(&stderr, "ymm backfill-groups: %v\n", runErr)
+	fmt.Fprintf(&stderr, "ysmcloset backfill-groups: %v\n", runErr)
 
 	var payload backfillStats
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &payload); err != nil {
@@ -137,7 +137,7 @@ func TestBackfillGroupsJSONInterruptLeavesOneParsableDocumentOnStdout(t *testing
 		t.Fatalf("stdout 里有多余内容（脚本会把它当成第二条文档）：%q", stdout.String())
 	}
 	lines := strings.Split(strings.TrimRight(stderr.String(), "\n"), "\n")
-	if len(lines) != 1 || !strings.HasPrefix(lines[0], "ymm backfill-groups: ") {
+	if len(lines) != 1 || !strings.HasPrefix(lines[0], "ysmcloset backfill-groups: ") {
 		t.Fatalf("stderr 应当只有一行错误，实际 %q", stderr.String())
 	}
 	if strings.Contains(stderr.String(), "{") {

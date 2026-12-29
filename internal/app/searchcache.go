@@ -29,7 +29,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 缓存的默认参数（设计稿 §10.3、§11.1）。
@@ -62,7 +62,7 @@ const (
 	// 就会开始互相淘汰，把 §11 的命中率打回 §10 的水位。32 MiB 下逐版本 8 份只占 48%，
 	// 收敛形态 8 份占 24%；预算是**上限**而不是预分配，空闲时不占实际内存。
 	// 装不下的库/组合数照样按 LRU 淘汰，淘汰后退回 §10，不会给出错误结果。
-	// 更大规模（>30k 组）或更多热门组合请调 YMM_ID_SNAPSHOT_MAX_BYTES。
+	// 更大规模（>30k 组）或更多热门组合请调 YSMCLOSET_ID_SNAPSHOT_MAX_BYTES。
 	defaultIDSnapshotMaxBytes int64 = 32 << 20
 	// swrRefreshTimeout 是后台刷新（§12.2）的硬超时：见 refreshInBackground 的注释。
 	//

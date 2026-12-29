@@ -6,7 +6,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // probeReadBytes 是探测阶段允许读取的单文件上限（只用于读结构头部，不解析全部内容）。

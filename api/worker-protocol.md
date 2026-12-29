@@ -1,6 +1,6 @@
 # 解析 worker 协议 v1（冻结）
 
-服务进程与 `ymm-worker` 之间使用版本化 stdin/stdout 单行 JSON 控制消息；日志只走 stderr。
+服务进程与 `ysmcloset-worker` 之间使用版本化 stdin/stdout 单行 JSON 控制消息；日志只走 stderr。
 worker 不监听网络、不访问数据库、不接收任意目标路径（设计稿 §7.1）。
 
 ## 进程模型
@@ -18,7 +18,7 @@ worker 不监听网络、不访问数据库、不接收任意目标路径（设�
   "protocolVersion": 1,
   "requestId": "req_01H...",
   "operation": "probe" | "decode",
-  "snapshotHandle": { "path": "/run/ymm/snap/s-01H...", "kind": "dir" | "zip" | "ysm" },
+  "snapshotHandle": { "path": "/run/ysmcloset/snap/s-01H...", "kind": "dir" | "zip" | "ysm" },
   "limits": {
     "maxDepth": 16,
     "maxZipEntries": 10000,
@@ -30,7 +30,7 @@ worker 不监听网络、不访问数据库、不接收任意目标路径（设�
     "maxBones": 1024,
     "maxOutputBytes": 8388608
   },
-  "outputDir": "/run/ymm/stage/t-01H..."
+  "outputDir": "/run/ysmcloset/stage/t-01H..."
 }
 ```
 
@@ -84,7 +84,7 @@ worker 不监听网络、不访问数据库、不接收任意目标路径（设�
    Windows 盘符/UNC、符号链接与规范化冲突（含大小写）。越界即整体失败。
 3. worker 不得声明与清单不符的文件；主进程按实际字节复核长度与 sha256。
 4. 未登记进 `preview_artifacts` 的文件不可被 HTTP 获取。
-5. 沙箱不可用时（无 rlimit / 无独立身份 / 无网络隔离能力），服务必须以 `YMM_UNTRUSTED_DECODE=off`
+5. 沙箱不可用时（无 rlimit / 无独立身份 / 无网络隔离能力），服务必须以 `YSMCLOSET_UNTRUSTED_DECODE=off`
    的默认口径运行：只做 probe 与索引，不启动 decode（设计稿 §5.3、§9 M0 验收）。
 
 ## 版本演进

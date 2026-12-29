@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/classifier"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/classifier"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
 )
 
 type stubProvider struct {
@@ -23,8 +23,8 @@ func (p stubProvider) Classify(_ context.Context, _ classifier.ClassifyPrompt) (
 }
 
 func withSessionAndCSRF(req *http.Request, token string) *http.Request {
-	req.AddCookie(&http.Cookie{Name: "ymm_session", Value: token})
-	req.AddCookie(&http.Cookie{Name: "ymm_csrf", Value: "csrf-tok"})
+	req.AddCookie(&http.Cookie{Name: "ysmcloset_session", Value: token})
+	req.AddCookie(&http.Cookie{Name: "ysmcloset_csrf", Value: "csrf-tok"})
 	req.Header.Set("X-CSRF-Token", "csrf-tok")
 	return req
 }
@@ -116,7 +116,7 @@ func TestClassifyEndpoint(t *testing.T) {
 
 	// 5. 缺少 CSRF 头被拒绝（403）。
 	reqNoCSRF := httptest.NewRequest(http.MethodPost, "http://example.test/api/v1/models/mdl-1/classify", nil)
-	reqNoCSRF.AddCookie(&http.Cookie{Name: "ymm_session", Value: "tok-editor"})
+	reqNoCSRF.AddCookie(&http.Cookie{Name: "ysmcloset_session", Value: "tok-editor"})
 	recNoCSRF := httptest.NewRecorder()
 	h.ServeHTTP(recNoCSRF, reqNoCSRF)
 	if recNoCSRF.Code != http.StatusForbidden {

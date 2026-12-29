@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // runnerFunc 让测试用进程内实现替代子进程。
@@ -78,7 +78,7 @@ func TestDecodeDisabledByDefault(t *testing.T) {
 	}
 }
 
-// 操作员显式 YMM_UNTRUSTED_DECODE=on 才放行（并留告警原因）。
+// 操作员显式 YSMCLOSET_UNTRUSTED_DECODE=on 才放行（并留告警原因）。
 func TestDecodeEnvOverrideEnables(t *testing.T) {
 	stage := t.TempDir()
 	r := NewRegistry(
@@ -92,7 +92,7 @@ func TestDecodeEnvOverrideEnables(t *testing.T) {
 		WithStageRoot(stage),
 	)
 	if allowed, _ := r.DecodeAllowed(); !allowed {
-		t.Fatal("DecodeAllowed() = false with YMM_UNTRUSTED_DECODE=on")
+		t.Fatal("DecodeAllowed() = false with YSMCLOSET_UNTRUSTED_DECODE=on")
 	}
 	res, err := r.Decode(context.Background(), snapshotOf(t, fixtureAlpha), DefaultLimits())
 	if err != nil {

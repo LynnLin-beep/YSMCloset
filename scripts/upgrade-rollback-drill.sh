@@ -37,7 +37,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 . scripts/env.sh
 
-BIN="$ROOT/bin/ymm"
+BIN="$ROOT/bin/ysmcloset"
 FAILED=0
 timings=()
 STEP_NAME="启动"
@@ -103,7 +103,7 @@ summary() {
 # ---- 前置检查 ------------------------------------------------------------
 
 step "0) 前置检查（工具链 / 二进制 / 数据库）"
-[ -x "$BIN" ] || fail "缺少 $BIN，先跑：. scripts/env.sh && go build -o bin/ymm ./cmd/ymm"
+[ -x "$BIN" ] || fail "缺少 $BIN，先跑：. scripts/env.sh && go build -o bin/ysmcloset ./cmd/ysmcloset"
 command -v curl >/dev/null 2>&1 || fail "需要 curl（只用于 /healthz 探活）"
 if ! "$ROOT/scripts/mariadb.sh" status >/dev/null 2>&1; then
   note "MariaDB 未运行，按 scripts/mariadb.sh 启动"
@@ -114,10 +114,10 @@ pass
 
 # ---- 临时资源与清理 ------------------------------------------------------
 
-WORK="$(mktemp -d "$TMPDIR/ymm-upgrade-drill.XXXXXX" 2>/dev/null || mktemp -d)"
+WORK="$(mktemp -d "$TMPDIR/ysmcloset-upgrade-drill.XXXXXX" 2>/dev/null || mktemp -d)"
 DATA="$WORK/data"
 BACKUP="$WORK/backup.sql"
-DB="ymm_upgrade_drill_$$"
+DB="ysmcloset_upgrade_drill_$$"
 
 # web 静态目录：缺失时 serve 会 panic（见 docs/operations/deployment.md「已知问题」），
 # 所以这里显式给一个可用目录；没有构建前端就用一个占位 index.html。
@@ -126,7 +126,7 @@ if [ -d "$ROOT/web/dist" ]; then
 else
   WEBDIR="$WORK/webstub"
   mkdir -p "$WEBDIR"
-  printf '<!doctype html><title>ymm drill stub</title>\n' >"$WEBDIR/index.html"
+  printf '<!doctype html><title>ysmcloset drill stub</title>\n' >"$WEBDIR/index.html"
 fi
 
 cleanup() {

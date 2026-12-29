@@ -9,7 +9,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Store 是持久化入口：提供事务与只读快照。

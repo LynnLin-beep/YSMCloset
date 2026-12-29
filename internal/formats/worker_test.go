@@ -131,7 +131,7 @@ func TestProcessRunnerTimeoutKillsProcess(t *testing.T) {
 }
 
 func TestProcessRunnerMissingBinary(t *testing.T) {
-	pr := NewProcessRunner("/nonexistent/ymm-worker")
+	pr := NewProcessRunner("/nonexistent/ysmcloset-worker")
 	_, _, err := pr.Run(context.Background(), []byte(`{}`))
 	if err == nil {
 		t.Fatal("Run(missing binary) = nil error")

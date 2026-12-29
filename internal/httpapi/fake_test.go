@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // errNotImplemented 是 fake 未设置的方法返回值：显式暴露「测试没覆盖到」而不是静默成功。
@@ -381,11 +381,11 @@ func accountFor(p domain.Principal) *app.Account {
 type requestOpt func(*http.Request)
 
 func sessionCookie(v string) requestOpt {
-	return func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "ymm_session", Value: v}) }
+	return func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "ysmcloset_session", Value: v}) }
 }
 
 func csrfCookie(v string) requestOpt {
-	return func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "ymm_csrf", Value: v}) }
+	return func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "ysmcloset_csrf", Value: v}) }
 }
 
 func header(k, v string) requestOpt {

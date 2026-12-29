@@ -1,4 +1,4 @@
-// Package mcpserver 提供 YMM 的标准 Model Context Protocol (MCP) JSON-RPC 2.0 服务端。
+// Package mcpserver 提供 YSMCloset 的标准 Model Context Protocol (MCP) JSON-RPC 2.0 服务端。
 //
 // 安全边界：
 //   - 所有读写均委托给 app.Service 并携带显式绑定的真实 domain.Principal，不绕过 ACL 与审计；
@@ -15,9 +15,9 @@ import (
 	"io"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/classifier"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/classifier"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 const protocolVersion = "2024-11-05"
@@ -120,7 +120,7 @@ func (s *Server) handle(ctx context.Context, req rpcRequest) *rpcResponse {
 					"tools": map[string]any{},
 				},
 				"serverInfo": map[string]string{
-					"name":    "ymm-mcp",
+					"name":    "ysmcloset-mcp",
 					"version": ver,
 				},
 			},
@@ -409,7 +409,7 @@ func (s *Server) toolBulkTagModels(ctx context.Context, raw json.RawMessage) (an
 
 func (s *Server) toolClassifyModel(ctx context.Context, raw json.RawMessage) (any, error) {
 	if s.Classifier == nil {
-		return nil, errors.New("AI classifier is not configured (set YMM_AI_BASE_URL and YMM_AI_MODEL)")
+		return nil, errors.New("AI classifier is not configured (set YSMCLOSET_AI_BASE_URL and YSMCLOSET_AI_MODEL)")
 	}
 	var args struct {
 		ModelID         domain.ModelID `json:"modelId"`
@@ -532,7 +532,7 @@ func toolDefinitions() []toolDefinition {
 					"apply":           map[string]any{"type": "boolean", "description": "Set true to apply tags meeting minConfidence"},
 					"allowCreateTags": map[string]any{"type": "boolean", "description": "Allow admin to create suggested new tags"},
 					"minConfidence":   map[string]any{"type": "number", "description": "Minimum confidence threshold (0.0-1.0)"},
-					"useVision":       map[string]any{"type": "boolean", "description": "Override multimodal texture vision for this call (defaults to YMM_AI_VISION)"},
+					"useVision":       map[string]any{"type": "boolean", "description": "Override multimodal texture vision for this call (defaults to YSMCLOSET_AI_VISION)"},
 				},
 			},
 		},

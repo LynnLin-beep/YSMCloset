@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // recorder 记录执行顺序与 owner 归属，用于断言「同一作业不会被两个 owner 同时完成」。
@@ -568,7 +568,7 @@ func TestRunJobTimeoutFailsWithoutRetry(t *testing.T) {
 
 	job, _ := store.job(slow)
 	if !strings.Contains(job.LastError, "time limit") {
-		t.Fatalf("LastError = %q，应当点名单作业上限（运维要知道去调 YMM_JOB_TIMEOUT）", job.LastError)
+		t.Fatalf("LastError = %q，应当点名单作业上限（运维要知道去调 YSMCLOSET_JOB_TIMEOUT）", job.LastError)
 	}
 	if job.Attempts != 1 {
 		t.Fatalf("attempts = %d，want 1：超时是输入属性，自动重排只会再堵一个周期", job.Attempts)

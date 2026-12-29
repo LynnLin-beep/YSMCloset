@@ -25,12 +25,12 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // benchDBName20kG2 是 round13 生成并保留的基准库（20k 模型 / 10k 组 / 102,596 关联）。
-const benchDBName20kG2 = "ymm_bench_20k_g2"
+const benchDBName20kG2 = "ysmcloset_bench_20k_g2"
 
 // BenchmarkFacetOnlyRebuild20k 报三段数字：
 //
@@ -40,15 +40,15 @@ const benchDBName20kG2 = "ymm_bench_20k_g2"
 //
 // 内存看 B/op 列：改前（搬行）在 20k 上是 ~28 MB/次，改后应该只剩几百 KB（只传计数）。
 func BenchmarkFacetOnlyRebuild20k(b *testing.B) {
-	dsn := os.Getenv("YMM_BENCH_DSN")
+	dsn := os.Getenv("YSMCLOSET_BENCH_DSN")
 	if dsn == "" {
-		base := os.Getenv("YMM_DB_DSN")
+		base := os.Getenv("YSMCLOSET_DB_DSN")
 		if base == "" {
-			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh（或设 YMM_BENCH_DSN）")
+			b.Skip("需要 MariaDB：先 . scripts/env.sh && . scripts/ci-local-mariadb.sh（或设 YSMCLOSET_BENCH_DSN）")
 		}
 		cfg, err := mysql.ParseDSN(base)
 		if err != nil {
-			b.Fatalf("parse YMM_DB_DSN: %v", err)
+			b.Fatalf("parse YSMCLOSET_DB_DSN: %v", err)
 		}
 		cfg.DBName = benchDBName20kG2
 		dsn = cfg.FormatDSN()

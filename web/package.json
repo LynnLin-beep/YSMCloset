@@ -1,9 +1,9 @@
 {
-  "name": "ymm-web",
+  "name": "ysmcloset-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "YMM model manager browser UI (React + TypeScript + Three.js)",
+  "description": "YSMCloset model manager browser UI (React + TypeScript + Three.js)",
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.json --noEmit && vite build",

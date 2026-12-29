@@ -8,12 +8,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // ServeWorker 执行一条 worker 协议请求并返回响应。
 //
-// 这是 worker 侧的唯一实现：`cmd/ymm-worker` 只是它的 stdin/stdout 薄壳，
+// 这是 worker 侧的唯一实现：`cmd/ysmcloset-worker` 只是它的 stdin/stdout 薄壳，
 // 测试可以用同一实现做进程内 Runner，从而覆盖主进程的协议编排与复核逻辑。
 func ServeWorker(ctx context.Context, req Request) Response {
 	resp := Response{ProtocolVersion: ProtocolVersion, RequestID: req.RequestID}

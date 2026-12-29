@@ -62,7 +62,7 @@ func DecodeAllowed(s Sandbox) (bool, string) {
 	return true, ""
 }
 
-// String 输出一行诊断，便于 `ymm doctor` 与启动日志。
+// String 输出一行诊断，便于 `ysmcloset doctor` 与启动日志。
 func (s Sandbox) String() string {
 	return fmt.Sprintf("goos=%s userns=%t identityDrop=%t netIsolation=%t rlimits=%t treeKill=%t jobObject=%t canSandbox=%t",
 		runtime.GOOS, s.UserNamespaces, s.IdentityDrop, s.NetworkIsolation,

@@ -1,4 +1,4 @@
-// Package policy 实现 YMM 的授权判定：可见集解析（Resolve）与单条资源判定（Check）。
+// Package policy 实现 YSMCloset 的授权判定：可见集解析（Resolve）与单条资源判定（Check）。
 //
 // 唯一授权口径（设计稿 §4.2，与 Global Constraints 一致）：
 //
@@ -17,8 +17,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 稳定的判定理由码。httpapi 与审计只依赖这些字面量，不解析文本。

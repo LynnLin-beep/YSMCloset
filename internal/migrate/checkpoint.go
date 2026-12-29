@@ -123,7 +123,7 @@ func (c *Checkpoint) save() error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("migrate: 创建检查点目录 %s: %w", dir, err)
 	}
-	tmp, err := os.CreateTemp(dir, ".ymm-checkpoint-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".ysmcloset-checkpoint-*.tmp")
 	if err != nil {
 		return fmt.Errorf("migrate: 写检查点临时文件: %w", err)
 	}

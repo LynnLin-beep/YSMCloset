@@ -17,21 +17,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/catalog"
-	"github.com/ysm-model-manager/ymm/internal/classifier"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
-	"github.com/ysm-model-manager/ymm/internal/identity"
-	"github.com/ysm-model-manager/ymm/internal/ingest"
-	"github.com/ysm-model-manager/ymm/internal/jobs"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
-	"github.com/ysm-model-manager/ymm/internal/persistence/sqlite"
-	"github.com/ysm-model-manager/ymm/internal/platform"
-	"github.com/ysm-model-manager/ymm/internal/policy"
-	"github.com/ysm-model-manager/ymm/internal/preview"
-	"github.com/ysm-model-manager/ymm/internal/scanner"
-	"github.com/ysm-model-manager/ymm/internal/search"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/catalog"
+	"github.com/ysmcloset/ysmcloset/internal/classifier"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/identity"
+	"github.com/ysmcloset/ysmcloset/internal/ingest"
+	"github.com/ysmcloset/ysmcloset/internal/jobs"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
+	"github.com/ysmcloset/ysmcloset/internal/platform"
+	"github.com/ysmcloset/ysmcloset/internal/policy"
+	"github.com/ysmcloset/ysmcloset/internal/preview"
+	"github.com/ysmcloset/ysmcloset/internal/scanner"
+	"github.com/ysmcloset/ysmcloset/internal/search"
 )
 
 // Options 是运行时组装参数。
@@ -55,13 +55,13 @@ type Options struct {
 	IDs app.IDGen
 	// EnableJobLoop 为 true 时在后台消费持久队列。
 	EnableJobLoop bool
-	// AllowPackageDownload 打开原包下载（YMM_ALLOW_PACKAGE_DOWNLOAD）。
+	// AllowPackageDownload 打开原包下载（YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD）。
 	//
 	// 显式字段优先于环境变量：进程内的测试与嵌入方不应靠改进程环境来配置一个用例。
 	// 两处任一为真即放行（false 无法"压过"环境变量）——环境变量是部署期旋钮，
 	// 运行期收紧走 roots.download_enabled（第二道开关，见 app.Config）。
 	AllowPackageDownload bool
-	// PackageMaxBytes 是原包下载的单包上限（YMM_PACKAGE_MAX_BYTES，默认 512 MiB）。
+	// PackageMaxBytes 是原包下载的单包上限（YSMCLOSET_PACKAGE_MAX_BYTES，默认 512 MiB）。
 	// 零值交给 app.Config 归一（<=0 回落到默认值），这里不重复定义默认值。
 	PackageMaxBytes int64
 }
@@ -110,7 +110,7 @@ type Runtime struct {
 	CacheRoot string
 	// Bindings 是预览绑定仓储（原包 ↔ 明文预览源）。
 	Bindings app.BindingRepo
-	// Classifier 是可选的内置 AI 模型分类服务（未配 YMM_AI_BASE_URL/YMM_AI_MODEL 时为 nil）。
+	// Classifier 是可选的内置 AI 模型分类服务（未配 YSMCLOSET_AI_BASE_URL/YSMCLOSET_AI_MODEL 时为 nil）。
 	Classifier *classifier.Service
 
 	clock app.Clock
@@ -133,7 +133,7 @@ func AIConfig() classifier.Config {
 }
 
 // DBPath 返回数据库文件路径。
-func DBPath(dataDir string) string { return filepath.Join(dataDir, "ymm.db") }
+func DBPath(dataDir string) string { return filepath.Join(dataDir, "ysmcloset.db") }
 
 // CacheRoot 返回预览缓存目录。
 func CacheRoot(dataDir string) string { return filepath.Join(dataDir, "cache") }
@@ -153,7 +153,7 @@ func envFlag(name string) bool {
 	return false
 }
 
-// envFlagDefaultOn 解析**默认开启**的布尔开关（§12.2 的 YMM_CACHE_SWR）：
+// envFlagDefaultOn 解析**默认开启**的布尔开关（§12.2 的 YSMCLOSET_CACHE_SWR）：
 // 只有显式写 0/false/no/off 才返回 false，未设置或其它值一律为 true。
 //
 // 为什么不复用 envFlag 再取反：在 envFlag 里"未设置"与"显式关"是同一个结果（false），
@@ -231,38 +231,38 @@ func envCount(name string) int {
 // CacheConfig 返回**检索缓存相关字段已按环境变量覆盖**的用例层配置（设计稿 §10、§11、§12）。
 //
 // 默认值来自 app.DefaultConfig()（默认值只有那一处来源），这里只做覆盖：
-//   - YMM_CACHE_DISABLED（1/true/yes/on）关闭整条缓存路径（§10 与 §11 一起关）；
-//   - YMM_CACHE_TTL（"30s" 或纯秒数）；
-//   - YMM_CACHE_SIZE（分面/总数 LRU 条数）；
-//   - YMM_CACHE_MAX_BYTES（分面/总数字节预算）；
-//   - YMM_ID_SNAPSHOT_SIZE（代表 id 快照 LRU 条数，§11.1）；
-//   - YMM_ID_SNAPSHOT_MAX_BYTES（代表 id 快照字节预算，§11.1；同时是"这份快照存不存"的门槛）；
-//   - YMM_CACHE_SWR（**默认开启**，§12.2：只有显式写 0/false/no/off 才关闭）。
+//   - YSMCLOSET_CACHE_DISABLED（1/true/yes/on）关闭整条缓存路径（§10 与 §11 一起关）；
+//   - YSMCLOSET_CACHE_TTL（"30s" 或纯秒数）；
+//   - YSMCLOSET_CACHE_SIZE（分面/总数 LRU 条数）；
+//   - YSMCLOSET_CACHE_MAX_BYTES（分面/总数字节预算）；
+//   - YSMCLOSET_ID_SNAPSHOT_SIZE（代表 id 快照 LRU 条数，§11.1）；
+//   - YSMCLOSET_ID_SNAPSHOT_MAX_BYTES（代表 id 快照字节预算，§11.1；同时是"这份快照存不存"的门槛）；
+//   - YSMCLOSET_CACHE_SWR（**默认开启**，§12.2：只有显式写 0/false/no/off 才关闭）。
 //
-// 单独成函数而不是内联进 Build：`ymm doctor` 要打印与 serve **完全同源**的生效值，
+// 单独成函数而不是内联进 Build：`ysmcloset doctor` 要打印与 serve **完全同源**的生效值，
 // 而 doctor 在库连不上时也要能跑，不该为了读几个数字去组装整个 Runtime。
 func CacheConfig() app.Config {
 	cfg := app.DefaultConfig()
-	cfg.CacheDisabled = envFlag("YMM_CACHE_DISABLED")
-	if v := envDuration("YMM_CACHE_TTL"); v > 0 {
+	cfg.CacheDisabled = envFlag("YSMCLOSET_CACHE_DISABLED")
+	if v := envDuration("YSMCLOSET_CACHE_TTL"); v > 0 {
 		cfg.CacheTTL = v
 	}
-	if v := envCount("YMM_CACHE_SIZE"); v > 0 {
+	if v := envCount("YSMCLOSET_CACHE_SIZE"); v > 0 {
 		cfg.CacheSize = v
 	}
-	if v := envBytes("YMM_CACHE_MAX_BYTES"); v > 0 {
+	if v := envBytes("YSMCLOSET_CACHE_MAX_BYTES"); v > 0 {
 		cfg.CacheMaxBytes = v
 	}
-	if v := envCount("YMM_ID_SNAPSHOT_SIZE"); v > 0 {
+	if v := envCount("YSMCLOSET_ID_SNAPSHOT_SIZE"); v > 0 {
 		cfg.IdSnapshotSize = v
 	}
-	if v := envBytes("YMM_ID_SNAPSHOT_MAX_BYTES"); v > 0 {
+	if v := envBytes("YSMCLOSET_ID_SNAPSHOT_MAX_BYTES"); v > 0 {
 		cfg.IdSnapshotMaxBytes = v
 	}
 	// SWR 是**默认开启**的开关，所以判"显式关"而不是判"显式开"：envFlag 把"未设置"
-	// 与"设成 0"都读成 false，用它会让人以为配了 YMM_CACHE_SWR=1 才生效——正好反了。
+	// 与"设成 0"都读成 false，用它会让人以为配了 YSMCLOSET_CACHE_SWR=1 才生效——正好反了。
 	// 这里只有 0/false/no/off 才关闭；其它任何值（含未设置）都保持默认的开启。
-	cfg.CacheSWRDisabled = !envFlagDefaultOn("YMM_CACHE_SWR")
+	cfg.CacheSWRDisabled = !envFlagDefaultOn("YSMCLOSET_CACHE_SWR")
 	return cfg
 }
 
@@ -273,23 +273,23 @@ func CacheConfig() app.Config {
 //
 // 这个函数是**唯一**的读取点：适配器开关（openStore 里的 SetGroupHead）与 app.Config 的
 // 生效值都由它派生，doctor 也读同一个函数，不会出现"日志说启用、实际走现算"的分叉。
-func GroupHeadEnabled() bool { return envFlagDefaultOn("YMM_GROUP_HEAD") }
+func GroupHeadEnabled() bool { return envFlagDefaultOn("YSMCLOSET_GROUP_HEAD") }
 
-// GroupHeadRatio 返回"需要补正的组占总组数"的比例阈值（`YMM_GROUP_HEAD_RATIO`，默认 50）。
+// GroupHeadRatio 返回"需要补正的组占总组数"的比例阈值（`YSMCLOSET_GROUP_HEAD_RATIO`，默认 50）。
 //
 // 语义与取值依据见 mariadb/grouphead.go 的 defaultCorrectionRatioPercent（ADR 0008）：
 // 超过这个比例就退回现算。比例制让同一个数据形状在不同规模的库上得到同一个结论，
-// 而旧的绝对行数预算（YMM_GROUP_HEAD_LIMIT）在 50 万模型上会把快路径永久关掉。
+// 而旧的绝对行数预算（YSMCLOSET_GROUP_HEAD_LIMIT）在 50 万模型上会把快路径永久关掉。
 //
 // 未设置/非法/非正一律返回 0（交给适配器回落默认值）——与 envBytes/envDuration 同一裁决：
 // 一个手误不该让服务起不来，也不该把物化静默关掉。
-func GroupHeadRatio() int { return envCount("YMM_GROUP_HEAD_RATIO") }
+func GroupHeadRatio() int { return envCount("YSMCLOSET_GROUP_HEAD_RATIO") }
 
-// FacetParallelism 返回分面分批的并发上限（`YMM_FACET_PARALLEL`）。
+// FacetParallelism 返回分面分批的并发上限（`YSMCLOSET_FACET_PARALLEL`）。
 //
 // 未设置/非法/非正一律返回 0（交给适配器回落默认 4）——与 GroupHeadLimit 同一裁决。
 // 设成 1 等于关掉并行（与旧版逐字节相同，用于对照与排障）。
-func FacetParallelism() int { return envCount("YMM_FACET_PARALLEL") }
+func FacetParallelism() int { return envCount("YSMCLOSET_FACET_PARALLEL") }
 
 // defaultJobTimeout 是单作业执行上限的默认值（30 分钟）。
 //
@@ -298,7 +298,7 @@ func FacetParallelism() int { return envCount("YMM_FACET_PARALLEL") }
 // worker 串行执行，心跳会一直续租，所以一条卡住的作业会把扫描与入库一起堵在后面。
 const defaultJobTimeout = 30 * time.Minute
 
-// JobTimeout 返回单作业执行上限（`YMM_JOB_TIMEOUT`，默认 30m）。
+// JobTimeout 返回单作业执行上限（`YSMCLOSET_JOB_TIMEOUT`，默认 30m）。
 //
 // 取值写法：Go 时长（`30s`/`10m`）或纯秒数（`600`）；`0`/`off`/`none` 表示**不设上限**。
 //
@@ -306,7 +306,7 @@ const defaultJobTimeout = 30 * time.Minute
 // jobs.Queue.WithJobTimeout）。环境变量写错（非法值）时**回落默认值**、保持保护开启——
 // 一个手误不该把队列变成无上限。
 func JobTimeout() time.Duration {
-	raw := strings.TrimSpace(os.Getenv("YMM_JOB_TIMEOUT"))
+	raw := strings.TrimSpace(os.Getenv("YSMCLOSET_JOB_TIMEOUT"))
 	if raw == "" {
 		return defaultJobTimeout
 	}
@@ -440,9 +440,9 @@ func Build(opts Options) (*Runtime, error) {
 		Logger:       log,
 		Config: app.Config{
 			// 全局开关：显式参数或环境变量，任一为真即放行；都没配就是关闭（fail-closed）。
-			AllowPackageDownload: opts.AllowPackageDownload || envFlag("YMM_ALLOW_PACKAGE_DOWNLOAD"),
+			AllowPackageDownload: opts.AllowPackageDownload || envFlag("YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD"),
 			// 上限：显式参数优先，其次环境变量，最后留给 app.Config 归一成 512 MiB。
-			PackageMaxBytes: firstPositive(opts.PackageMaxBytes, envBytes("YMM_PACKAGE_MAX_BYTES")),
+			PackageMaxBytes: firstPositive(opts.PackageMaxBytes, envBytes("YSMCLOSET_PACKAGE_MAX_BYTES")),
 			// 临时 zip 的落脚点；app 侧若拿到空串会回落到系统临时目录（仅测试路径会走到）。
 			PackageTempDir: packageTempDir,
 			// 检索缓存（分面/总数 §10、代表 id 快照 §11、SWR §12）：全部旋钮由 CacheConfig
@@ -524,7 +524,7 @@ func (r *Runtime) RunJobLoop(ctx context.Context, owner string) error {
 
 func (r *Runtime) handleClassifyJob(ctx context.Context, job *domain.Job) error {
 	if r.Classifier == nil {
-		return errors.New("ai classifier is not configured (set YMM_AI_BASE_URL and YMM_AI_MODEL)")
+		return errors.New("ai classifier is not configured (set YSMCLOSET_AI_BASE_URL and YSMCLOSET_AI_MODEL)")
 	}
 	var payload ClassifyJobPayload
 	if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
@@ -795,11 +795,11 @@ func itoa64(v int64) string {
 	return string(buf[i:])
 }
 
-// workerPath 解析 ymm-worker 可执行文件：显式环境变量优先，其次同目录，最后 PATH。
+// workerPath 解析 ysmcloset-worker 可执行文件：显式环境变量优先，其次同目录，最后 PATH。
 //
 // 找不到时返回空串：Registry 会在真正解码时报出可操作的错误（不会静默降级）。
 func workerPath() string {
-	if v := strings.TrimSpace(os.Getenv("YMM_WORKER_PATH")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("YSMCLOSET_WORKER_PATH")); v != "" {
 		return v
 	}
 	exe, err := os.Executable()
@@ -811,7 +811,7 @@ func workerPath() string {
 			return candidate
 		}
 	}
-	if p, err := exec.LookPath("ymm-worker"); err == nil {
+	if p, err := exec.LookPath("ysmcloset-worker"); err == nil {
 		return p
 	}
 	return ""
@@ -819,10 +819,10 @@ func workerPath() string {
 
 // workerCandidates 返回同目录下 worker 的候选文件名（按优先级）。
 //
-// Windows 上可执行文件必须带 .exe：只 stat "ymm-worker" 会永远失败，
+// Windows 上可执行文件必须带 .exe：只 stat "ysmcloset-worker" 会永远失败，
 // 表现为「服务能起、预览全部 404」，很难定位。这里两个名字都试。
 func workerCandidates(dir string) []string {
-	names := []string{"ymm-worker", "ymm-worker.exe"}
+	names := []string{"ysmcloset-worker", "ysmcloset-worker.exe"}
 	out := make([]string, 0, len(names))
 	for _, name := range names {
 		out = append(out, filepath.Join(dir, name))
@@ -840,10 +840,10 @@ func openStore(opts Options) (Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("wire: open mariadb: %w", err)
 		}
-		// 物化组头（设计稿 §14.2）：默认开启；YMM_GROUP_HEAD=0 退回现算收敛。
+		// 物化组头（设计稿 §14.2）：默认开启；YSMCLOSET_GROUP_HEAD=0 退回现算收敛。
 		db.SetGroupHead(GroupHeadEnabled())
 		db.SetGroupHeadRatio(GroupHeadRatio())
-		// 分面分批并行（YMM_FACET_PARALLEL，默认 4）：写后重建的分面段是最大单项。
+		// 分面分批并行（YSMCLOSET_FACET_PARALLEL，默认 4）：写后重建的分面段是最大单项。
 		db.SetFacetParallelism(FacetParallelism())
 		return db, nil
 	case BackendSQLite:
@@ -851,7 +851,7 @@ func openStore(opts Options) (Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("wire: open sqlite: %w", err)
 		}
-		// 与 MariaDB 同一条：默认用物化组头，YMM_GROUP_HEAD=0 退回现算。
+		// 与 MariaDB 同一条：默认用物化组头，YSMCLOSET_GROUP_HEAD=0 退回现算。
 		db.SetGroupHead(GroupHeadEnabled())
 		db.SetGroupHeadRatio(GroupHeadRatio())
 		return db, nil

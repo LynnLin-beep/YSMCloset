@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // groupKeyExpr 是组收敛的分组键：有组的按组，无组的每条自成一组。
@@ -185,7 +185,7 @@ func visibleSetSQL(vis domain.VisibilityFilter, spec domain.SearchSpec, skip *do
 // 两条读路径（§14.2）：
 //   - **物化组头**（默认）：resolveGroupHeads 用 is_group_head 索引取代表版本，
 //     回退集 H 兜住"头不可见"的组；
-//   - **现算收敛**（collapsedGroupsSQL，YMM_GROUP_HEAD=0 或 H 过大时）：改动前的唯一实现，
+//   - **现算收敛**（collapsedGroupsSQL，YSMCLOSET_GROUP_HEAD=0 或 H 过大时）：改动前的唯一实现，
 //     保留为参考实现与退化路径。
 //
 // 两条路径**结果逐字段相等**是硬要求（§14.2 的正确性不变量），适配器层有同一数据集上的
@@ -260,7 +260,7 @@ func (r *modelRepo) searchVisibleMaterialized(ctx context.Context, vis domain.Vi
 
 // searchVisibleCollapsed 是现算收敛（collapsedGroupsSQL）形态的 SearchVisible。
 //
-// 这是 §14 之前唯一的实现，现在保留为：YMM_GROUP_HEAD=0 的退化路径、回退集过大时的退路，
+// 这是 §14 之前唯一的实现，现在保留为：YSMCLOSET_GROUP_HEAD=0 的退化路径、回退集过大时的退路，
 // 以及对照用例里的参考实现（§14.2："结果必须与逐版本可见集 + 收敛逐字段相等"）。
 //
 //	只返回 Items。形状用例 TestSearchSkipFlagsIssueOnlyListQuery 钉住这一点。

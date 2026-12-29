@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestSetGroupMembersRejectsUnknownUser422 确认给组绑定不存在的用户 ID 时返回 422 而不是数据库外键 500。

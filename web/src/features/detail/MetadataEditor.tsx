@@ -210,7 +210,7 @@ export function MetadataEditor({
           return;
         }
         if (cause instanceof ApiError && cause.code === 'AI_NOT_CONFIGURED') {
-          setAiError('服务端未配置 AI 分类器（需设置 YMM_AI_BASE_URL 与 YMM_AI_MODEL）。');
+          setAiError('服务端未配置 AI 分类器（需设置 YSMCLOSET_AI_BASE_URL 与 YSMCLOSET_AI_MODEL）。');
           return;
         }
         setAiError(describeError(cause));

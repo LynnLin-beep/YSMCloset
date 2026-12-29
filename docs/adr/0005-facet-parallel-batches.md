@@ -4,7 +4,7 @@
 - 日期：2026-11-30
 - 影响范围：`internal/app/ports.go`（`FacetCountsForModels` 契约）、`internal/app/searchcache.go`
   （`facetsFor` 不再自己切批）、两个适配器的 `FacetCountsForModels`、`internal/wire`
-  （`YMM_FACET_PARALLEL`）
+  （`YSMCLOSET_FACET_PARALLEL`）
 - 关联：ADR 0001（MariaDB 主后端 / SQLite 语义等价）、ADR 0004（词元表按差集重写）
 
 ## 背景
@@ -20,7 +20,7 @@
 
 1. **切批下沉到适配器**：调用方传整份 id，`FacetCountsForModels` 自己按批大小切、跨批相加、
    按 (type,name,tagId) 确定性输出。`app.FacetCountBatch` 删除——批大小从此只有一个旋钮。
-2. **并行执行**：批之间用 goroutine 摊开，并发上限 `YMM_FACET_PARALLEL`（默认 4，1 = 串行）。
+2. **并行执行**：批之间用 goroutine 摊开，并发上限 `YSMCLOSET_FACET_PARALLEL`（默认 4，1 = 串行）。
 3. **独立连接池**：分面并行批走 `facetPool`（容量恰好 = 并发上限），不与事务池共用。
 
 ## 为什么是"下沉 + 并行"而不是别的

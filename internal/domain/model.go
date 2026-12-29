@@ -134,7 +134,7 @@ type ModelGroup struct {
 	// 标题，与 spec §3.1 的口径不符。
 	Manual bool `json:"manual"`
 	// MemberCount 是组内成员数，**口径由调用方决定**（同一个字段两套语义，读的时候先看来源）：
-	//   - 管理端列表/详情（GroupRepo.List/Get/Ensure，`ymm groups list`、管理端 API）：
+	//   - 管理端列表/详情（GroupRepo.List/Get/Ensure，`ysmcloset groups list`、管理端 API）：
 	//     组内**全量**成员数，不受可见性限制；
 	//   - 详情/列表语境（ModelDetail.Group，以及列表里的 versionCount）：**可见版本数**，
 	//     与 ModelSummary.VersionCount 同源——fillDetailVersions 用 VersionCount 覆盖它，

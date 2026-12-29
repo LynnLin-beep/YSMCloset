@@ -65,26 +65,26 @@ func (c Config) WithDefaults() Config {
 // ConfigFromEnv 从环境变量加载 AI 分类器配置。
 func ConfigFromEnv() Config {
 	cfg := Config{
-		BaseURL:         os.Getenv("YMM_AI_BASE_URL"),
-		APIKey:          os.Getenv("YMM_AI_API_KEY"),
-		Model:           os.Getenv("YMM_AI_MODEL"),
-		AllowCreateTags: parseBoolEnv("YMM_AI_ALLOW_CREATE_TAGS"),
-		AutoApply:       parseBoolEnv("YMM_AI_AUTO_APPLY"),
-		Vision:          parseBoolEnv("YMM_AI_VISION"),
+		BaseURL:         os.Getenv("YSMCLOSET_AI_BASE_URL"),
+		APIKey:          os.Getenv("YSMCLOSET_AI_API_KEY"),
+		Model:           os.Getenv("YSMCLOSET_AI_MODEL"),
+		AllowCreateTags: parseBoolEnv("YSMCLOSET_AI_ALLOW_CREATE_TAGS"),
+		AutoApply:       parseBoolEnv("YSMCLOSET_AI_AUTO_APPLY"),
+		Vision:          parseBoolEnv("YSMCLOSET_AI_VISION"),
 	}
-	if raw := strings.TrimSpace(os.Getenv("YMM_AI_TIMEOUT")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("YSMCLOSET_AI_TIMEOUT")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			cfg.Timeout = d
 		} else if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
 			cfg.Timeout = time.Duration(secs) * time.Second
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("YMM_AI_MIN_CONFIDENCE")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("YSMCLOSET_AI_MIN_CONFIDENCE")); raw != "" {
 		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 && v <= 1 {
 			cfg.MinConfidence = v
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("YMM_AI_MAX_IMAGE_BYTES")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("YSMCLOSET_AI_MAX_IMAGE_BYTES")); raw != "" {
 		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 16*1024 && v <= 4*1024*1024 {
 			cfg.MaxImageBytes = v
 		}

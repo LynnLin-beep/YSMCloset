@@ -10,14 +10,14 @@ scripts/bootstrap-toolchain.sh
 
 # 2) 编译
 . scripts/env.sh
-go build -o bin/ymm ./cmd/ymm
-go build -o bin/ymm-worker ./cmd/ymm-worker
+go build -o bin/ysmcloset ./cmd/ysmcloset
+go build -o bin/ysmcloset-worker ./cmd/ysmcloset-worker
 
 # 3) 初始化管理员（一次性口令，仅打印一次）
-bin/ymm user-init --data-dir /var/lib/ymm --username admin
+bin/ysmcloset user-init --data-dir /var/lib/ysmcloset --username admin
 
 # 4) 启动（默认只监听 loopback）
-bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm
+bin/ysmcloset serve --addr 127.0.0.1:8080 --data-dir /var/lib/ysmcloset
 ```
 
 硬性要求：
@@ -34,9 +34,9 @@ bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm
 | 健康检查 | `curl -slocalhost:8080/healthz` | 只返回最小状态，不暴露库存量 |
 | 新增根目录 | 管理界面 → 根目录 → 新建 | 需要管理员；随后触发扫描 |
 | 扫描对账 | `POST /admin/roots/{id}/scans` | 异步；返回 jobId，SSE 订阅状态 |
-| 诊断 | `bin/ymm doctor` | 打印沙箱能力、数据库、迁移版本 |
-| 备份 | `bin/ymm backup --out /backup/ymm-$(date +%F).db` | SQLite 在线一致性快照 |
-| 恢复 | `bin/ymm restore --in … --data-dir …` | 恢复后对账源目录并失效旧会话 |
+| 诊断 | `bin/ysmcloset doctor` | 打印沙箱能力、数据库、迁移版本 |
+| 备份 | `bin/ysmcloset backup --out /backup/ysmcloset-$(date +%F).db` | SQLite 在线一致性快照 |
+| 恢复 | `bin/ysmcloset restore --in … --data-dir …` | 恢复后对账源目录并失效旧会话 |
 
 ## 3. 备份与恢复口径
 
@@ -60,11 +60,11 @@ bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm
 
 | 症状 | 排查 | 处置 |
 |---|---|---|
-| 扫描后无新模型 | `bin/ymm doctor`；查看作业 `lastError` | 检查根目录权限、路径是否在禁用类型（SMB/NFS） |
+| 扫描后无新模型 | `bin/ysmcloset doctor`；查看作业 `lastError` | 检查根目录权限、路径是否在禁用类型（SMB/NFS） |
 | `CURSOR_STALE` 反复 | 策略或目录代次频繁变化 | 属预期；前端应重置游标重新查询 |
 | 登录 429 | 限速触发 | 等待窗口或按运维流程放行；不要关闭限速 |
 | 预览 404 | 能力为 `indexed` 或版本未发布 | 属预期（仅索引路径），不是故障 |
-| 作业卡 running | 租约过期，或单条作业过重 | 队列会自动 `RequeueExpired`；确认 worker 未挂死。单作业上限默认 30m（`YMM_JOB_TIMEOUT`），超时按 `quota` 失败且**不**自动重排——报错文案会点名上限，`bin/ymm doctor` 的 `jobTimeout` 一栏是当前生效值 |
+| 作业卡 running | 租约过期，或单条作业过重 | 队列会自动 `RequeueExpired`；确认 worker 未挂死。单作业上限默认 30m（`YSMCLOSET_JOB_TIMEOUT`），超时按 `quota` 失败且**不**自动重排——报错文案会点名上限，`bin/ysmcloset doctor` 的 `jobTimeout` 一栏是当前生效值 |
 
 ## 6. 可信根（trusted root）：解码的唯一可用路径
 
@@ -106,16 +106,16 @@ curl -b cookie -X PATCH /api/v1/admin/roots/<rootId> \
 # 本仓库自带的开发/测试实例（无需 root、不写系统目录）
 scripts/bootstrap-mariadb.sh      # 首次：下载 16 个 .deb 并解压到 .toolchain/mariadb
 scripts/mariadb.sh start
-scripts/mariadb.sh initdb         # 建库 ymm + 账号 ymm/ymm（幂等）
+scripts/mariadb.sh initdb         # 建库 ysmcloset + 账号 ysmcloset/ysmcloset（幂等）
 scripts/mariadb.sh dsn            # 打印 Go 用的 DSN
 ```
 
 生产环境用自己的 MariaDB（10.11+）：
 
 ```sql
-CREATE DATABASE ymm CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
-CREATE USER 'ymm'@'%' IDENTIFIED BY '<强口令>';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON ymm.* TO 'ymm'@'%';
+CREATE DATABASE ysmcloset CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE USER 'ysmcloset'@'%' IDENTIFIED BY '<强口令>';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON ysmcloset.* TO 'ysmcloset'@'%';
 ```
 
 要点：
@@ -123,15 +123,15 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES ON ymm.* 
 - **必须 `utf8mb4_bin`**：归一由应用层做（NFKC + casefold），数据库层不要再做大小写/重音折叠。
 - 字符集在库级固定；客户端 DSN 也声明 `charset=utf8mb4&collation=utf8mb4_bin`。
 - 迁移在服务启动时自动执行（`schema_migrations` 表），需要建表权限。
-- 数据库连接串通过 `--db-dsn` 或 `YMM_DB_DSN` 提供；**没有**隐式默认值。
+- 数据库连接串通过 `--db-dsn` 或 `YSMCLOSET_DB_DSN` 提供；**没有**隐式默认值。
 
 ## 8. 启动与健康检查
 
 ```bash
-bin/ymm serve --addr 127.0.0.1:8080 --data-dir /var/lib/ymm \
-  --db-dsn "$YMM_DB_DSN"
+bin/ysmcloset serve --addr 127.0.0.1:8080 --data-dir /var/lib/ysmcloset \
+  --db-dsn "$YSMCLOSET_DB_DSN"
 curl -s localhost:8080/healthz          # 只返回最小状态
-bin/ymm doctor --db-dsn "$YMM_DB_DSN"   # 沙箱能力、数据库连通性、表计数
+bin/ysmcloset doctor --db-dsn "$YSMCLOSET_DB_DSN"   # 沙箱能力、数据库连通性、表计数
 ```
 
 - `--data-dir` 现在只保存**预览缓存**（IR/贴图），不再有数据库文件。
@@ -141,15 +141,15 @@ bin/ymm doctor --db-dsn "$YMM_DB_DSN"   # 沙箱能力、数据库连通性、�
 
 ```bash
 # 备份（一致性快照，不锁表）
-bin/ymm backup --db-dsn "$YMM_DB_DSN" --out /backup/ymm-$(date +%F).sql
+bin/ysmcloset backup --db-dsn "$YSMCLOSET_DB_DSN" --out /backup/ysmcloset-$(date +%F).sql
 
 # 恢复（先停服；恢复后重新对账源目录）
-bin/ymm restore --db-dsn "$YMM_DB_DSN" --in /backup/ymm-2026-11-20.sql
+bin/ysmcloset restore --db-dsn "$YSMCLOSET_DB_DSN" --in /backup/ysmcloset-2026-11-20.sql
 ```
 
-实现用 `mariadb-dump --single-transaction`（见 `cmd/ymm/dbadmin.go`）：
+实现用 `mariadb-dump --single-transaction`（见 `cmd/ysmcloset/dbadmin.go`）：
 
-- 需要 `mariadb-dump` 与 `mariadb` 客户端在 PATH，或用 `YMM_MARIADB_DUMP` / `YMM_MARIADB_CLIENT` 指定；
+- 需要 `mariadb-dump` 与 `mariadb` 客户端在 PATH，或用 `YSMCLOSET_MARIADB_DUMP` / `YSMCLOSET_MARIADB_CLIENT` 指定；
 - 备份**不含**预览缓存与源模型资产（前者可重建，后者由运维另行备份）；
 - 恢复后必须：重新对账源目录、失效旧会话、重新校验授权绑定（同 SQLite 时代的要求）。
 
@@ -170,32 +170,32 @@ bin/ymm restore --db-dsn "$YMM_DB_DSN" --in /backup/ymm-2026-11-20.sql
 
 ```bash
 # 默认：MariaDB
-bin/ymm serve --db-dsn "$YMM_DB_DSN" --data-dir /var/lib/ymm
+bin/ysmcloset serve --db-dsn "$YSMCLOSET_DB_DSN" --data-dir /var/lib/ysmcloset
 
 # 备选：SQLite 单文件（小规模、离线、单机演示）
-bin/ymm serve --sqlite /var/lib/ymm/ymm.db --data-dir /var/lib/ymm
+bin/ysmcloset serve --sqlite /var/lib/ysmcloset/ysmcloset.db --data-dir /var/lib/ysmcloset
 ```
 
-规则（`cmd/ymm/dbadmin.go: storageArgs`）：
+规则（`cmd/ysmcloset/dbadmin.go: storageArgs`）：
 
-- 显式 `--db-dsn` / `--sqlite` 优先于环境变量 `YMM_DB_DSN` / `YMM_SQLITE_PATH`；
+- 显式 `--db-dsn` / `--sqlite` 优先于环境变量 `YSMCLOSET_DB_DSN` / `YSMCLOSET_SQLITE_PATH`；
 - 两个显式参数**互斥**，同时给会直接报错；
 - 都不给则报错，没有隐式默认值。
 
-`ymm doctor` 会打印 `dbBackend` 与 `dbVersion`，便于确认连的是哪个库。
+`ysmcloset doctor` 会打印 `dbBackend` 与 `dbVersion`，便于确认连的是哪个库。
 
 ## 12. 从旧 SQLite 库迁移到 MariaDB
 
 ```bash
 # 1) 干跑：只统计源库行数
-bin/ymm migrate-from-sqlite --from /backup/ymm.db \
-  --db-dsn "$YMM_DB_DSN" --dry-run
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db \
+  --db-dsn "$YSMCLOSET_DB_DSN" --dry-run
 
 # 2) 真跑（目标库必须为空；非空需 --force）
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN"
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN"
 
 # 3) 如确需保留旧登录态（默认不迁移会话）
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --include-sessions
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN" --include-sessions
 ```
 
 迁移做的事：
@@ -217,18 +217,18 @@ SQLite 仍是可配置的备选后端（ADR 0001「补充决定」1），所以"
 
 ```bash
 # 1) 干跑：只统计源库行数，连目标文件都不会创建
-bin/ymm migrate-to-sqlite --to /var/lib/ymm/rollback.db \
-  --db-dsn "$YMM_DB_DSN" --dry-run
+bin/ysmcloset migrate-to-sqlite --to /var/lib/ysmcloset/rollback.db \
+  --db-dsn "$YSMCLOSET_DB_DSN" --dry-run
 
 # 2) 真跑（目标文件不存在会被创建并应用 SQLite 侧迁移；非空目标默认拒绝）
-bin/ymm migrate-to-sqlite --to /var/lib/ymm/rollback.db --db-dsn "$YMM_DB_DSN"
+bin/ysmcloset migrate-to-sqlite --to /var/lib/ysmcloset/rollback.db --db-dsn "$YSMCLOSET_DB_DSN"
 
 # 3) 确需保留登录态（默认不迁移会话）
-bin/ymm migrate-to-sqlite --to /var/lib/ymm/rollback.db \
-  --db-dsn "$YMM_DB_DSN" --include-sessions
+bin/ysmcloset migrate-to-sqlite --to /var/lib/ysmcloset/rollback.db \
+  --db-dsn "$YSMCLOSET_DB_DSN" --include-sessions
 
 # 4) 启动在回滚库上
-bin/ymm serve --sqlite /var/lib/ymm/rollback.db --data-dir /var/lib/ymm
+bin/ysmcloset serve --sqlite /var/lib/ysmcloset/rollback.db --data-dir /var/lib/ysmcloset
 ```
 
 回滚做的事：
@@ -256,12 +256,12 @@ bin/ymm serve --sqlite /var/lib/ymm/rollback.db --data-dir /var/lib/ymm
 **每张表一个事务 + 提交后立刻落盘检查点**：
 
 ```bash
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
-  --checkpoint /var/lib/ymm/migrate-2026-11-20.json
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN" \
+  --checkpoint /var/lib/ysmcloset/migrate-2026-11-20.json
 
 # 中途 Ctrl-C / 断连 / 目标库重启后：带同一个检查点重跑即可
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
-  --checkpoint /var/lib/ymm/migrate-2026-11-20.json
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN" \
+  --checkpoint /var/lib/ysmcloset/migrate-2026-11-20.json
 ```
 
 - 检查点是 JSON（`tables.<表名>.{committed,done}` + 源/目标标识），可安全 `cat` 查看进度；
@@ -278,7 +278,7 @@ bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
 
 ```bash
 # 整库迁完之后，旧库又产生了一段时间的审计事件：只追加 at >= 该时间的行
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN" \
   --since 2026-11-19T00:00:00Z --force
 ```
 
@@ -294,9 +294,9 @@ bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" \
 内容写进报告（`Warnings`），CLI 会打印出来。
 
 ```bash
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --dry-run
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN" --dry-run
 # 若报"源库里有未映射的数据"：先看清单，确认是新版本功能、本版本还没有映射
-bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --allow-unmapped
+bin/ysmcloset migrate-from-sqlite --from /backup/ysmcloset.db --db-dsn "$YSMCLOSET_DB_DSN" --allow-unmapped
 ```
 
 为什么默认失败：这条守卫是一次真实事故的产物——映射里曾经漏掉 `model_groups` 与
@@ -319,7 +319,7 @@ bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --allow
 | 反向迁移没有检查点 | 中断后要整库重跑 | 回滚是单事务，中断不留半套数据，重跑即可 |
 | 迁移期间不保证在线 | 读取源库时服务仍在写会漏行 | 迁移窗口停写，或迁完再补一次 `--since` |
 | 未映射的表/列默认让迁移失败 | 源库比映射新时要手动确认 | 看清清单后用 `--allow-unmapped`（会进报告） |
-| 迁移 DDL 的"幂等"只按名字比 | 同名不同定义的列/索引不会被修正 | 迁移后跑 `ymm doctor`，必要时手工核对 `information_schema` |
+| 迁移 DDL 的"幂等"只按名字比 | 同名不同定义的列/索引不会被修正 | 迁移后跑 `ysmcloset doctor`，必要时手工核对 `information_schema` |
 | 会话默认不迁 | 用户需重新登录 | `--include-sessions`（会恢复旧登录态，慎用） |
 
 ---
@@ -333,11 +333,11 @@ bin/ymm migrate-from-sqlite --from /backup/ymm.db --db-dsn "$YMM_DB_DSN" --allow
 
 | 形态 | 状态 | 物料 | 一句话 |
 |---|---|---|---|
-| 桌面发行包（tar.gz / zip） | Linux x64 **已验证**；Windows **未验证** | `scripts/build-release.sh` 产出 `dist/release/*` | 解包即用：`bin/ymm` + `bin/ymm-worker` + `web/` |
-| systemd（无头 Linux） | **未验证**（本机无 systemd） | `packaging/systemd/ymm.service` | 非特权账号、`ProtectSystem=strict`、只写数据目录 |
+| 桌面发行包（tar.gz / zip） | Linux x64 **已验证**；Windows **未验证** | `scripts/build-release.sh` 产出 `dist/release/*` | 解包即用：`bin/ysmcloset` + `bin/ysmcloset-worker` + `web/` |
+| systemd（无头 Linux） | **未验证**（本机无 systemd） | `packaging/systemd/ysmcloset.service` | 非特权账号、`ProtectSystem=strict`、只写数据目录 |
 | OCI 容器 | **未验证**（本机无 docker） | `packaging/docker/{Dockerfile,compose.yaml,REVIEW.md}` | 多阶段构建，默认 distroless；容器内备份要用 `runtime-debian` target |
 
-三种形态的共同前提没变：MariaDB 10.11+ 与 `YMM_DB_DSN`、`--data-dir` 可写且不在 SMB/NFS、
+三种形态的共同前提没变：MariaDB 10.11+ 与 `YSMCLOSET_DB_DSN`、`--data-dir` 可写且不在 SMB/NFS、
 `--web-dir` **必须存在**（否则 `serve` 启动即 panic，见 deployment.md 问题 1）、
 源模型目录只读、默认只监听 loopback。
 
@@ -355,20 +355,20 @@ cd dist/release && sha256sum -c SHA256SUMS
 
 ```bash
 # 升级前：记录 + 备份（备份不能省）
-ymm doctor --json > /tmp/doctor-before.json
-ymm backup --out /backup/ymm-pre-upgrade-$(date +%F).sql
-ymm version            # 记下来，回滚时要拿回同一个二进制
+ysmcloset doctor --json > /tmp/doctor-before.json
+ysmcloset backup --out /backup/ysmcloset-pre-upgrade-$(date +%F).sql
+ysmcloset version            # 记下来，回滚时要拿回同一个二进制
 
 # 升级：替换 bin/ 与 web/，保留数据目录与配置；首次启动自动应用未执行的迁移
 # 升级后：doctor 看 migrations 与计数，/healthz 探活
 
 # 回滚：停止服务 → 恢复备份 → 启动旧二进制 → 对账源目录 → 失效旧会话
-ymm restore --in /backup/ymm-pre-upgrade-2026-11-20.sql
+ysmcloset restore --in /backup/ysmcloset-pre-upgrade-2026-11-20.sql
 ```
 
 三条不能忘：
 
-1. **没有 down 迁移**：回滚 = 恢复备份（`ymm restore` 会自动另存恢复前现场）。
+1. **没有 down 迁移**：回滚 = 恢复备份（`ysmcloset restore` 会自动另存恢复前现场）。
 2. **旧二进制 + 新 schema 不会被检测**：程序只跳过自己认识的迁移版本，版本错配必须靠
    发布记录人工控制。
 3. **迁移可建表/加索引/补列，但不可回退**：新版本要加列必须新写
@@ -388,12 +388,12 @@ scripts/upgrade-rollback-drill.sh    # 旧形态升库 → 校验 → 幂等 →
 |---|---|---|---|
 | 1 | `--web-dir` 不存在时 `serve` panic（mux 路由冲突） | 镜像漏拷前端 / 路径写错 = 服务起不来 | 未修（`cmd/**` 不在 M4 写作用域）；systemd 单元与 Dockerfile 已加前置检查 |
 | 2 | `--open` 是空操作 | 桌面形态不会自动开浏览器 | 未修，发行说明已如实写 |
-| 3 | Windows 同目录找不到 worker（`workerPath()` 不补 `.exe`） | Windows 上预览会失败 | 未修；发行说明要求设 `YMM_WORKER_PATH` |
+| 3 | Windows 同目录找不到 worker（`workerPath()` 不补 `.exe`） | Windows 上预览会失败 | 未修；发行说明要求设 `YSMCLOSET_WORKER_PATH` |
 | 4 | 迁移无 down（可建表/加索引/补列） | 回退只能靠备份恢复 | 未修，文档与演练均已写明 |
-| 5 | distroless 镜像无 `mariadb-dump` | 容器内 `ymm backup` 失败 | 已提供 `runtime-debian` target |
+| 5 | distroless 镜像无 `mariadb-dump` | 容器内 `ysmcloset backup` 失败 | 已提供 `runtime-debian` target |
 | 6 | `.dockerignore` 只在上下文根生效 | 不排除会把 4.2 GB `.toolchain/` 送进构建上下文 | 已在 REVIEW.md 与 deployment.md 写明用法 |
 | 7 | `pnpm -C web build` 在干净检出上会因 `ERR_PNPM_IGNORED_BUILDS` 失败 | 发布脚本/镜像构建中断 | `build-release.sh` 自动回退到显式 `tsc`+`vite`；Dockerfile 用显式调用 |
-| 8 | `ymm migrate-to-sqlite` 有实现但没在 `cmd/ymm/main.go` 分派 | 后端回退路径不可用（`未知子命令`，退出码 2） | 未修，见 deployment.md §7 |
+| 8 | `ysmcloset migrate-to-sqlite` 有实现但没在 `cmd/ysmcloset/main.go` 分派 | 后端回退路径不可用（`未知子命令`，退出码 2） | 未修，见 deployment.md §7 |
 | 9 | systemd 的 `RestrictNamespaces=yes` 会连带关掉沙箱解码 | 未标记可信的根退回“只索引”，容易被误报成预览故障 | 单元文件已注明；要沙箱解码改 `RestrictNamespaces=~user`（未验证） |
 
 ---
@@ -415,10 +415,10 @@ curl -b cookie -X PATCH /api/v1/admin/roots/<rootId> \
 
 ```bash
 # 预演：只报告，不改文件也不改库
-bin/ymm tags-sync --db-dsn "$YMM_DB_DSN" --data-dir /var/lib/ymm --root /srv/models
+bin/ysmcloset tags-sync --db-dsn "$YSMCLOSET_DB_DSN" --data-dir /var/lib/ysmcloset --root /srv/models
 
 # 确认无误后应用
-bin/ymm tags-sync --db-dsn "$YMM_DB_DSN" --data-dir /var/lib/ymm --root /srv/models --apply
+bin/ysmcloset tags-sync --db-dsn "$YSMCLOSET_DB_DSN" --data-dir /var/lib/ysmcloset --root /srv/models --apply
 ```
 
 也可以用 HTTP（默认同样是预演）：
@@ -462,7 +462,7 @@ curl -b cookie -X POST /api/v1/admin/roots/<rootId>/filename-sync \
 | 列表（默认） | `GET /api/v1/models` | **每组一条**（代表版本）。`versionCount` = 该组当前主体可见的版本数 |
 | 列表（逐版本） | `GET /api/v1/models?grouped=false` | 每条模型一行，`versionCount` 恒为 1（兼容开关，给老客户端与排障用） |
 | 版本清单 | `GET /api/v1/models/{id}/versions` | 该模型所在组内**当前主体可见**的版本，按版本号降序 |
-| CLI | `ymm groups list [--json]` | 组 id / 标题 / 成员数 / 各成员版本号（降序） |
+| CLI | `ysmcloset groups list [--json]` | 组 id / 标题 / 成员数 / 各成员版本号（降序） |
 
 - 「代表版本」= 组内版本号最大的那条（`version_sort` 降序，同号取 `updated_at` 最新，再同则 `id` 最小）。
 - 版本号排序是**数值键**（`1.10` 在 `1.9` 之后），不是字符串比较；没有版本词元的模型 `versionLabel` 为空串，CLI 显示「未标版本」。
@@ -472,14 +472,14 @@ curl -b cookie -X POST /api/v1/admin/roots/<rootId>/filename-sync \
   （每行自成一组、`versionCount` 恒 1），而且不会为收敛付出代价。
   注意：扫描/导入会为**任何带版本词元的模型**建组（单版本也会得到 size=1 的组），
   所以回填不是进入快路径的前置条件——决定快路径的是"有没有组"，不是"回填跑没跑"。
-  "升级后列表条数没变"仍然是预期现象（单版本组也是一组一行）；用 `ymm groups list`
+  "升级后列表条数没变"仍然是预期现象（单版本组也是一组一行）；用 `ysmcloset groups list`
   确认组是否已建立。
 - 逐版本模式与默认模式的游标**互不通用**：切换模式后旧游标一律 `CURSOR_STALE`，需要重新拉第一页（这是有意的：否则会静默返回错页）。
 
 实测（临时库：2,000 模型、1,000 个组、每组 2 个版本）：
 
 ```text
-$ ymm groups list --db-dsn "$CLI_DSN"
+$ ysmcloset groups list --db-dsn "$CLI_DSN"
 组 id       标题           成员数  版本（降序）
 mg-000001  初音未来 000001  2    2.0 [model-0000001] · 1.0 [model-0000000]
 mg-000003  初音未来 000003  2    2.0 [model-0000005] · 1.0 [model-0000004]
@@ -507,23 +507,23 @@ mg-000005  初音未来 000005  2    2.0 [model-0000009] · 1.0 [model-0000008]
 ]
 ```
 
-## 21. 人工拆并：`ymm groups merge|split|rename`
+## 21. 人工拆并：`ysmcloset groups merge|split|rename`
 
 三条命令与 HTTP 端点**是同一套用例**（`MergeGroup/SplitGroup/RenameGroup`），校验顺序、
 `group_locked`、审计、目录代次递增完全一致，改哪边都不会出现两套规则：
 
 | CLI | HTTP | 作用 |
 |---|---|---|
-| `ymm groups merge <groupId> <modelId>...` | `POST /api/v1/admin/model-groups/{id}/members` | 把模型并入组 |
-| `ymm groups split <groupId> <modelId>...` | `POST /api/v1/admin/model-groups/{id}/split` | 把组内模型拆到一个新组 |
-| `ymm groups rename <groupId> "新标题"` | `PATCH /api/v1/admin/model-groups/{id}` | 改组标题 |
+| `ysmcloset groups merge <groupId> <modelId>...` | `POST /api/v1/admin/model-groups/{id}/members` | 把模型并入组 |
+| `ysmcloset groups split <groupId> <modelId>...` | `POST /api/v1/admin/model-groups/{id}/split` | 把组内模型拆到一个新组 |
+| `ysmcloset groups rename <groupId> "新标题"` | `PATCH /api/v1/admin/model-groups/{id}` | 改组标题 |
 
 必须知道的语义：
 
 - **人工并入/拆出一律写 `group_locked=1`**：此后自动分组（扫描/导入）不再改动这些行的归属。
   本版没有"交回自动分组"的命令，要撤销只能由管理员在库里把 `group_locked` 放回 0 后重新对账。
 - `split` 建的新组：标题 = 原标题 + `（拆分）`，组键带随机后缀（多次拆分各得新组，不会被合回同一个组）。
-- 把一个组的成员**全部**拆走后，原组会留下 0 个成员：它**不会**再出现在 `ymm groups list` 与管理端组列表里（列表只返回至少有一个成员的组），但**行仍在库里**（本版没有"删除组"的命令，按组 id 用 `Get` 仍能取到、`memberCount=0`）。
+- 把一个组的成员**全部**拆走后，原组会留下 0 个成员：它**不会**再出现在 `ysmcloset groups list` 与管理端组列表里（列表只返回至少有一个成员的组），但**行仍在库里**（本版没有"删除组"的命令，按组 id 用 `Get` 仍能取到、`memberCount=0`）。
 - `rename` 成功后 `manual=1`：自动分组不再覆盖标题。
 - 并入后同组出现**相同且非空**的 `version_label` → 拒绝，且不写入：
   - 与**可见**成员重复 → HTTP 409 `DUPLICATE_VERSION`（CLI 提示"先改版本号再并"）；
@@ -532,27 +532,27 @@ mg-000005  初音未来 000005  2    2.0 [model-0000009] · 1.0 [model-0000008]
   空版本号不参与该判定：同一组里多个"未标版本"是正常形态。
 - **身份**：CLI 用库里的真实管理员账户（默认第一个启用中的 admin，`--as <用户名>` 指定），
   审计 `actor_user_id` 与 HTTP 同源；受限标签的可见性按该账户的实际组成员判定
-  （管理员**不**因此获得受限资产读取权）。库里没有管理员时命令直接报错——先 `ymm user-init`。
+  （管理员**不**因此获得受限资产读取权）。库里没有管理员时命令直接报错——先 `ysmcloset user-init`。
 
 实测（同一临时库）：
 
 ```text
-$ ymm groups rename mg-000001 "初音未来 全年龄版" --db-dsn "$CLI_DSN"
+$ ysmcloset groups rename mg-000001 "初音未来 全年龄版" --db-dsn "$CLI_DSN"
 已改组 mg-000001 的标题为 "初音未来 全年龄版"（manual=1，自动分组不再覆盖）
 
-$ ymm groups split mg-000001 model-0000000 --db-dsn "$CLI_DSN"
-已从 mg-000001 拆出 1 个模型到新组（标题为原标题 + 「（拆分）」；用 ymm groups list 查新组 id）
+$ ysmcloset groups split mg-000001 model-0000000 --db-dsn "$CLI_DSN"
+已从 mg-000001 拆出 1 个模型到新组（标题为原标题 + 「（拆分）」；用 ysmcloset groups list 查新组 id）
 
-$ ymm groups list --db-dsn "$CLI_DSN" | grep -E "全年龄版|共 "
+$ ysmcloset groups list --db-dsn "$CLI_DSN" | grep -E "全年龄版|共 "
 mg-000001                            初音未来 全年龄版（人工）  1    2.0 [model-0000001]
 mg_bc70cdf7c95a6909680a21b965fe6e6f  初音未来 全年龄版（拆分）  1    1.0 [model-0000000]
 共 1001 个组，成员合计 2000 条（…）
 
-$ ymm groups merge mg-000002 model-0000004 --db-dsn "$CLI_DSN"   # 该组已有 1.0
-ymm groups: 并入后同一组会出现重复版本号（先改版本号再并）: conflict: duplicate version label
+$ ysmcloset groups merge mg-000002 model-0000004 --db-dsn "$CLI_DSN"   # 该组已有 1.0
+ysmcloset groups: 并入后同一组会出现重复版本号（先改版本号再并）: conflict: duplicate version label
 exit=1
 
-$ ymm groups merge mg-000002 model-0000000 --db-dsn "$CLI_DSN"   # 版本号改成 3.0 后再并
+$ ysmcloset groups merge mg-000002 model-0000000 --db-dsn "$CLI_DSN"   # 版本号改成 3.0 后再并
 已并入 mg-000002：1 个模型（归属已锁定，自动分组不再改动）
 mg-000002                            镜音铃 全年龄        3    3.0 [model-0000000] · 2.0 [model-0000003] · 1.0 [model-0000002]
 ```
@@ -566,22 +566,22 @@ usr_fyk25nr65egos43ygnkt56mf2i   group.split   mg-000001  group=mg-000001 models
 usr_fyk25nr65egos43ygnkt56mf2i   group.rename  mg-000001  group=mg-000001 models=2 title=初音未来 全年龄版
 ```
 
-## 22. 升级：用 `ymm backfill-groups` 回填历史模型
+## 22. 升级：用 `ysmcloset backfill-groups` 回填历史模型
 
 引入版本组之前入库的模型没有 `group_id/version_label/version_sort`。回填把它们补齐：
 
 ```bash
 # 0) 先备份（回填只写派生列，但"能回滚"比"应该没问题"重要）
-bin/ymm backup --out /backup/ymm-$(date +%F).sql
+bin/ysmcloset backup --out /backup/ysmcloset-$(date +%F).sql
 
 # 1) 预演：只统计，不写库
-bin/ymm backfill-groups --dry-run
+bin/ysmcloset backfill-groups --dry-run
 
 # 2) 真跑（幂等，可重复执行）
-bin/ymm backfill-groups
+bin/ysmcloset backfill-groups
 
 # 3) 复核：看组与成员版本号是否符合预期
-bin/ymm groups list | head
+bin/ysmcloset groups list | head
 ```
 
 - **它不在启动时自动跑**（早期任务书里"启动时也会自动跑一次"的说法不成立）：
@@ -593,10 +593,10 @@ bin/ymm groups list | head
   **每次运行都从最小来源 ID 重新开始**，不会续跑到表尾——它用于"先看前 N 条的效果"。
 - `--json` 给脚本用（`dryRun/scanned/assigned/detached/groups/skipped/failed/durationMs/interrupted`）。
   命令**跑起来之后**，无论成功还是中断，结果 JSON 都只出现在 stdout（一条文档、没有中文前缀行；
-  中断只体现在 `interrupted: true`），所以 `bin/ymm backfill-groups --json >stats.json 2>err.log`
+  中断只体现在 `interrupted: true`），所以 `bin/ysmcloset backfill-groups --json >stats.json 2>err.log`
   （或 `--json 2>/dev/null >stats.json`）这条管道成立，`jq` 只需读 stdout。
   但 stderr 不是"只有一行错误"那么干净：它是**诊断流**，除 main 的错误行
-  （`ymm backfill-groups: <err>`）外，`slog` 的 warning（组键推导失败、单个模型分组失败）也会落在这里。
+  （`ysmcloset backfill-groups: <err>`）外，`slog` 的 warning（组键推导失败、单个模型分组失败）也会落在这里。
   另有**跑之前**就失败的路径（`--batch/--limit` 取值不合法、DSN/存储装配失败）：那种情况**没有** JSON，
   只有 stderr 的错误行。脚本要按"先看退出码 → 再看 `interrupted`/`failed` → 最后才解析 stdout"的顺序判断，
   不要假设"stdout 一定有 JSON"或"stderr 只有一行"。
@@ -606,8 +606,8 @@ bin/ymm groups list | head
   **不递增目录代次**，所以旧游标不会 `CURSOR_STALE` —— 但列表的"代表版本"已经变了，
   继续用旧游标翻页会漏行或重复（游标里存的是上一页最后一行的 `updated_at`+`id`）。
   客户端与脚本在回填后重新从第一页取，不要复用回填前的游标。
-- 回填后仍建议人工看一眼 `ymm groups list`：自动分组只保证"同名同组"，把不该合并的合成一组
-  要用 `ymm groups split` 拆开（见 §21）。
+- 回填后仍建议人工看一眼 `ysmcloset groups list`：自动分组只保证"同名同组"，把不该合并的合成一组
+  要用 `ysmcloset groups split` 拆开（见 §21）。
 
 ## 23. 原包下载：两个开关、临时磁盘与 HEAD 的代价
 
@@ -615,7 +615,7 @@ bin/ymm groups list | head
 
 | 开关 | 位置 | 默认 | 打开方式 |
 |---|---|---|---|
-| 全局总开关 | 环境变量 `YMM_ALLOW_PACKAGE_DOWNLOAD` | 关 | 启动服务时设为 `1`/`true`/`yes`/`on` |
+| 全局总开关 | 环境变量 `YSMCLOSET_ALLOW_PACKAGE_DOWNLOAD` | 关 | 启动服务时设为 `1`/`true`/`yes`/`on` |
 | 单根收紧 | `roots.download_enabled` | `true`（不额外限制） | `PATCH /api/v1/admin/roots/{id}` body `{"downloadEnabled": true}`（写审计 `root.download_enabled`） |
 
 守卫顺序（`OpenPackage`，全部在开始写响应体之前完成，所以错误码是可信的）：
@@ -631,7 +631,7 @@ bin/ymm groups list | head
 5. 路径守卫（`os.OpenRoot`，拒绝 `..`／绝对路径／指向根外的符号链接；额外拒绝 Windows 非法名与保留名）；
 6. 大小与条目上限 → **413**（包过大 / 条目过多，两种文案分开）。
 
-上限：`YMM_PACKAGE_MAX_BYTES`（默认 512 MiB，按"净内容 + 每条目约 200B 头开销"估算，打包过程中复查）；
+上限：`YSMCLOSET_PACKAGE_MAX_BYTES`（默认 512 MiB，按"净内容 + 每条目约 200B 头开销"估算，打包过程中复查）；
 条目数硬上限 10,000（常量，不是配置项——它是资源保护，改它要改代码）。
 
 ### 磁盘与并发的硬约束

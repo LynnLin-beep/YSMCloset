@@ -1,4 +1,4 @@
-module github.com/ysm-model-manager/ymm
+module github.com/ysmcloset/ysmcloset
 
 go 1.26.11
 

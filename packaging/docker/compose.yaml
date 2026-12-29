@@ -1,23 +1,23 @@
-# YMM + MariaDB 的最小 compose 示例。
+# YSMCloset + MariaDB 的最小 compose 示例。
 #
 # 状态：**未验证**。本环境没有 docker/compose，本文件只做人工审查；
 #       复验命令见 docs/operations/deployment.md「形态三：OCI 容器」。
 #
 # 用法（在仓库根）：
-#   export YMM_DB_PASSWORD='<强口令>'
-#   export YMM_DB_ROOT_PASSWORD='<更强口令>'
+#   export YSMCLOSET_DB_PASSWORD='<强口令>'
+#   export YSMCLOSET_DB_ROOT_PASSWORD='<更强口令>'
 #   docker compose -f packaging/docker/compose.yaml up -d --build
 #   curl -s localhost:8080/healthz
 #
 # 首次管理员（一次性口令）：
-#   docker compose -f packaging/docker/compose.yaml run --rm --no-deps ymm \
-#     user-init --data-dir /var/lib/ymm --username admin
+#   docker compose -f packaging/docker/compose.yaml run --rm --no-deps ysmcloset \
+#     user-init --data-dir /var/lib/ysmcloset --username admin
 #   （distroless 镜像没有 shell，用 `run --rm` 调 ENTRYPOINT 的子命令即可。）
 #
-# 注意：本文件里的服务名与网络都是**示例**。生产请把 ymm 放在受控的隔离网络里，
+# 注意：本文件里的服务名与网络都是**示例**。生产请把 ysmcloset 放在受控的隔离网络里，
 # 只允许反向代理访问 8080，不要把 8080 直接 publish 到公网。
 
-name: ymm
+name: ysmcloset
 
 services:
   mariadb:
@@ -29,11 +29,11 @@ services:
       - --collation-server=utf8mb4_bin
       - --skip-name-resolve
     environment:
-      MARIADB_DATABASE: ymm
-      MARIADB_USER: ymm
+      MARIADB_DATABASE: ysmcloset
+      MARIADB_USER: ysmcloset
       # 应用账号需要 CREATE/ALTER：迁移在服务启动时自动执行（schema_migrations）。
-      MARIADB_PASSWORD: ${YMM_DB_PASSWORD:?需要设置 YMM_DB_PASSWORD}
-      MARIADB_ROOT_PASSWORD: ${YMM_DB_ROOT_PASSWORD:?需要设置 YMM_DB_ROOT_PASSWORD}
+      MARIADB_PASSWORD: ${YSMCLOSET_DB_PASSWORD:?需要设置 YSMCLOSET_DB_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${YSMCLOSET_DB_ROOT_PASSWORD:?需要设置 YSMCLOSET_DB_ROOT_PASSWORD}
     volumes:
       - mariadb-data:/var/lib/mysql
     healthcheck:
@@ -43,33 +43,33 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
-    # 不 publish 3306：只让同一个 compose 网络内的 ymm 访问。
+    # 不 publish 3306：只让同一个 compose 网络内的 ysmcloset 访问。
 
-  ymm:
+  ysmcloset:
     build:
       context: ../..
       dockerfile: packaging/docker/Dockerfile
       args:
-        VERSION: ${YMM_VERSION:-dev}
-    image: ymm:${YMM_VERSION:-dev}
+        VERSION: ${YSMCLOSET_VERSION:-dev}
+    image: ysmcloset:${YSMCLOSET_VERSION:-dev}
     restart: unless-stopped
     depends_on:
       mariadb:
         condition: service_healthy
     environment:
       # 口令含 @ : / ? 等字符时必须 percent-encode（DSN 是 URL 形态）。
-      YMM_DB_DSN: "ymm:${YMM_DB_PASSWORD}@tcp(mariadb:3306)/ymm?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true"
-      YMM_DATA_DIR: /var/lib/ymm
-      YMM_ALLOWED_ORIGINS: "${YMM_ALLOWED_ORIGINS:-}"
+      YSMCLOSET_DB_DSN: "ysmcloset:${YSMCLOSET_DB_PASSWORD}@tcp(mariadb:3306)/ysmcloset?parseTime=false&loc=UTC&charset=utf8mb4&collation=utf8mb4_bin&multiStatements=true"
+      YSMCLOSET_DATA_DIR: /var/lib/ysmcloset
+      YSMCLOSET_ALLOWED_ORIGINS: "${YSMCLOSET_ALLOWED_ORIGINS:-}"
       # 可选：内置 AI 模型分类器（OpenAI 兼容接口，支持 OpenAI / Gemini / DeepSeek / Ollama / vLLM）
-      YMM_AI_BASE_URL: "${YMM_AI_BASE_URL:-}"
-      YMM_AI_API_KEY: "${YMM_AI_API_KEY:-}"
-      YMM_AI_MODEL: "${YMM_AI_MODEL:-}"
-      YMM_AI_TIMEOUT: "${YMM_AI_TIMEOUT:-45s}"
-      YMM_AI_MIN_CONFIDENCE: "${YMM_AI_MIN_CONFIDENCE:-0.75}"
-      YMM_AI_VISION: "${YMM_AI_VISION:-false}"
-      YMM_AI_AUTO_APPLY: "${YMM_AI_AUTO_APPLY:-false}"
-      YMM_AI_ALLOW_CREATE_TAGS: "${YMM_AI_ALLOW_CREATE_TAGS:-false}"
+      YSMCLOSET_AI_BASE_URL: "${YSMCLOSET_AI_BASE_URL:-}"
+      YSMCLOSET_AI_API_KEY: "${YSMCLOSET_AI_API_KEY:-}"
+      YSMCLOSET_AI_MODEL: "${YSMCLOSET_AI_MODEL:-}"
+      YSMCLOSET_AI_TIMEOUT: "${YSMCLOSET_AI_TIMEOUT:-45s}"
+      YSMCLOSET_AI_MIN_CONFIDENCE: "${YSMCLOSET_AI_MIN_CONFIDENCE:-0.75}"
+      YSMCLOSET_AI_VISION: "${YSMCLOSET_AI_VISION:-false}"
+      YSMCLOSET_AI_AUTO_APPLY: "${YSMCLOSET_AI_AUTO_APPLY:-false}"
+      YSMCLOSET_AI_ALLOW_CREATE_TAGS: "${YSMCLOSET_AI_ALLOW_CREATE_TAGS:-false}"
     extra_hosts:
       # 方便容器内直接访问宿主机运行的 Ollama / vLLM（例如 http://host.docker.internal:11434/v1）
       - "host.docker.internal:host-gateway"
@@ -78,9 +78,9 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       # 预览缓存/暂存（可重建，不是权威状态）；数据库才是权威数据。
-      - ymm-data:/var/lib/ymm
+      - ysmcloset-data:/var/lib/ysmcloset
       # 源模型目录：**只读**挂载，服务从不回写源目录（设计稿 §2）。
-      - ${YMM_MODELS_DIR:-/srv/models}:/models:ro
+      - ${YSMCLOSET_MODELS_DIR:-/srv/models}:/models:ro
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
@@ -88,9 +88,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # healthcheck 由镜像内置（distroless 版用 `ymm doctor`，只校验数据库连通）。
-    # 想验证 HTTP 就绪时用反代或：docker compose exec ymm /usr/local/bin/ymm doctor --json
+    # healthcheck 由镜像内置（distroless 版用 `ysmcloset doctor`，只校验数据库连通）。
+    # 想验证 HTTP 就绪时用反代或：docker compose exec ysmcloset /usr/local/bin/ysmcloset doctor --json
 
 volumes:
   mariadb-data:
-  ymm-data:
+  ysmcloset-data:

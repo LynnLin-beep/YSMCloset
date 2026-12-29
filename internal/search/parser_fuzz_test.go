@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // FuzzParserParse 把检索语法当成敌意输入（`q` 直接来自 URL）。

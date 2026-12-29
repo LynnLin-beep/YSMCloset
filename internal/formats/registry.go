@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/platform"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/platform"
 )
 
 // SandboxGate 报告是否允许启动不可信解码，以及不允许时的稳定原因码。
@@ -40,7 +40,7 @@ type Registry struct {
 const DefaultWorkerTimeout = 30 * time.Second
 
 // NewRegistry 构造格式注册表。decode 门控默认接到 platform.DecodeAllowed，
-// 只有显式 `WithDecodeAllowed` 或操作员 `YMM_UNTRUSTED_DECODE=on` 才改变。
+// 只有显式 `WithDecodeAllowed` 或操作员 `YSMCLOSET_UNTRUSTED_DECODE=on` 才改变。
 func NewRegistry(opts ...Option) *Registry {
 	r := &Registry{
 		limits:  DefaultLimits(),
@@ -74,7 +74,7 @@ func WithStderrSink(w io.Writer) Option { return func(r *Registry) { r.stderrSin
 // WithWorkerTimeout 覆盖 worker 墙钟预算。
 func WithWorkerTimeout(d time.Duration) Option { return func(r *Registry) { r.timeout = d } }
 
-// WithDecodeAllowed 覆盖沙箱门控（测试或 `ymm doctor` 探查用）。
+// WithDecodeAllowed 覆盖沙箱门控（测试或 `ysmcloset doctor` 探查用）。
 func WithDecodeAllowed(gate func() (bool, string)) Option {
 	return func(r *Registry) { r.gate = gate }
 }
@@ -86,7 +86,7 @@ func WithEnv(getenv func(string) string) Option {
 
 // defaultDecodeGate 是产品门控的唯一来源：platform.DecodeAllowed。
 //
-// 操作员显式 `YMM_UNTRUSTED_DECODE=on` 时放行并留下告警原因（沙箱未经验证）。
+// 操作员显式 `YSMCLOSET_UNTRUSTED_DECODE=on` 时放行并留下告警原因（沙箱未经验证）。
 func defaultDecodeGate(getenv func(string) string) SandboxGate {
 	return func() (bool, string) {
 		allowed, reason := platform.DecodeAllowed(platform.Probe())
@@ -252,13 +252,13 @@ func (r *Registry) resolveWorker() (string, error) {
 	if r.workerPath != "" {
 		return r.workerPath, nil
 	}
-	if v := strings.TrimSpace(r.getenv("YMM_WORKER_PATH")); v != "" {
+	if v := strings.TrimSpace(r.getenv("YSMCLOSET_WORKER_PATH")); v != "" {
 		return v, nil
 	}
-	if p, err := exec.LookPath("ymm-worker"); err == nil {
+	if p, err := exec.LookPath("ysmcloset-worker"); err == nil {
 		return p, nil
 	}
-	return "", newError(ClassTransient, CodeWorkerStart, "ymm-worker binary not found (set YMM_WORKER_PATH)")
+	return "", newError(ClassTransient, CodeWorkerStart, "ysmcloset-worker binary not found (set YSMCLOSET_WORKER_PATH)")
 }
 
 // newStageDir 建立本次解码专用暂存目录。
@@ -270,7 +270,7 @@ func (r *Registry) newStageDir() (string, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", newError(ClassTransient, CodeWorkerStart, "cannot create stage root")
 	}
-	dir, err := os.MkdirTemp(root, "ymm-decode-")
+	dir, err := os.MkdirTemp(root, "ysmcloset-decode-")
 	if err != nil {
 		return "", newError(ClassTransient, CodeWorkerStart, "cannot create stage directory")
 	}

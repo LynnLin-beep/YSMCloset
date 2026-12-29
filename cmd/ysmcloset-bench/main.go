@@ -1,13 +1,13 @@
-// Command ymm-bench 是 YMM 的性能基线工具：生成基准数据集、跑负载、采集执行计划。
-// Command ymm-bench 是 YMM 的性能基线工具：生成基准数据集、跑负载、采集执行计划。
+// Command ysmcloset-bench 是 YSMCloset 的性能基线工具：生成基准数据集、跑负载、采集执行计划。
+// Command ysmcloset-bench 是 YSMCloset 的性能基线工具：生成基准数据集、跑负载、采集执行计划。
 //
 // 用法（所有命令都在仓库根执行，需先 . scripts/env.sh && . scripts/ci-local-mariadb.sh）：
 //
-//	ymm-bench gen   -db ymm_bench -models 50000          # 生成 50k/250k 数据集（会删库重建）
-//	ymm-bench run   -db ymm_bench -concurrency 1 -iterations 100
-//	ymm-bench run   -db ymm_bench -concurrency 10 -iterations 500
-//	ymm-bench all   -db ymm_bench                        # gen + 预热 + 单并发 + 10 并发
-//	ymm-bench explain -db ymm_bench                      # 从 slow_log 取真实 SQL 并 EXPLAIN
+//	ysmcloset-bench gen   -db ysmcloset_bench -models 50000          # 生成 50k/250k 数据集（会删库重建）
+//	ysmcloset-bench run   -db ysmcloset_bench -concurrency 1 -iterations 100
+//	ysmcloset-bench run   -db ysmcloset_bench -concurrency 10 -iterations 500
+//	ysmcloset-bench all   -db ysmcloset_bench                        # gen + 预热 + 单并发 + 10 并发
+//	ysmcloset-bench explain -db ysmcloset_bench                      # 从 slow_log 取真实 SQL 并 EXPLAIN
 //
 // 一键复现：scripts/perf-baseline.sh。
 package main
@@ -33,11 +33,11 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
-	"github.com/ysm-model-manager/ymm/internal/wire"
-	"github.com/ysm-model-manager/ymm/tests/perf"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/ysmcloset/ysmcloset/tests/perf"
 )
 
 func main() {
@@ -76,13 +76,13 @@ func main() {
 		err = fmt.Errorf("未知子命令 %q（可用：gen run all explain）", cmd)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ymm-bench: %v\n", err)
+		fmt.Fprintf(os.Stderr, "ysmcloset-bench: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func usage() {
-	fmt.Print(`ymm-bench — YMM 性能基线
+	fmt.Print(`ysmcloset-bench — YSMCloset 性能基线
 
   gen      生成基准数据集（删库重建，经 mariadb.Open + app.Tx 仓储写入）
   run      在已有基准库上跑负载并输出分位延迟
@@ -92,9 +92,9 @@ func usage() {
   sql      在基准库上跑一条只读 SQL 并给出耗时/扫描行数（量"另一种写法"的成本）
 
 公共参数：
-  -dsn       YMM_DB_DSN（默认取环境变量）
-  -admin-dsn YMM_DB_ADMIN_DSN（默认取环境变量；gen/all/explain 需要）
-  -db        基准库名，必须以 ymm_bench 开头（默认 ymm_bench）
+  -dsn       YSMCLOSET_DB_DSN（默认取环境变量）
+  -admin-dsn YSMCLOSET_DB_ADMIN_DSN（默认取环境变量；gen/all/explain 需要）
+  -db        基准库名，必须以 ysmcloset_bench 开头（默认 ysmcloset_bench）
 
 gen 额外参数：
   -models 50000 -seed 42 -chunk 200 -workers 4 -revisions=true -root /library
@@ -324,10 +324,10 @@ func runMeasure(ctx context.Context, args []string) error {
 // openAppRunner 组装真实应用层（wire.Build），用于测量分面/总数缓存。
 //
 // 为什么走 wire 而不是手搭 Deps：块 3 的被测对象就是"部署时的那条装配"——
-// 缓存的配置（YMM_CACHE_* 环境变量）、authorizer、planner 都来自同一处；
+// 缓存的配置（YSMCLOSET_CACHE_* 环境变量）、authorizer、planner 都来自同一处；
 // 手搭一份会让"测的缓存"与"线上缓存"可能是两套参数。
 func openAppRunner(dsn string, meta *perf.Meta, ungrouped bool, interval time.Duration, warn func(string, ...any)) (*perf.AppRunner, error) {
-	dataDir := filepath.Join(os.Getenv("YMM_TMP"), "bench-data")
+	dataDir := filepath.Join(os.Getenv("YSMCLOSET_TMP"), "bench-data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -354,10 +354,10 @@ func perfPathLabel(viaApp bool) string {
 	return "仓库直连（无缓存，块 1/2 口径）"
 }
 
-// envCacheTTL 打印生效的缓存 TTL（来自 YMM_CACHE_TTL，默认 30s），让产物自证。
+// envCacheTTL 打印生效的缓存 TTL（来自 YSMCLOSET_CACHE_TTL，默认 30s），让产物自证。
 func envCacheTTL() string {
-	if v := strings.TrimSpace(os.Getenv("YMM_CACHE_TTL")); v != "" {
-		return v + "（YMM_CACHE_TTL）"
+	if v := strings.TrimSpace(os.Getenv("YSMCLOSET_CACHE_TTL")); v != "" {
+		return v + "（YSMCLOSET_CACHE_TTL）"
 	}
 	return "30s（默认）"
 }
@@ -777,7 +777,7 @@ func runKeySweep(ctx context.Context, args []string) error {
 	fh, fm, fe, fb := runner.CacheStats()
 	fmt.Printf("\n合计：用时 %.1fs；缓存 hits=%d misses=%d evictions=%d\n", wall.Seconds(), totHits, totMiss, totEvict)
 	fmt.Printf("分面缓存：hits=%d misses=%d evictions=%d bytes=%d\n", fh, fm, fe, fb)
-	fmt.Printf("快照缓存：hits=%d misses=%d evictions=%d bytes=%d（上限由 YMM_CACHE_* 决定）\n", sh, sm, se, sb)
+	fmt.Printf("快照缓存：hits=%d misses=%d evictions=%d bytes=%d（上限由 YSMCLOSET_CACHE_* 决定）\n", sh, sm, se, sb)
 	fmt.Printf("SWR：staleServed=%d backgroundRefreshes=%d errors=%d；请求错误=%d\n", st, rb, re, totErr)
 	if o.out != "" {
 		return writeJSON(o.out, map[string]any{
@@ -921,7 +921,7 @@ func runSnapBytes(ctx context.Context, args []string) error {
 // "整条请求"的总时间，无法分辨"是收敛子查询贵还是分面聚合贵"；而 repo 里没有客户端，
 // 这也替代了 mysql CLI（本机的 mariadb 客户端缺 libncurses，跑不起来）。
 //
-// 安全边界：只允许 SELECT/SHOW/DESCRIBE/EXPLAIN，且库名必须以 ymm_bench 开头
+// 安全边界：只允许 SELECT/SHOW/DESCRIBE/EXPLAIN，且库名必须以 ysmcloset_bench 开头
 // （ValidateDBName），不会误伤生产库。
 func runSQL(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sql", flag.ExitOnError)
@@ -1062,14 +1062,14 @@ func startProfiles(cpuPath, memPath string) (func(), error) {
 			f.Close()
 			if memPath != "" {
 				if err := writeHeapProfile(memPath); err != nil {
-					fmt.Fprintf(os.Stderr, "ymm-bench: %v\n", err)
+					fmt.Fprintf(os.Stderr, "ysmcloset-bench: %v\n", err)
 				}
 			}
 		}, nil
 	}
 	return func() {
 		if err := writeHeapProfile(memPath); err != nil {
-			fmt.Fprintf(os.Stderr, "ymm-bench: %v\n", err)
+			fmt.Fprintf(os.Stderr, "ysmcloset-bench: %v\n", err)
 		}
 	}, nil
 }
@@ -1096,9 +1096,9 @@ type options struct {
 
 func commonFlags(fs *flag.FlagSet) *options {
 	o := &options{}
-	fs.StringVar(&o.dsn, "dsn", os.Getenv("YMM_DB_DSN"), "MariaDB DSN（普通用户）")
-	fs.StringVar(&o.adminDSN, "admin-dsn", os.Getenv("YMM_DB_ADMIN_DSN"), "MariaDB 管理员 DSN")
-	fs.StringVar(&o.dbName, "db", "ymm_bench", "基准库名（必须以 ymm_bench 开头）")
+	fs.StringVar(&o.dsn, "dsn", os.Getenv("YSMCLOSET_DB_DSN"), "MariaDB DSN（普通用户）")
+	fs.StringVar(&o.adminDSN, "admin-dsn", os.Getenv("YSMCLOSET_DB_ADMIN_DSN"), "MariaDB 管理员 DSN")
+	fs.StringVar(&o.dbName, "db", "ysmcloset_bench", "基准库名（必须以 ysmcloset_bench 开头）")
 	fs.StringVar(&o.out, "json", "", "把结果写成 JSON（报告证据）")
 	fs.StringVar(&o.dataPath, "data-path", ".", "判断磁盘规格用的路径")
 	return o
@@ -1106,10 +1106,10 @@ func commonFlags(fs *flag.FlagSet) *options {
 
 func (o *options) validate(needAdmin bool) error {
 	if o.dsn == "" {
-		return fmt.Errorf("缺少 -dsn / YMM_DB_DSN：先 . scripts/ci-local-mariadb.sh")
+		return fmt.Errorf("缺少 -dsn / YSMCLOSET_DB_DSN：先 . scripts/ci-local-mariadb.sh")
 	}
 	if needAdmin && o.adminDSN == "" {
-		return fmt.Errorf("缺少 -admin-dsn / YMM_DB_ADMIN_DSN")
+		return fmt.Errorf("缺少 -admin-dsn / YSMCLOSET_DB_ADMIN_DSN")
 	}
 	return perf.ValidateDBName(o.dbName)
 }

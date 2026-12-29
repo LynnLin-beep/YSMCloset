@@ -3,7 +3,7 @@ package formats
 import (
 	"context"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // DecodeTrusted 在**管理员显式声明的可信根**上执行解码。

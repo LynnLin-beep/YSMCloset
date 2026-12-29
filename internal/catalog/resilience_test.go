@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/catalog"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/catalog"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 var boom = errors.New("boom")

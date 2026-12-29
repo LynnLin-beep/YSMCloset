@@ -1,4 +1,4 @@
-// Package httpapi 是 YMM 的 HTTP 接口层：REST / SSE 路由、认证与 CSRF 中间件、
+// Package httpapi 是 YSMCloset 的 HTTP 接口层：REST / SSE 路由、认证与 CSRF 中间件、
 // DTO 归一与错误映射。路由与 api/openapi.yaml 逐条对齐（见 routes_test.go）。
 //
 // 边界（与冻结契约一致）：
@@ -11,16 +11,16 @@ package httpapi
 import (
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/classifier"
+	"github.com/ysmcloset/ysmcloset/internal/classifier"
 )
 
 const (
 	// defaultBasePath 与 OpenAPI servers[0].url 对齐。
 	defaultBasePath = "/api/v1"
 	// defaultCookieName 是会话 Cookie 名（OpenAPI securitySchemes.sessionCookie.name）。
-	defaultCookieName = "ymm_session"
+	defaultCookieName = "ysmcloset_session"
 	// defaultCSRFCookieName 是双提交 Cookie 名；非 HttpOnly，供同源脚本读取后放进 X-CSRF-Token。
-	defaultCSRFCookieName = "ymm_csrf"
+	defaultCSRFCookieName = "ysmcloset_csrf"
 	// defaultMaxBodyBytes 是请求体上限 1 MiB（计划 Global Constraints）。
 	defaultMaxBodyBytes = 1 << 20
 	// defaultLoginRate / defaultLoginBurst 是第一层登录限速默认值（按用户名 + 远端分桶）。
@@ -63,9 +63,9 @@ const DefaultCSP = "default-src 'none'; " +
 type Config struct {
 	// BasePath 是 API 前缀，默认 "/api/v1"（须与 OpenAPI servers 对齐）。
 	BasePath string
-	// CookieName 是会话 Cookie 名，默认 "ymm_session"。
+	// CookieName 是会话 Cookie 名，默认 "ysmcloset_session"。
 	CookieName string
-	// CSRFCookieName 是双提交 Cookie 名，默认 "ymm_csrf"。
+	// CSRFCookieName 是双提交 Cookie 名，默认 "ysmcloset_csrf"。
 	CSRFCookieName string
 	// CookieSecure 让会话与 CSRF Cookie 带 Secure；生产 HTTPS 必须开启，
 	// 仅 loopback 明文模式可关闭（设计稿 §4.2）。

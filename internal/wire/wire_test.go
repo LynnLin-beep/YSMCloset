@@ -8,15 +8,15 @@ import (
 
 // TestWorkerCandidatesIncludeWindowsExe 锁定 worker 的候选文件名。
 //
-// 只试 "ymm-worker" 会让 Windows 同目录查找永远失败（服务能起、预览全 404，很难定位），
+// 只试 "ysmcloset-worker" 会让 Windows 同目录查找永远失败（服务能起、预览全 404，很难定位），
 // 因此候选里必须同时有 .exe。这里只断言「顺序 + 文件名」，不假设路径分隔符
 // （测试在 Linux 上跑，用 Windows 路径字面量会被 filepath.Join 规范化）。
 func TestWorkerCandidatesIncludeWindowsExe(t *testing.T) {
 	dir := t.TempDir()
 	got := workerCandidates(dir)
 	want := []string{
-		filepath.Join(dir, "ymm-worker"),
-		filepath.Join(dir, "ymm-worker.exe"),
+		filepath.Join(dir, "ysmcloset-worker"),
+		filepath.Join(dir, "ysmcloset-worker.exe"),
 	}
 	if len(got) != len(want) {
 		t.Fatalf("candidates=%v want %v", got, want)
@@ -65,12 +65,12 @@ func TestEnvFlag(t *testing.T) {
 		"0": false, "false": false, "off": false, "": false, "enabled": false, "2": false,
 	}
 	for raw, want := range cases {
-		t.Setenv("YMM_TEST_ENV_FLAG", raw)
-		if got := envFlag("YMM_TEST_ENV_FLAG"); got != want {
+		t.Setenv("YSMCLOSET_TEST_ENV_FLAG", raw)
+		if got := envFlag("YSMCLOSET_TEST_ENV_FLAG"); got != want {
 			t.Fatalf("envFlag(%q) = %v, want %v", raw, got, want)
 		}
 	}
-	if envFlag("YMM_TEST_ENV_FLAG_UNSET") {
+	if envFlag("YSMCLOSET_TEST_ENV_FLAG_UNSET") {
 		t.Fatal("未设置应视为关闭（fail-closed）")
 	}
 }
@@ -81,8 +81,8 @@ func TestEnvBytes(t *testing.T) {
 		"": 0, "0": 0, "-1": 0, "abc": 0, "1048576": 1048576, " 2048 ": 2048, "1.5": 0,
 	}
 	for raw, want := range cases {
-		t.Setenv("YMM_TEST_ENV_BYTES", raw)
-		if got := envBytes("YMM_TEST_ENV_BYTES"); got != want {
+		t.Setenv("YSMCLOSET_TEST_ENV_BYTES", raw)
+		if got := envBytes("YSMCLOSET_TEST_ENV_BYTES"); got != want {
 			t.Fatalf("envBytes(%q) = %d, want %d", raw, got, want)
 		}
 	}
@@ -110,13 +110,13 @@ func TestFirstPositive(t *testing.T) {
 //
 // 落到系统 /tmp 会在 tmpfs 部署上把 512 MiB 的包塞进内存，而且备份/清理策略看不到它。
 func TestPackageTempDirUnderDataDir(t *testing.T) {
-	dataDir := filepath.Join("srv", "ymm")
+	dataDir := filepath.Join("srv", "ysmcloset")
 	if got, want := PackageTempDir(dataDir), filepath.Join(dataDir, "tmp"); got != want {
 		t.Fatalf("PackageTempDir = %q, want %q", got, want)
 	}
 }
 
-// TestJobTimeout 钉住 YMM_JOB_TIMEOUT 的解析口径。
+// TestJobTimeout 钉住 YSMCLOSET_JOB_TIMEOUT 的解析口径。
 //
 // 三条边界值得单独钉：写错（非法值）必须**回落默认并保持保护开启**（一个手误不该把队列
 // 变成无上限）、`0`/`off` 明确表示"不设上限"（与"没设置"不同），以及纯秒数写法
@@ -137,9 +137,9 @@ func TestJobTimeout(t *testing.T) {
 		{"banana", defaultJobTimeout, "非法值回落默认、保护不关"},
 	}
 	for _, c := range cases {
-		t.Setenv("YMM_JOB_TIMEOUT", c.raw)
+		t.Setenv("YSMCLOSET_JOB_TIMEOUT", c.raw)
 		if got := JobTimeout(); got != c.want {
-			t.Fatalf("YMM_JOB_TIMEOUT=%q → %v，want %v（%s）", c.raw, got, c.want, c.why)
+			t.Fatalf("YSMCLOSET_JOB_TIMEOUT=%q → %v，want %v（%s）", c.raw, got, c.want, c.why)
 		}
 	}
 }

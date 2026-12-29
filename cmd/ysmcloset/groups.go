@@ -19,7 +19,7 @@ package main
 //     `p.UserID` 重新读组成员）。管理员**不**因此获得受限资产读取权（设计稿 §2.1），
 //     所以构造一个 Groups 为空的管理员会让"合并带受限标签的模型"莫名 404。
 //
-// 代价：库里必须先有管理员（`ymm user-init`）。这与 HTTP 侧一致——没有账户就没有
+// 代价：库里必须先有管理员（`ysmcloset user-init`）。这与 HTTP 侧一致——没有账户就没有
 // 任何可用的组操作入口——所以这里不做"没有管理员就现场造一个"的兜底。
 
 import (
@@ -33,13 +33,13 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/wire"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
 )
 
-// groupsUsage 是 `ymm groups` 的帮助文本（`ymm groups` 不带子命令时打印）。
-const groupsUsage = `用法: ymm groups <list|merge|split|rename> [flags] [参数]
+// groupsUsage 是 `ysmcloset groups` 的帮助文本（`ysmcloset groups` 不带子命令时打印）。
+const groupsUsage = `用法: ysmcloset groups <list|merge|split|rename> [flags] [参数]
 
   list                        列出全部组：组 id / 标题 / 成员数 / 各成员版本号（降序）
       --json                  以 JSON 输出（脚本用）
@@ -48,17 +48,17 @@ const groupsUsage = `用法: ymm groups <list|merge|split|rename> [flags] [参�
   rename <groupId> "新标题"      改组标题（成功后 manual=1，自动分组不再覆盖标题）
 
 公共 flags（放在子命令前或位置参数之后都可以）：
-  --db-dsn <dsn>     MariaDB 连接串（默认取 YMM_DB_DSN）
+  --db-dsn <dsn>     MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）
   --sqlite <path>    SQLite 备选后端（未设 --db-dsn 时生效）
-  --data-dir <dir>   数据目录（预览缓存；默认取 YMM_DATA_DIR 或 .data）
+  --data-dir <dir>   数据目录（预览缓存；默认取 YSMCLOSET_DATA_DIR 或 .data）
   --as <用户名>      以哪个管理员身份执行（默认：第一个启用中的 admin）
   --json             结构化输出；**只有 list 支持**（写操作只有一行结果，看退出码）
 
 以 "-" 开头的标题或 modelId 用 -- 隔开，例如：
-  ymm groups rename mg-1 -- "-2.0 修复版"
+  ysmcloset groups rename mg-1 -- "-2.0 修复版"
 `
 
-// runGroups 是 `ymm groups` 的入口：只做子命令分发。
+// runGroups 是 `ysmcloset groups` 的入口：只做子命令分发。
 func runGroups(args []string) error {
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, groupsUsage)
@@ -100,9 +100,9 @@ type groupsFlags struct {
 func newGroupsFlags(name string) *groupsFlags {
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	g := &groupsFlags{fs: fs}
-	g.dbDSN = fs.String("db-dsn", "", "MariaDB 连接串（默认取 YMM_DB_DSN）")
+	g.dbDSN = fs.String("db-dsn", "", "MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	g.sqlite = fs.String("sqlite", "", "SQLite 备选后端数据库文件（未设 --db-dsn 时生效）")
-	g.dataDir = fs.String("data-dir", envOr("YMM_DATA_DIR", ".data"), "数据目录（预览缓存）")
+	g.dataDir = fs.String("data-dir", envOr("YSMCLOSET_DATA_DIR", ".data"), "数据目录（预览缓存）")
 	g.as = fs.String("as", "", "以哪个管理员身份执行（默认第一个启用中的 admin）")
 	g.asJSON = fs.Bool("json", false, "以 JSON 输出（仅 list 支持）")
 	return g
@@ -114,7 +114,7 @@ func newGroupsFlags(name string) *groupsFlags {
 // 这正是脚本需要的。所以这里不是"还没实现"，是"不该有"。
 var errJSONUnsupported = errors.New(
 	"merge/split/rename 不支持 --json（写操作只打印一行结果，成功与否看退出码）；" +
-		"要结构化输出请用 ymm groups list --json")
+		"要结构化输出请用 ysmcloset groups list --json")
 
 // runtime 用与其它子命令相同的姿势组装对象图（storageArgs → wire.Build）。
 func (g *groupsFlags) runtime() (*wire.Runtime, error) {
@@ -128,11 +128,11 @@ func (g *groupsFlags) runtime() (*wire.Runtime, error) {
 // parse 解析 flags 并返回位置参数。
 //
 // Go 的 flag 包在遇到第一个位置参数时就停止解析，而本组命令的位置参数是
-// `<groupId> <modelId>...`——运维很自然会写成 `ymm groups merge mg-1 mdl-a --db-dsn …`，
+// `<groupId> <modelId>...`——运维很自然会写成 `ysmcloset groups merge mg-1 mdl-a --db-dsn …`，
 // 那样 `--db-dsn` 会被当成一个 modelId（然后报"模型不存在"），是最难查的一类误用。
 // 所以这里先把 flags 与位置参数分开（`--` 之后的一律当位置参数），再交给 flag 包。
 //
-// 代价：以 `-` 开头的 modelId/标题必须用 `--` 隔开（如 `ymm groups rename mg-1 -- "-2.0 修复"`）。
+// 代价：以 `-` 开头的 modelId/标题必须用 `--` 隔开（如 `ysmcloset groups rename mg-1 -- "-2.0 修复"`）。
 func (g *groupsFlags) parse(args []string) ([]string, error) {
 	isBool := make(map[string]bool, 6)
 	g.fs.VisitAll(func(f *flag.Flag) {
@@ -337,7 +337,7 @@ func runGroupsSplit(args []string) error {
 		}
 		// 用例只返回 error（新组 id 在事务内产生，不外泄）；让运维用 list 复核，
 		// 而不是让 CLI 猜一个新组 id。
-		return fmt.Sprintf("已从 %s 拆出 %d 个模型到新组（标题为原标题 + 「（拆分）」；用 ymm groups list 查新组 id）",
+		return fmt.Sprintf("已从 %s 拆出 %d 个模型到新组（标题为原标题 + 「（拆分）」；用 ysmcloset groups list 查新组 id）",
 			groupID, len(modelIDs)), nil
 	})
 }
@@ -355,7 +355,7 @@ func runGroupsRename(args []string) error {
 		return errJSONUnsupported
 	}
 	if len(pos) != 2 {
-		return errors.New(`用法: ymm groups rename <groupId> "新标题"（标题含空格必须加引号）`)
+		return errors.New(`用法: ysmcloset groups rename <groupId> "新标题"（标题含空格必须加引号）`)
 	}
 	groupID := domain.ModelGroupID(pos[0])
 	title := pos[1]
@@ -396,7 +396,7 @@ func runGroupMutation(name string, args []string, op func(*wire.Runtime, domain.
 		return errJSONUnsupported
 	}
 	if len(pos) < 2 {
-		return fmt.Errorf("用法: ymm %s <groupId> <modelId>...", name)
+		return fmt.Errorf("用法: ysmcloset %s <groupId> <modelId>...", name)
 	}
 	groupID := domain.ModelGroupID(pos[0])
 	if groupID == "" {
@@ -518,7 +518,7 @@ func findAdminUser(ctx context.Context, tx app.Tx, as string) (*domain.User, err
 			return nil, err
 		}
 		if len(users) == 0 {
-			return nil, errors.New("库里没有可用的管理员：先执行 ymm user-init，或用 --as 指定账户")
+			return nil, errors.New("库里没有可用的管理员：先执行 ysmcloset user-init，或用 --as 指定账户")
 		}
 		for i := range users {
 			if users[i].Role == domain.RoleAdmin && users[i].Active {
@@ -527,7 +527,7 @@ func findAdminUser(ctx context.Context, tx app.Tx, as string) (*domain.User, err
 		}
 		after = users[len(users)-1].ID
 		if len(users) < cliUserPageSize {
-			return nil, errors.New("库里没有启用中的管理员：先执行 ymm user-init，或用 --as 指定账户")
+			return nil, errors.New("库里没有启用中的管理员：先执行 ysmcloset user-init，或用 --as 指定账户")
 		}
 	}
 }

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestListUsersRejectsUnknownCursor 钉住"坏游标不许静默回第一页"。

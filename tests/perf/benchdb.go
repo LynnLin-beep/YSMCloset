@@ -18,7 +18,7 @@ import (
 // Provision 删除并重建名为 name 的库，授权给 dsn 里的用户，返回指向该库的 DSN。
 //
 // adminDSN 需要 CREATE/DROP DATABASE 与 GRANT 权限（scripts/ci-local-mariadb.sh
-// 导出的 YMM_DB_ADMIN_DSN 满足）。dsn 是普通业务的 DSN（YMM_DB_DSN）。
+// 导出的 YSMCLOSET_DB_ADMIN_DSN 满足）。dsn 是普通业务的 DSN（YSMCLOSET_DB_DSN）。
 func Provision(ctx context.Context, adminDSN, dsn, name string) (string, error) {
 	if err := ValidateDBName(name); err != nil {
 		return "", err
@@ -68,8 +68,8 @@ func Drop(ctx context.Context, adminDSN, name string) error {
 
 // ValidateDBName 只允许基准库名前缀，避免把 Provision 用成「误删生产库」。
 func ValidateDBName(name string) error {
-	if !strings.HasPrefix(name, "ymm_bench") {
-		return fmt.Errorf("perf: 库名必须以 ymm_bench 开头（当前 %q），防止误删非基准库", name)
+	if !strings.HasPrefix(name, "ysmcloset_bench") {
+		return fmt.Errorf("perf: 库名必须以 ysmcloset_bench 开头（当前 %q），防止误删非基准库", name)
 	}
 	if strings.ContainsAny(name, "`\"' ;") {
 		return fmt.Errorf("perf: 库名含非法字符: %q", name)

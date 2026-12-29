@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
 )
 
 // LoadMeta 从已灌好数据的基准库重建 Meta。
@@ -126,7 +126,7 @@ type Trace struct {
 // 瓶颈不同（一个多一次 DISTINCT 组键聚合，一个多一次 50k 行排序），诊断要能分别看。
 func ExplainSlowQueries(ctx context.Context, adminDSN, dsn string, db *mariadb.DB, meta *Meta, ungrouped bool) ([]Trace, error) {
 	if adminDSN == "" {
-		return nil, fmt.Errorf("explain 需要 -admin-dsn / YMM_DB_ADMIN_DSN（slow_log 是 mysql 库的表）")
+		return nil, fmt.Errorf("explain 需要 -admin-dsn / YSMCLOSET_DB_ADMIN_DSN（slow_log 是 mysql 库的表）")
 	}
 	admin, err := sql.Open("mysql", adminDSN)
 	if err != nil {

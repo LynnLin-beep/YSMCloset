@@ -37,7 +37,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/ysm-model-manager/ymm/internal/persistence/mariadb"
+	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
 )
 
 // auditTable 是唯一支持增量过滤的 append-only 表。

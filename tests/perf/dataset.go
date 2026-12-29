@@ -1,6 +1,6 @@
-// Package perf 是 YMM 的性能基线工具：数据集定义、数据生成、负载测量与统计。
+// Package perf 是 YSMCloset 的性能基线工具：数据集定义、数据生成、负载测量与统计。
 //
-// 为什么放在 tests/ 下却仍是普通（非 _test）包：cmd/ymm-bench 与 tests/perf 的
+// 为什么放在 tests/ 下却仍是普通（非 _test）包：cmd/ysmcloset-bench 与 tests/perf 的
 // Go 测试必须用**同一份**数据形状与同一份负载定义，否则报告里的数字和测试断言
 // 会各自漂移（两个所有者）。这里只放与测试框架无关的实现，*_test.go 里做断言。
 //
@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/modelversion"
-	"github.com/ysm-model-manager/ymm/internal/textnorm"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/modelversion"
+	"github.com/ysmcloset/ysmcloset/internal/textnorm"
 )
 
 // 数据集固定形状（设计稿 §10 的验收规模）。

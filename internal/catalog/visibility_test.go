@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/catalog"
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/catalog"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // TestDefaultVisibilityMatchesFrozenSemantics 校验 DefaultVisibility 与冻结的

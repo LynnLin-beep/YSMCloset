@@ -79,7 +79,7 @@ func TestMsgPackageTooLargeIsDedicated(t *testing.T) {
 }
 
 // TestMsgPackageTooManyEntriesIsDedicated 锁定"条目数超限"与"体积超限"文案不同：
-// 前者调 YMM_PACKAGE_MAX_BYTES 解决不了（资源保护），必须能一眼区分。
+// 前者调 YSMCLOSET_PACKAGE_MAX_BYTES 解决不了（资源保护），必须能一眼区分。
 func TestMsgPackageTooManyEntriesIsDedicated(t *testing.T) {
 	if msgPackageTooManyEntries == msgPackageTooLarge {
 		t.Fatal("条目数超限必须有自己的文案，不能复用 size limit")

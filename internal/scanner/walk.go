@@ -12,7 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // 资源上限与诊断口径（设计稿 §5.3，Global Constraints：目录深 16、单包输入 512 MiB）。

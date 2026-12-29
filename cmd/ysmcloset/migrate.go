@@ -13,13 +13,13 @@ import (
 	"os"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/migrate"
+	"github.com/ysmcloset/ysmcloset/internal/migrate"
 )
 
 func runMigrateFromSQLite(args []string) error {
 	fs := flag.NewFlagSet("migrate-from-sqlite", flag.ExitOnError)
 	from := fs.String("from", "", "源 SQLite 数据库文件（必填）")
-	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "目标 MariaDB 连接串（默认取 YMM_DB_DSN）")
+	dbDSN := fs.String("db-dsn", envOr(envDBDSN, ""), "目标 MariaDB 连接串（默认取 YSMCLOSET_DB_DSN）")
 	dryRun := fs.Bool("dry-run", false, "只统计源库行数，不写目标库")
 	force := fs.Bool("force", false, "允许写入非空目标库")
 	includeSessions := fs.Bool("include-sessions", false, "同时迁移会话（默认不迁移，用户需重新登录）")

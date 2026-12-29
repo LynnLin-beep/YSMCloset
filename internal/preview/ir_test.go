@@ -10,8 +10,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/formats"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/formats"
 )
 
 const fixtureAlpha = "../../fixtures/synthetic/plain-dir/alpha"

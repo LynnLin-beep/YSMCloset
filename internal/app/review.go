@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // Reviews 返回一页待审队列，并给出**续页游标**（没有更多时为空串）。

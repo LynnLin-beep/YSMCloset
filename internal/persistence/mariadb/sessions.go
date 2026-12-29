@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
 )
 
 // sessionRepo 只持有令牌摘要（明文令牌从不落库，设计稿 §4.2）。

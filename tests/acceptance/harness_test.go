@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
-	"github.com/ysm-model-manager/ymm/internal/domain"
-	"github.com/ysm-model-manager/ymm/internal/httpapi"
-	"github.com/ysm-model-manager/ymm/internal/identity"
-	"github.com/ysm-model-manager/ymm/internal/wire"
-	"github.com/ysm-model-manager/ymm/tests/testdb"
+	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/ysmcloset/ysmcloset/internal/httpapi"
+	"github.com/ysmcloset/ysmcloset/internal/identity"
+	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/ysmcloset/ysmcloset/tests/testdb"
 )
 
 // env 是一个进程内的完整服务：真实 SQLite、真实适配器、httptest 服务器、真实作业循环。
@@ -124,12 +124,12 @@ func (e *env) login(username, password string) *session {
 	}
 	s := &session{e: e, client: cl}
 	for _, c := range jar.Cookies(mustURL(e.t, e.srv.URL)) {
-		if c.Name == "ymm_csrf" {
+		if c.Name == "ysmcloset_csrf" {
 			s.csrf = c.Value
 		}
 	}
 	if s.csrf == "" {
-		e.t.Fatal("login did not set ymm_csrf cookie")
+		e.t.Fatal("login did not set ysmcloset_csrf cookie")
 	}
 	return s
 }
@@ -213,7 +213,7 @@ func fixtureDir(t *testing.T, rel string) string {
 	return abs
 }
 
-// ---- 直接写数据库的辅助（等价于 ymm user-init，不走 HTTP） ----
+// ---- 直接写数据库的辅助（等价于 ysmcloset user-init，不走 HTTP） ----
 
 // seedUser 在数据库中创建账户；口令使用生产 Argon2id 实现。
 func (e *env) seedUser(username, password string, role domain.Role, groups ...string) domain.UserID {

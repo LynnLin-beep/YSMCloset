@@ -20,7 +20,7 @@ import (
 
 	"golang.org/x/crypto/argon2"
 
-	"github.com/ysm-model-manager/ymm/internal/app"
+	"github.com/ysmcloset/ysmcloset/internal/app"
 )
 
 // Argon2id 参数（计划 T4：t=3, m=64 MiB, p=2, salt=16B, key=32B）。

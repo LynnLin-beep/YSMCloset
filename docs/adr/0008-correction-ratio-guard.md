@@ -4,7 +4,7 @@
 - 日期：2026-12-02
 - 影响范围：`internal/persistence/{mariadb,sqlite}/grouphead.go`（`collectMismatchGroups`、
   `groupHeadCorrections`、`correctionBudget`、`branchKind`）、`SetGroupHeadRatio`、
-  `YMM_GROUP_HEAD_RATIO`（替换 `YMM_GROUP_HEAD_LIMIT`）、`app.Config.GroupHeadRatio`
+  `YSMCLOSET_GROUP_HEAD_RATIO`（替换 `YSMCLOSET_GROUP_HEAD_LIMIT`）、`app.Config.GroupHeadRatio`
 - 关联：ADR 0007（上一轮把上限从 4096 提到 8192 并把单位写清楚）、规格 §14.2
 
 ## 背景
@@ -44,7 +44,7 @@ ADR 0007 把上限从 4096 提到 8192 之后，剩下的**结构性**问题暴�
    - 只有结构分支**读满了**小 H 预算，才付一次头数计数（`headCount`，走覆盖索引），
      把结构分支的预算放大到 `组数 + 1`（≈ 每组 1 行），并按**比例阈值**收口。
 3. **比例阈值**：`defaultCorrectionRatioPercent = 50`
-   —— 需要补正的组超过总组数的一半就退回现算。可用 `YMM_GROUP_HEAD_RATIO` 覆盖。
+   —— 需要补正的组超过总组数的一半就退回现算。可用 `YSMCLOSET_GROUP_HEAD_RATIO` 覆盖。
 4. **最后一轮语义**：第二轮（`final=true`）结构分支再被截断 ⇒ 这份 H 不可信 ⇒ 退回现算。
    两阶段之外还有一个**修正**：原先第二轮被截断会返回 `truncated` 而不是 `exceeded`，
    于是调用方把它当成"H 大且划算"继续用——**不完整的 H**。这是本轮实现中自查发现的，
@@ -73,17 +73,17 @@ ADR 0007 把上限从 4096 提到 8192 之后，剩下的**结构性**问题暴�
 - **两个后端行为一致**：SQLite 侧镜像同一套（`branchKind` / 两阶段 / 比例阈值），
   避免"同一请求一边走快路径、一边退回现算"。
 - **退化不再静默**：新增 `DB.HeadFallbackCount()`（跨事务共享的原子计数），
-  `ymm-bench cachewatch` 每次探测会打印 `groupHeadFallback+N`，压测报告里也能读。
+  `ysmcloset-bench cachewatch` 每次探测会打印 `groupHeadFallback+N`，压测报告里也能读。
   没有它，"物化组头在某类库上没生效"只能靠人怀疑再去量一次——ADR 0007 的悬崖就是这样
   被发现的，代价是一整轮四档数据集的测量。
-- **配置面收敛**：`YMM_GROUP_HEAD_LIMIT`（绝对行数）→ `YMM_GROUP_HEAD_RATIO`（百分比）。
+- **配置面收敛**：`YSMCLOSET_GROUP_HEAD_LIMIT`（绝对行数）→ `YSMCLOSET_GROUP_HEAD_RATIO`（百分比）。
   旧变量不再读取；文档与 doctor 展示同步改成比例语义。
 
 ## 边界与未验证
 
 - **比例判定只在大 H 区制生效**：H ≤ 8,192 行时第一轮就结束，不问总组数、不做比例判定。
   这是有意的——8192 组的逐组补正约 160 ms，低于任何规模上现算的代价。
-  副作用是：把 `YMM_GROUP_HEAD_RATIO` 调到很小的值，在**小库**上不会生效
+  副作用是：把 `YSMCLOSET_GROUP_HEAD_RATIO` 调到很小的值，在**小库**上不会生效
   （那里根本不截断）。这一点写进了 `SetGroupHeadRatio` 的注释。
 - **50 万模型上的绝对数字未实测**：本机在生成 50 万数据集时被并行测试抢占 CPU，
   生成速度掉到 ~12 模型/秒，无法在合理时间内产出数据集（见 §11.15 的说明）。
