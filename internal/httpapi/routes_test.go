@@ -10,8 +10,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/httpapi"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/httpapi"
 )
 
 // openAPIOperations 解析冻结的 OpenAPI 契约，返回 "METHOD /path" 集合。

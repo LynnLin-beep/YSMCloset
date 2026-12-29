@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/migrate"
-	"github.com/ysmcloset/ysmcloset/tests/testdb"
+	"github.com/LynnLin-beep/YSMCloset/internal/migrate"
+	"github.com/LynnLin-beep/YSMCloset/tests/testdb"
 )
 
 // TestCheckpointResumeAfterInterrupt 覆盖"中断后继续"：用上下文取消模拟 Ctrl-C，

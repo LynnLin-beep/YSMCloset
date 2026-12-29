@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestUsersPagination 覆盖账户列表的续页游标。

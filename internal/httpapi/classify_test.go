@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/classifier"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/httpapi"
+	"github.com/LynnLin-beep/YSMCloset/internal/classifier"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/httpapi"
 )
 
 type stubProvider struct {

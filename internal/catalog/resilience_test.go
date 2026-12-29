@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/catalog"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/catalog"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 var boom = errors.New("boom")

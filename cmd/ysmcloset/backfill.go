@@ -20,8 +20,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/ingest"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/internal/ingest"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
 )
 
 func runBackfillGroups(args []string) error {

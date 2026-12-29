@@ -15,8 +15,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/ysmcloset/ysmcloset/internal/formats"
-	"github.com/ysmcloset/ysmcloset/internal/platform"
+	"github.com/LynnLin-beep/YSMCloset/internal/formats"
+	"github.com/LynnLin-beep/YSMCloset/internal/platform"
 )
 
 // maxRequestBytes 是单条请求上限（主进程只会发很小的控制消息）。

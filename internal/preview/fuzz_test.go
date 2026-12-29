@@ -12,8 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/formats"
 )
 
 // 本文件把"不可信模型文件 → 解析 → IR"整条链路交给 fuzz。

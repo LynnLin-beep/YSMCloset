@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // checkEditableTag 校验标签可经普通编辑接口修改。

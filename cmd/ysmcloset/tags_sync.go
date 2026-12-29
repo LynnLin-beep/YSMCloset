@@ -13,8 +13,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
 )
 
 func runTagsSync(args []string) error {

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // runnerFunc 让测试用进程内实现替代子进程。

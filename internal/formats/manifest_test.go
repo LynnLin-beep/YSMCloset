@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // writeManifestDir 造一个只含清单（与占位几何）的目录样本。

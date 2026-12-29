@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/modelversion"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/modelversion"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // 数据集固定形状（设计稿 §10 的验收规模）。

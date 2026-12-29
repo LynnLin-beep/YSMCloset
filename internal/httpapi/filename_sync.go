@@ -3,7 +3,7 @@ package httpapi
 import (
 	"net/http"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // filenameSyncBody 是 POST /admin/roots/{id}/filename-sync 的请求体。

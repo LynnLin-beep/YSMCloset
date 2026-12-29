@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // msgPackageTooLarge 是**下载端**的 413 文案：这里超限的是"要产出的包"，

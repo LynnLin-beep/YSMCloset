@@ -28,11 +28,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/httpapi"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
-	"github.com/ysmcloset/ysmcloset/tests/testdb"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/httpapi"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/tests/testdb"
 )
 
 // newDownloadEnv 组装一个显式声明了下载开关的完整服务。

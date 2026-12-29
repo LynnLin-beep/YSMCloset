@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // auditRepo 追加与查询审计。审计内容不含 token、完整本机路径、资产正文或敏感预览。

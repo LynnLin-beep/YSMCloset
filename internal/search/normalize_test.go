@@ -3,7 +3,7 @@ package search_test
 import (
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/search"
+	"github.com/LynnLin-beep/YSMCloset/internal/search"
 )
 
 // TestNormalizeAppliesNFKCCasefoldAndSpaceCollapse 锁定归一管线顺序：

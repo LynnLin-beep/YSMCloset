@@ -32,8 +32,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // ysmModelName 返回单文件版本的显示名。

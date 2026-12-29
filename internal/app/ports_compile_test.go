@@ -21,8 +21,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 断言用的具名变量：类型即契约。包级变量允许声明后未读，故无需逐个使用。

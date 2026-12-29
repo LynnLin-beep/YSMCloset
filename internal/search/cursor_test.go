@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/search"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/search"
 )
 
 func samplePosition() domain.CursorPosition {

@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 注意：绑定仓储（BindingRepo）不挂在 Store 的事务上。

@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/search"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/search"
 )
 
 // errFakeNotImplemented 是"端口方法实现了但本包用例不该调用它"的显式信号：

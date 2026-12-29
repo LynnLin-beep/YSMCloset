@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // CatalogEditor 是目录用例端口（由 internal/catalog 实现）。

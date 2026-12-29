@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/search"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/search"
 )
 
 // mutableClock 是可推进的时钟：TTL 用例不能真的 sleep 30 s。

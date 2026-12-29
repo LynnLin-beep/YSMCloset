@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // Service 是 httpapi 依赖的唯一应用用例入口。

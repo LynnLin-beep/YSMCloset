@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/formats"
 )
 
 const fixtureAlpha = "../../fixtures/synthetic/plain-dir/alpha"

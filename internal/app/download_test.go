@@ -28,7 +28,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // downloadFixture 是一份"一切正常"的下载前提：可见、已发布、来源 active、

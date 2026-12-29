@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // 本文件是 MariaDB 侧的「检索索引」实现：没有 FTS5，用词元表 model_terms 承载。

@@ -12,10 +12,10 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // 数据生成器：**只经 mariadb.Open + app.Tx 仓储写入**，不走 HTTP、不绕过业务逻辑。

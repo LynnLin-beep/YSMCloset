@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // rootRepo 是管理员配置的可信根目录。

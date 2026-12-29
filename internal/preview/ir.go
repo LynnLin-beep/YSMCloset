@@ -6,8 +6,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/formats"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/formats"
 )
 
 // unitsPerDisplayUnit 是模型单位到显示单位的换算：16 模型单位 = 1 显示单位（设计稿 §6）。

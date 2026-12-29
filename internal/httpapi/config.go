@@ -11,7 +11,7 @@ package httpapi
 import (
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/classifier"
+	"github.com/LynnLin-beep/YSMCloset/internal/classifier"
 )
 
 const (

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // ProtocolVersion 是 worker 协议版本（api/worker-protocol.md，冻结）。

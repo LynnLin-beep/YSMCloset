@@ -25,8 +25,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // benchDBName20kG2 是 round13 生成并保留的基准库（20k 模型 / 10k 组 / 102,596 关联）。

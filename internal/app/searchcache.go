@@ -29,7 +29,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 缓存的默认参数（设计稿 §10.3、§11.1）。

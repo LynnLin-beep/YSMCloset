@@ -26,7 +26,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/sqlite"
 )
 
 // RunToSQLite 执行反向迁移（MariaDB → SQLite）。

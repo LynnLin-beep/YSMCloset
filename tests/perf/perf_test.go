@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
-	"github.com/ysmcloset/ysmcloset/tests/perf"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/tests/perf"
 )
 
 // 本文件是「可重复的性能回归测试」：它不是基准报告，而是把报告里的结论钉成

@@ -17,8 +17,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 稳定的判定理由码。httpapi 与审计只依赖这些字面量，不解析文本。

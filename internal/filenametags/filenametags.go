@@ -38,8 +38,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // 默认值集中在 DefaultPolicy；零值 Policy 也能被安全归一（见 Policy.normalized），

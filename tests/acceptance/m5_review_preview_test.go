@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestAdminReviewPreviewRoutes 覆盖审核预览的两条管理路由。

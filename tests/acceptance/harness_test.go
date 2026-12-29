@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/httpapi"
-	"github.com/ysmcloset/ysmcloset/internal/identity"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
-	"github.com/ysmcloset/ysmcloset/tests/testdb"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/httpapi"
+	"github.com/LynnLin-beep/YSMCloset/internal/identity"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/tests/testdb"
 )
 
 // env 是一个进程内的完整服务：真实 SQLite、真实适配器、httptest 服务器、真实作业循环。

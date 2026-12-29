@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
 )
 
 const (

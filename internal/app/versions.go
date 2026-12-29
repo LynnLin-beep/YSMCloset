@@ -10,7 +10,7 @@ package app
 import (
 	"context"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // Versions 返回同组内当前主体可见的版本（按版本号降序）。

@@ -5,8 +5,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestFacetLimiterSnapshotsAreWhole 并发地调 SetFacetParallelism 与开事务，断言每个事务

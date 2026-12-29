@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
 )
 
 // 0007_models_head_desc 的两条性质：

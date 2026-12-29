@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 本文件钉住 ADR 0008 的**判据**本身，而不是它的耗时——耗时会被同机其它负载污染，

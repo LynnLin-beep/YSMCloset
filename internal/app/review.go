@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // Reviews 返回一页待审队列，并给出**续页游标**（没有更多时为空串）。

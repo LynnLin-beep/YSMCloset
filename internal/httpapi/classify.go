@@ -7,8 +7,8 @@ import (
 	"math"
 	"net/http"
 
-	"github.com/ysmcloset/ysmcloset/internal/classifier"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/classifier"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 const (

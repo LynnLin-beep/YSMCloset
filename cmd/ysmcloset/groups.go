@@ -33,9 +33,9 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
 )
 
 // groupsUsage 是 `ysmcloset groups` 的帮助文本（`ysmcloset groups` 不带子命令时打印）。

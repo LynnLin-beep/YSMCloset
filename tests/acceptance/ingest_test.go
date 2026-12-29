@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // reviewETag 按契约格式生成审核版本的强 ETag。

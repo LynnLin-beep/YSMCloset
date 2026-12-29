@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 func TestBulkTagAppliesToEveryItemInOrder(t *testing.T) {

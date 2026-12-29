@@ -19,7 +19,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/migrate"
+	"github.com/LynnLin-beep/YSMCloset/internal/migrate"
 )
 
 func runMigrateToSQLite(args []string) error {

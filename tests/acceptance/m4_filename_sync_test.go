@@ -9,7 +9,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // mkOpaquePNG 返回一个 8x8 不透明 PNG 的字节（与合成样本一致，保证能渲染/解码通过）。

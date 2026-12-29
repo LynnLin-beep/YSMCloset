@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/platform"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/platform"
 )
 
 // SandboxGate 报告是否允许启动不可信解码，以及不允许时的稳定原因码。

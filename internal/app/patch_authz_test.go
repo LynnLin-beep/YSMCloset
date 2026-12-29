@@ -12,7 +12,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestEnsurePatchableMatchesEditorPredicate 角色 × 可见性矩阵。

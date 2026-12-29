@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // testConfig 返回填好默认值的配置，供中间件单测使用。

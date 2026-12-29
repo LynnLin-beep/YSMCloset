@@ -24,8 +24,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // benchDBName50kG2 是 50k 模型 / 25k 组（group-size=2）的基准库。

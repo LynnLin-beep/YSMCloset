@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/catalog"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/catalog"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestDefaultVisibilityMatchesFrozenSemantics 校验 DefaultVisibility 与冻结的

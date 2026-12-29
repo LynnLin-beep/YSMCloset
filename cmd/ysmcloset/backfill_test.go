@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/ingest"
+	"github.com/LynnLin-beep/YSMCloset/internal/ingest"
 )
 
 // backfillStats 是 --json 输出的形状（脚本按它解析，字段名即契约）。

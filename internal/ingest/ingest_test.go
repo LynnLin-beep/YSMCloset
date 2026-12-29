@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/formats"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
-	"github.com/ysmcloset/ysmcloset/tests/testdb"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/formats"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/tests/testdb"
 )
 
 // 本文件是 ingest 自动分组与备注预填的行为测试（ADR 0003 §3/§5、设计稿 §7/§9）。

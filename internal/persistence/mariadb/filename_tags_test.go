@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 本文件覆盖 ADR 0002（文件名 ↔ 自定义标签双向同步）在 MariaDB 适配器里的两件事：

@@ -5,7 +5,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestGroupMembersReadBack 覆盖 GET /admin/groups/{id}/members。

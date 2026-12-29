@@ -15,9 +15,9 @@ import (
 	"io"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/classifier"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/classifier"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 const protocolVersion = "2024-11-05"

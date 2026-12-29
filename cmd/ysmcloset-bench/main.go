@@ -33,11 +33,11 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
-	"github.com/ysmcloset/ysmcloset/tests/perf"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/tests/perf"
 )
 
 func main() {

@@ -8,9 +8,9 @@ import (
 	"math"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // Options 控制单次分类是否落库、置信度门槛、多模态视觉与是否允许建新标签。

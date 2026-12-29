@@ -5,8 +5,8 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // Review 提交审核结论。仅 admin 可调用（管理权不等于受限资产读取权）。

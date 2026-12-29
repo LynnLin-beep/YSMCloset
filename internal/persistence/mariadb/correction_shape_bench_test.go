@@ -36,8 +36,8 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 func openBenchFromEnv(b *testing.B) *DB {

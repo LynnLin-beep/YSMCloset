@@ -1,7 +1,7 @@
 package mariadb
 
 import (
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // 本文件是可见性谓词的**唯一**实现点（设计稿 §4.1/§4.2）。

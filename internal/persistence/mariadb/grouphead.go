@@ -19,7 +19,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // defaultCorrectionRatioPercent 是"需要补正的组占总组数的比例"超过多少时退回现算。

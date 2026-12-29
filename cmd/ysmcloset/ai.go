@@ -12,11 +12,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/classifier"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/mcpserver"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/classifier"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/mcpserver"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
 )
 
 // runMCP 启动标准 MCP (JSON-RPC 2.0 over stdio) 服务，供外部 AI 客户端分类与整理模型。

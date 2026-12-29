@@ -3,7 +3,7 @@ package search
 import (
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // FuzzCodecDecode 把游标当成**敌意输入**：它来自 URL 查询串，任何人都能塞任意字节。

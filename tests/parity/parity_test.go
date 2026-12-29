@@ -18,13 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/modelversion"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
-	"github.com/ysmcloset/ysmcloset/internal/search"
-	"github.com/ysmcloset/ysmcloset/tests/testdb"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/modelversion"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/sqlite"
+	"github.com/LynnLin-beep/YSMCloset/internal/search"
+	"github.com/LynnLin-beep/YSMCloset/tests/testdb"
 )
 
 // backend 是一个已打开、已迁移、空的存储实现。

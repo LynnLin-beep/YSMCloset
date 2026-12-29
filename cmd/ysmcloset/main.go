@@ -33,14 +33,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/httpapi"
-	"github.com/ysmcloset/ysmcloset/internal/identity"
-	"github.com/ysmcloset/ysmcloset/internal/jobs"
-	"github.com/ysmcloset/ysmcloset/internal/platform"
-	"github.com/ysmcloset/ysmcloset/internal/scanner"
-	"github.com/ysmcloset/ysmcloset/internal/wire"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/httpapi"
+	"github.com/LynnLin-beep/YSMCloset/internal/identity"
+	"github.com/LynnLin-beep/YSMCloset/internal/jobs"
+	"github.com/LynnLin-beep/YSMCloset/internal/platform"
+	"github.com/LynnLin-beep/YSMCloset/internal/scanner"
+	"github.com/LynnLin-beep/YSMCloset/internal/wire"
 )
 
 // version 由构建注入（-ldflags "-X main.version=..."）；未注入时为 dev。

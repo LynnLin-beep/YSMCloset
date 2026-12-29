@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/sqlite"
 )
 
 const (

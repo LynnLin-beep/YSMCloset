@@ -8,9 +8,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // materializeHint 强制 MariaDB 物化派生表里的**可见集**，而不是把它合并回外层。

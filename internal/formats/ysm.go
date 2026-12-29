@@ -3,7 +3,7 @@ package formats
 import (
 	"fmt"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // YSMHeader 是一次 `.ysm` 头部探测的完整结果。

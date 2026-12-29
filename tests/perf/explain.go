@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/mariadb"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/mariadb"
 )
 
 // LoadMeta 从已灌好数据的基准库重建 Meta。

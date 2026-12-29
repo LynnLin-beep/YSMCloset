@@ -10,12 +10,12 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/migrate"
-	"github.com/ysmcloset/ysmcloset/internal/modelversion"
-	"github.com/ysmcloset/ysmcloset/internal/persistence/sqlite"
-	"github.com/ysmcloset/ysmcloset/tests/testdb"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/migrate"
+	"github.com/LynnLin-beep/YSMCloset/internal/modelversion"
+	"github.com/LynnLin-beep/YSMCloset/internal/persistence/sqlite"
+	"github.com/LynnLin-beep/YSMCloset/tests/testdb"
 )
 
 // 本文件覆盖 ADR 0003（版本组）与 ADR 0002（逐根文件名同步）的数据在迁移中的完整性。

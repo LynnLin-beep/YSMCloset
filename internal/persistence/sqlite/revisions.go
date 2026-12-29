@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // revisionRepo 是版本记录与发布指针。

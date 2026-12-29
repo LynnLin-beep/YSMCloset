@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // groupRepo 实现 app.GroupRepo：模型组（同一模型的多个版本，ADR 0003）。

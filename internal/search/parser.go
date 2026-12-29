@@ -3,7 +3,7 @@ package search
 import (
 	"unicode/utf8"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 const (

@@ -18,11 +18,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/filenametags"
-	"github.com/ysmcloset/ysmcloset/internal/modelversion"
-	"github.com/ysmcloset/ysmcloset/internal/textnorm"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/filenametags"
+	"github.com/LynnLin-beep/YSMCloset/internal/modelversion"
+	"github.com/LynnLin-beep/YSMCloset/internal/textnorm"
 )
 
 // FileNameSyncPolicy 返回本包使用的同步策略。

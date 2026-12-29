@@ -22,13 +22,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ysmcloset/ysmcloset/internal/app"
-	"github.com/ysmcloset/ysmcloset/internal/domain"
-	"github.com/ysmcloset/ysmcloset/internal/formats"
-	"github.com/ysmcloset/ysmcloset/internal/modelversion"
-	"github.com/ysmcloset/ysmcloset/internal/platform"
-	"github.com/ysmcloset/ysmcloset/internal/preview"
-	"github.com/ysmcloset/ysmcloset/internal/scanner"
+	"github.com/LynnLin-beep/YSMCloset/internal/app"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/formats"
+	"github.com/LynnLin-beep/YSMCloset/internal/modelversion"
+	"github.com/LynnLin-beep/YSMCloset/internal/platform"
+	"github.com/LynnLin-beep/YSMCloset/internal/preview"
+	"github.com/LynnLin-beep/YSMCloset/internal/scanner"
 )
 
 // Ingester 是 ingest 作业的处理器。

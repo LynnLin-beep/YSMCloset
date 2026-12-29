@@ -1,4 +1,4 @@
-module github.com/ysmcloset/ysmcloset
+module github.com/LynnLin-beep/YSMCloset
 
 go 1.26.11
 

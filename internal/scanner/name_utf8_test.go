@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ysmcloset/ysmcloset/internal/domain"
+	"github.com/LynnLin-beep/YSMCloset/internal/domain"
 )
 
 // TestScanSkipsNamesThatAreNotUTF8 钉住"一个 GBK 文件名不该毁掉整根扫描"。
