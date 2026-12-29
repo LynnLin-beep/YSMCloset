@@ -1,0 +1,42 @@
+# Root .dockerignore for building YSMCloset OCI images from repository root.
+# Keeps build context small by excluding local toolchains, data, fixtures, and build outputs.
+.git
+.gitignore
+.github
+.superpowers
+
+# Local self-contained toolchains (Go/pnpm/MariaDB binaries can exceed 4 GB)
+.toolchain/
+
+# Local binaries & runtime data
+bin/
+dist/
+ymm
+ysmcloset
+ysmcloset-worker
+ysmcloset-bench
+.data/
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend dependencies & build artifacts (rebuilt cleanly inside image)
+web/node_modules/
+web/dist/
+
+# Tests & sample fixtures (not required in runtime image)
+tests/
+fixtures/
+
+# Documentation & editor noise
+docs/
+*.md
+!README.md
+.DS_Store
+*.swp
+
+# Local logs & SQL dumps
+*.log
+*.sql
+*.env
+!.env.example
