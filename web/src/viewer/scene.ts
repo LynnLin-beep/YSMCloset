@@ -486,6 +486,10 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
   }
 
   function buildMeshes(meshes: PreviewIR['scene']['meshes']): void {
+    const uvMirroredById = new Map<string, boolean>();
+    for (const item of ir?.scene.materials ?? []) {
+      uvMirroredById.set(item.id, item.uvMirrored ?? false);
+    }
     for (const source of meshes) {
       const materialId = source.materialId ?? null;
       const material =
@@ -497,9 +501,7 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
         positions[i] = (source.positions[i] as number) / 16;
       }
       geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-      const uvMirrored = materialId
-        ? (ir?.scene.materials.find((item) => item.id === materialId)?.uvMirrored ?? false)
-        : false;
+      const uvMirrored = materialId ? (uvMirroredById.get(materialId) ?? false) : false;
       const uvs = applyUvMirror(source.uvs, uvMirrored);
       geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(uvs), 2));
       geometry.setIndex([...source.triangles]);
@@ -555,6 +557,9 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
   }
 
   async function load(next: PreviewIR, fetchResource?: ResourceFetcher): Promise<void> {
+    if (disposed) {
+      return;
+    }
     releaseModel();
     ir = next;
     resourceFetcher = fetchResource ?? options.fetchResource ?? null;
@@ -619,7 +624,13 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
       return;
     }
     pointerState.active = false;
-    canvas.releasePointerCapture?.(event.pointerId);
+    try {
+      if (canvas.hasPointerCapture?.(event.pointerId)) {
+        canvas.releasePointerCapture?.(event.pointerId);
+      }
+    } catch {
+      // pointercancel 或指针已释放时忽略浏览器抛出的 NotFoundError。
+    }
   }
 
   function onWheel(event: WheelEvent): void {
@@ -638,6 +649,9 @@ export function createViewer(canvas: HTMLCanvasElement, options: ViewerOptions =
 
   function onContextRestored(): void {
     if (!disposed) {
+      for (const texture of textures.values()) {
+        texture.needsUpdate = true;
+      }
       schedule();
     }
   }

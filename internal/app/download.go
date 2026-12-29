@@ -391,7 +391,8 @@ func writePackageZip(ctx context.Context, dst *os.File, root *os.Root, entries [
 				_ = src.Close()
 				return 0, domain.ErrPayloadTooLarge
 			}
-			n, copyErr := io.Copy(w, src)
+			// LimitReader 防止文件在 Stat 之后并发增长把临时 zip 写爆。
+			n, copyErr := io.Copy(w, io.LimitReader(src, maxBytes+1))
 			_ = src.Close()
 			if copyErr != nil {
 				return 0, copyErr
@@ -451,10 +452,11 @@ func (a *App) collectPackageEntries(ctx context.Context, root *os.Root, rel, bas
 		if len(entries) >= maxPackageEntries {
 			return ErrPackageTooManyEntries
 		}
-		total += content + packageEntryOverhead + int64(2*nameLen)
-		if total > a.cfg.PackageMaxBytes {
+		overhead := packageEntryOverhead + int64(2*nameLen)
+		if content < 0 || content > a.cfg.PackageMaxBytes || overhead > a.cfg.PackageMaxBytes-content || total > a.cfg.PackageMaxBytes-content-overhead {
 			return domain.ErrPayloadTooLarge
 		}
+		total += content + overhead
 		entries = append(entries, e)
 		return nil
 	}
